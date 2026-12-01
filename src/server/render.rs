@@ -44,6 +44,10 @@ fn terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 thread_local! { static OLD_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
+// The cells of the client's window area a tiled pane's content covers, kept from frame to
+// frame so composing does not allocate it each time (see Server::compose_into).
+thread_local! { static COVERED: std::cell::Cell<Vec<bool>> = const { std::cell::Cell::new(Vec::new()) }; }
+
 pub struct Frame {
     pub w: u16,
     pub h: u16,
@@ -1303,6 +1307,35 @@ impl Server {
         let lines_kind = self.opt_window(Some(wid), "pane-border-lines");
         let bset = BORDER_SETS.iter().find(|(n, _)| *n == lines_kind).map(|(_, s)| *s).unwrap_or(BORDER_SETS[0].1);
 
+        // the tiled panes' content, every cell of which on the client draw_pane_body sets
+        let content: Vec<(PaneId, Rect)> = rects.iter().map(|(id, r)| (*id, self.content_rect(wid, *r))).collect();
+        // Those cells are not filled first: the frame Frame::reuse gives is blank, and a
+        // blank cell and a fill cell (one column wide either way) are the same to
+        // Frame::set_parts' wide character checks, so the pane draws them the same. Tests
+        // fill them as before (OLD_PATH) and compare.
+        #[cfg(test)]
+        let skip_covered = !OLD_PATH.get();
+        #[cfg(not(test))]
+        let skip_covered = true;
+        let mut covered = COVERED.take();
+        covered.clear();
+        if skip_covered {
+            covered.resize(cw as usize * area_h as usize, false);
+            // the part of a pane on the client, as draw_pane_body clips it
+            let span = |o: i32, n: u16, c: u16| (o.max(0) - o).min(n as i32) as u16..((c as i32 - o).clamp(0, n as i32)) as u16;
+            for (id, cr) in &content {
+                // draw_pane_body draws nothing for a pane that has gone
+                if !self.panes.contains_key(id) {
+                    continue;
+                }
+                let (x0, y0) = (cr.x as i32 - pxi, cr.y as i32 - pyi);
+                let xs = span(x0, cr.w, cw);
+                for y in span(y0, cr.h, area_h) {
+                    let row = (y0 + y as i32) as usize * cw as usize;
+                    covered[row + (x0 + xs.start as i32) as usize..row + (x0 + xs.end as i32) as usize].fill(true);
+                }
+            }
+        }
         // Fill every unused cell; is_inside distinguishes the window from the
         // extra client area when window-size is manual or another client is larger.
         let fill_option = self.opt_window(Some(wid), "fill-character");
@@ -1328,13 +1361,28 @@ impl Server {
                 if char_width(ch) == Some(1) { Cell { text: ch.to_string(), style: over(s.style) } } else { Cell { text: " ".into(), style: inactive_border } }
             })).unwrap_or(Cell { text: " ".into(), style: inactive_border });
             for y in 0..area_h { for x in 0..cw {
-                if ((x as u32 + px as u32) < win.sx as u32 && (y as u32 + py as u32) < win.sy as u32) == inside { f.set_parts(x, oy + y, &cell.text, cell.style); }
+                if ((x as u32 + px as u32) < win.sx as u32 && (y as u32 + py as u32) < win.sy as u32) != inside {
+                    continue;
+                }
+                if !skip_covered {
+                    f.set_parts(x, oy + y, &cell.text, cell.style);
+                    continue;
+                }
+                if covered[y as usize * cw as usize + x as usize] {
+                    continue;
+                }
+                // what set_parts does to a cell of a blank frame, without its checks
+                let c = &mut f.cells[(oy + y) as usize * cw as usize + x as usize];
+                debug_assert!(c.text == " " && c.style == Style::default(), "the frame is blank");
+                c.text.clear();
+                c.text.push_str(&cell.text);
+                c.style = cell.style;
             } }
         }
+        COVERED.set(covered);
 
         // panes
-        for (id, r) in &rects {
-            let cr = self.content_rect(wid, *r);
+        for (id, cr) in &content {
             self.draw_pane_body(&mut f, cid, wid, *id, (cr.x as i32 - pxi, cr.y as i32 - pyi, cr.w, cr.h), (cw, area_h), oy, &mut modes, &mut cursor);
         }
         let (freeze, frozen, held) = self.freeze_panes(c, &mut f, frozen, wid, &rects, (px, py), (cw, area_h), oy);
@@ -2366,6 +2414,84 @@ mod frame_reuse_tests {
         // another client size: a spare of the old size is not used
         srv.clients.get_mut(&1).unwrap().size = (50, 15);
         check(&srv, Some(f), "resized client", 16);
+        kill(&mut srv);
+    }
+
+    #[test]
+    fn panes_draw_the_cells_the_fill_leaves_to_them() {
+        // compose_into does not fill the cells a tiled pane's content covers: the frame must
+        // be the one filling them first gives, wherever the panes are on the client
+        let (mut srv, _ev) = clients((60, 20), None);
+        run(&mut srv, 1, &["new-session", "-d", "-s", "s", "-x", "60", "-y", "19"]).unwrap();
+        let sid = *srv.sessions.keys().next().unwrap();
+        srv.attach_client(1, sid);
+        let first = srv.client_active_pane(1).unwrap();
+        run(&mut srv, 1, &["split-window", "-h", "-d"]).unwrap();
+        run(&mut srv, 1, &["split-window", "-v", "-d", "-t", &format!("%{first}")]).unwrap();
+        let wid = srv.client_window(1).unwrap();
+        for (i, p) in srv.windows[&wid].panes().into_iter().enumerate() {
+            feed(&mut srv, p, MIXED);
+            // wide characters on the panes' edges
+            let cols = srv.panes[&p].screen().size().1.get();
+            feed(&mut srv, p, format!("\x1b[1;1H\u{d55c}\x1b[2;{}H\u{d55c}\u{ae00}\x1b[3{i}m end", cols - 2).as_bytes());
+        }
+        let mut f = check(&srv, None, "tiled", 21);
+        let fills = ["", "x", "#[fg=red,bg=blue]~", "#[acs]q", "\u{d55c}", "#{?is_inside,i,o}"];
+        let each_fill = |srv: &mut Server, mut f: Frame, what: &str, seed: u64| {
+            for fill in fills {
+                run(srv, 1, &["set", "-g", "fill-character", fill]).unwrap();
+                f = check(srv, Some(f), &format!("{what}, fill {fill}"), seed);
+            }
+            f
+        };
+        f = each_fill(&mut srv, f, "tiled", 22);
+        // a window smaller than the client: the area outside it is filled
+        run(&mut srv, 1, &["set", "-g", "window-size", "manual"]).unwrap();
+        run(&mut srv, 1, &["resize-window", "-x", "45", "-y", "13"]).unwrap();
+        f = each_fill(&mut srv, f, "smaller window", 23);
+        run(&mut srv, 1, &["set", "-g", "pane-border-status", "bottom"]).unwrap();
+        run(&mut srv, 1, &["set", "-g", "pane-scrollbars", "on"]).unwrap();
+        f = each_fill(&mut srv, f, "status lines and scrollbars", 24);
+        run(&mut srv, 1, &["set", "-g", "pane-border-status", "off"]).unwrap();
+        run(&mut srv, 1, &["set", "-g", "pane-scrollbars", "off"]).unwrap();
+        // zoomed, with the other panes hidden
+        run(&mut srv, 1, &["resize-pane", "-Z", "-t", &format!("%{first}")]).unwrap();
+        assert!(srv.windows[&wid].zoomed);
+        f = each_fill(&mut srv, f, "zoomed", 25);
+        // a window bigger than the client: panes partly off it, panned both ways
+        run(&mut srv, 1, &["resize-pane", "-Z", "-t", &format!("%{first}")]).unwrap();
+        run(&mut srv, 1, &["resize-window", "-x", "130", "-y", "50"]).unwrap();
+        for (i, pan) in [&["-R", "37"][..], &["-D", "23"], &["-L", "11"], &["-U", "5"]].into_iter().enumerate() {
+            let mut args = vec!["refresh-client"];
+            args.extend_from_slice(pan);
+            run(&mut srv, 1, &args).unwrap();
+            f = check(&srv, Some(f), &format!("bigger window, pan {pan:?}"), 26 + i as u64);
+        }
+        assert!(srv.view_offset(1).ox > 0 && srv.view_offset(1).oy > 0);
+        f = each_fill(&mut srv, f, "bigger window", 30);
+        run(&mut srv, 1, &["resize-pane", "-Z", "-t", &format!("%{first}")]).unwrap();
+        f = each_fill(&mut srv, f, "bigger window zoomed", 31);
+        run(&mut srv, 1, &["resize-pane", "-Z", "-t", &format!("%{first}")]).unwrap();
+        // a pane in copy mode partly off the client
+        run(&mut srv, 1, &["copy-mode", "-t", &format!("%{first}")]).unwrap();
+        f = check(&srv, Some(f), "copy mode, bigger window", 32);
+        srv.exit_mode(first);
+        // floating panes over the tiled ones, one hanging off the client
+        run(&mut srv, 1, &["set", "-g", "fill-character", "x"]).unwrap();
+        run(&mut srv, 1, &["new-pane", "-d", "-x", "30", "-y", "8", "-X", "40", "-Y", "25"]).unwrap();
+        run(&mut srv, 1, &["new-pane", "-d", "-x", "50", "-y", "20", "-X", "70", "-Y", "35"]).unwrap();
+        for (float, _) in srv.float_rects(wid) {
+            feed(&mut srv, float, MIXED);
+        }
+        f = check(&srv, Some(f), "floating panes, bigger window", 33);
+        // back to a window that fits, with a popup
+        run(&mut srv, 1, &["resize-window", "-x", "60", "-y", "19"]).unwrap();
+        f = check(&srv, Some(f), "floating panes", 34);
+        run(&mut srv, 1, &["display-popup", "-w", "30", "-h", "8", "cat"]).unwrap();
+        let Some(Overlay::Popup(p)) = &srv.clients[&1].overlay else { panic!("no popup") };
+        let popup = p.pane;
+        feed(&mut srv, popup, MIXED);
+        check(&srv, Some(f), "popup", 35);
         kill(&mut srv);
     }
 
