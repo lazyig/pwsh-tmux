@@ -30,10 +30,15 @@ pub fn home() -> String {
     .clone()
 }
 
-/// The environment every launch of the binary gets: the empty home, no XDG config
-/// directory and no outer tmux.
+/// The environment every launch of the binary gets: the empty home, no XDG config or
+/// state directory, no agent directories, no outer tmux and the extensions of an `ext`
+/// build off (PWSH_TMUX_NO_EXT), so the tmux behaviour the tests check is the same in
+/// every build. The ext tests turn them back on with [`Ctx::with_ext`].
 pub fn test_env() -> Vec<(&'static str, Option<String>)> {
-    let mut env = vec![("HOME", Some(home())), ("XDG_CONFIG_HOME", None), ("PWSH_TMUX", None), ("PWSH_TMUX_PANE", None)];
+    let mut env = vec![("HOME", Some(home())), ("XDG_CONFIG_HOME", None), ("PWSH_TMUX", None), ("PWSH_TMUX_PANE", None), (NO_EXT, Some("1".into()))];
+    // where ext-ai-sessions keeps its snapshot and finds the agents' records: never the
+    // user's own
+    env.extend([("XDG_STATE_HOME", None), ("CLAUDE_CONFIG_DIR", None), ("CODEX_HOME", None)]);
     if cfg!(windows) {
         env.push(("USERPROFILE", Some(home())));
     }
@@ -58,20 +63,35 @@ pub fn isolate_pty(cb: &mut CommandBuilder) {
         }
     }
 }
+/// The variable that turns an ext build's extensions off (src/ext).
+pub const NO_EXT: &str = "PWSH_TMUX_NO_EXT";
+
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
 pub struct Ctx {
     pub socket: String,
+    /// The binary runs with its extensions on (no PWSH_TMUX_NO_EXT).
+    pub ext: bool,
 }
 
 impl Ctx {
     pub fn new(name: &str) -> Ctx {
-        Ctx { socket: format!("t-{name}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)) }
+        Ctx { socket: format!("t-{name}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)), ext: false }
+    }
+
+    /// A Ctx whose server (started by its first command) has the extensions on.
+    pub fn with_ext(name: &str) -> Ctx {
+        let mut ctx = Ctx::new(name);
+        ctx.ext = true;
+        ctx
     }
 
     pub fn command(&self) -> Command {
         let mut c = Command::new(binary());
         isolate(&mut c).env("PWSH_TMUX_SOCKET", &self.socket);
+        if self.ext {
+            c.env_remove(NO_EXT);
+        }
         c
     }
 
@@ -186,6 +206,9 @@ impl Term {
         let mut cb = CommandBuilder::new(binary());
         cb.args(args);
         isolate_pty(&mut cb);
+        if ctx.ext {
+            cb.env_remove(NO_EXT);
+        }
         cb.env("PWSH_TMUX_SOCKET", &ctx.socket);
         cb.env("TERM", "xterm-256color");
         // a known terminal: 256 colours, no truecolor unless a test asks for it

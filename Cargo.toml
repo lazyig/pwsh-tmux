@@ -8,6 +8,20 @@ readme = "README.md"
 keywords = ["tmux", "terminal", "multiplexer", "powershell", "conpty"]
 categories = ["command-line-utilities"]
 
+# Opt-in extensions beyond tmux (see EXTENSIONS.md). The default build has none of them
+# and behaves as tmux 3.8; release archives are built without features.
+[features]
+default = []
+# Option defaults that differ from tmux's (mouse on, base-index 1).
+ext-defaults = []
+# The catppuccin/tmux theme (v2.3.2, vendored in ext/catppuccin) applied after the
+# startup configuration.
+ext-catppuccin = []
+# Remembers the AI agent sessions (Claude Code, Codex, Antigravity) panes run and brings
+# them back after the server has gone.
+ext-ai-sessions = []
+ext = ["ext-defaults", "ext-catppuccin", "ext-ai-sessions"]
+
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 crossterm = "0.29.0"

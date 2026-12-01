@@ -749,7 +749,8 @@ impl Vars for VarCtx<'_> {
                 .join(",")
             }),
             "client_cwd" => client.and_then(|c| c.ident.as_ref()).map(|i| i.cwd.clone()),
-            _ => None,
+            // the extensions' variables (none without them)
+            _ => crate::ext::format_var(srv, name, self.client, t.sid, t.wid, t.pane),
         };
         if v.is_some() {
             return v;

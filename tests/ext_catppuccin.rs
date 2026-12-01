@@ -1,0 +1,146 @@
+//! ext-catppuccin: the compiled-in catppuccin/tmux theme, applied after the startup
+//! configuration.
+#![cfg(feature = "ext-catppuccin")]
+
+mod common;
+use common::*;
+
+/// catppuccin mocha's base and latte's.
+const MOCHA_BASE: &str = "#1e1e2e";
+const LATTE_BASE: &str = "#eff1f5";
+
+/// The vendored copy of the theme on disk.
+fn vendored() -> String {
+    format!("{}/ext/catppuccin", env!("CARGO_MANIFEST_DIR")).replace('\\', "/")
+}
+
+/// A configuration file with `text`, for -f.
+fn config(name: &str, text: &str) -> String {
+    let path = std::env::temp_dir().join(format!("pwsh-tmux-ext-ctp-{name}-{}.conf", std::process::id()));
+    std::fs::write(&path, text).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+fn show(ctx: &Ctx, name: &str) -> String {
+    ctx.ok(&["show-options", "-gqv", name]).trim_end_matches('\n').to_string()
+}
+
+/// Every global option (server, session, window), as show-options prints them.
+fn all_options(ctx: &Ctx) -> String {
+    ["-gs", "-g", "-gw"].iter().map(|f| ctx.ok(&["show-options", f])).collect()
+}
+
+#[test]
+fn theme_applies_without_a_configuration() {
+    let ctx = Ctx::with_ext("ctp");
+    ctx.ok(&["new-session", "-d", "-s", "a"]);
+    assert_eq!(show(&ctx, "@thm_bg"), MOCHA_BASE);
+    assert_eq!(show(&ctx, "@catppuccin_flavor"), "mocha");
+    assert_eq!(show(&ctx, "@catppuccin_window_status_style"), "rounded");
+    assert_eq!(show(&ctx, "status-left"), "");
+    assert_eq!(show(&ctx, "status-right"), "#{E:@catppuccin_status_application}#{E:@catppuccin_status_session}");
+    assert_eq!(show(&ctx, "status-right-length"), "100");
+    assert_eq!(show(&ctx, "status-left-length"), "100");
+    // rounded window tabs
+    assert!(show(&ctx, "window-status-format").contains('\u{e0b6}'), "{}", show(&ctx, "window-status-format"));
+    assert_eq!(show(&ctx, "@catppuccin_window_text"), if cfg!(windows) { " #W" } else { " #T" });
+    // the modules the status line shows were built from the embedded utils file
+    let session = show(&ctx, "@catppuccin_status_session");
+    assert!(session.contains("#{E:@catppuccin_session_text}") && session.contains("#[fg=#cdd6f4,bg=#313244]"), "{session}");
+    // nothing went wrong while loading it
+    assert!(!ctx.ok(&["show-messages"]).contains("pwsh-tmux-builtin:"), "{}", ctx.ok(&["show-messages"]));
+}
+
+#[test]
+fn theme_is_the_same_as_sourcing_the_files() {
+    // the built-in files against the same release sourced from disk with the extensions off
+    let builtin = Ctx::with_ext("ctp-builtin");
+    builtin.ok(&["new-session", "-d", "-s", "a"]);
+    let dir = vendored();
+    let f = config(
+        "disk",
+        &format!(
+            "set -g mouse on\nset -g base-index 1\nset -ogq @catppuccin_flavor mocha\nset -ogq @catppuccin_window_status_style rounded\n{}source {dir}/catppuccin_options_tmux.conf\nsource {dir}/catppuccin_tmux.conf\nset -g status-left \"\"\nset -g status-right \"#{{E:@catppuccin_status_application}}#{{E:@catppuccin_status_session}}\"\nset -g status-left-length 100\nset -g status-right-length 100\n",
+            if cfg!(windows) { "set -ogq @catppuccin_window_text \" #W\"\nset -ogq @catppuccin_window_current_text \" #W\"\n" } else { "" }
+        ),
+    );
+    let disk = Ctx::new("ctp-disk");
+    disk.ok(&["-f", &f, "new-session", "-d", "-s", "a"]);
+    let (a, b) = (all_options(&builtin), all_options(&disk));
+    // (the ext build may have more defaults than mouse and base-index: compare the theme)
+    let theme = |s: &str| s.lines().filter(|l| !l.starts_with("mouse ") && !l.starts_with("base-index ")).map(String::from).collect::<Vec<_>>();
+    assert_eq!(theme(&a), theme(&b));
+    assert_eq!(builtin.fmt("a", "#{E:status-format[0]}"), disk.fmt("a", "#{E:status-format[0]}"));
+    let _ = std::fs::remove_file(f);
+}
+
+#[test]
+fn theme_renders_on_the_status_line() {
+    let ctx = Ctx::with_ext("ctp-render");
+    let t = Term::attach(&ctx, &["new-session", "-s", "a"], 100, 20);
+    // the rounded window tab and the session module's text on the last row
+    t.wait_screen("themed status line", |_| {
+        let row = t.row(19);
+        row.contains('\u{e0b6}') && row.trim_end().ends_with(" a")
+    });
+}
+
+#[test]
+fn configuration_choices_are_kept() {
+    let ctx = Ctx::with_ext("ctp-choices");
+    let f = config("choices", "set -g @catppuccin_flavor latte\nset -g status-left mine\nset -g @catppuccin_window_status_style basic\n");
+    ctx.ok(&["-f", &f, "new-session", "-d", "-s", "a"]);
+    assert_eq!(show(&ctx, "@thm_bg"), LATTE_BASE);
+    assert_eq!(show(&ctx, "status-left"), "mine");
+    // the rest of the status line is still the theme's
+    assert_eq!(show(&ctx, "status-left-length"), "100");
+    assert!(show(&ctx, "status-right").starts_with("#{E:@catppuccin_status_application}"));
+    assert!(!show(&ctx, "window-status-format").contains('\u{e0b6}'));
+    let _ = std::fs::remove_file(f);
+}
+
+#[test]
+fn theme_none_turns_it_off() {
+    let ctx = Ctx::with_ext("ctp-none");
+    let f = config("none", "set -g @pwsh_tmux_theme none\n");
+    ctx.ok(&["-f", &f, "new-session", "-d", "-s", "a"]);
+    assert_eq!(show(&ctx, "@thm_bg"), "");
+    assert_eq!(show(&ctx, "status-left"), "[#{session_name}] ");
+    assert_eq!(show(&ctx, "window-status-format"), "#I:#W#{?window_flags,#{window_flags}, }");
+    let _ = std::fs::remove_file(f);
+}
+
+#[test]
+fn a_configuration_that_loads_catppuccin_itself_is_left_alone() {
+    // (as a configuration that sources its own copy: its palette is set)
+    let ctx = Ctx::with_ext("ctp-own");
+    let f = config("own", "set -g @thm_bg '#000000'\n");
+    ctx.ok(&["-f", &f, "new-session", "-d", "-s", "a"]);
+    assert_eq!(show(&ctx, "@thm_bg"), "#000000");
+    assert_eq!(show(&ctx, "@catppuccin_flavor"), "");
+    assert_eq!(show(&ctx, "status-left"), "[#{session_name}] ");
+    let _ = std::fs::remove_file(f);
+}
+
+#[test]
+fn no_ext_has_no_theme_and_no_builtin_files() {
+    let ctx = Ctx::new("ctp-off");
+    ctx.ok(&["new-session", "-d", "-s", "a"]);
+    assert_eq!(show(&ctx, "@thm_bg"), "");
+    assert_eq!(show(&ctx, "status-left"), "[#{session_name}] ");
+    assert!(ctx.fails(&["source-file", "pwsh-tmux-builtin:/catppuccin/catppuccin_tmux.conf"]).contains("No such file or directory"));
+}
+
+#[test]
+fn builtin_files_can_be_sourced() {
+    let ctx = Ctx::with_ext("ctp-source");
+    let f = config("source", "set -g @pwsh_tmux_theme none\n");
+    ctx.ok(&["-f", &f, "new-session", "-d", "-s", "a"]);
+    assert_eq!(show(&ctx, "@thm_bg"), "");
+    // a theme file read by hand, relative parts and all
+    ctx.ok(&["source-file", "pwsh-tmux-builtin:/catppuccin/status/../themes/catppuccin_frappe_tmux.conf"]);
+    assert_eq!(show(&ctx, "@thm_bg"), "#303446");
+    assert!(ctx.fails(&["source-file", "pwsh-tmux-builtin:/catppuccin/nope.conf"]).contains("No such file or directory: pwsh-tmux-builtin:/catppuccin/nope.conf"));
+    ctx.ok(&["source-file", "-q", "pwsh-tmux-builtin:/catppuccin/nope.conf"]);
+    let _ = std::fs::remove_file(f);
+}

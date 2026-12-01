@@ -110,6 +110,9 @@ pub enum Event {
     /// A client's writer has written all that was queued and its render was deferred
     /// (see block.rs); the render after this event draws it.
     Drained,
+    /// From a helper thread of the extensions (uninhabited without them).
+    #[allow(dead_code)]
+    Ext(crate::ext::Event),
 }
 
 /// What a pane was running when looked up, and which pane state the lookup was for.
@@ -1627,6 +1630,9 @@ pub struct Server {
     pub pane_waits: HashMap<PaneId, Vec<(Vec<String>, Queue)>>,
     /// Panes running the editor of a mode (wp->editor) and the client it was opened for.
     pub editors: HashMap<PaneId, (ClientId, modes::PopupEditor)>,
+    /// The extensions' state (empty without them).
+    #[allow(dead_code)]
+    pub ext: crate::ext::State,
 }
 
 pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
@@ -1644,6 +1650,8 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
     }
     // config first: its server-access lines decide who may open the Windows pipe
     srv.cfg_cwd = cwd.filter(|d| !d.is_empty());
+    // the extensions' option defaults, under the configuration's like tmux's own
+    crate::ext::before_startup_config(&mut srv);
     srv.load_config(config);
     let allowed: Vec<String> = srv.acl.iter().map(|a| a.0.clone()).collect();
     let Some(listener) = ipc::listen_exclusive(&allowed)? else {
@@ -1654,6 +1662,8 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
         ipc::set_shared(true);
     }
     log(&format!("server started on {}", ipc::describe()));
+    // the extensions' work that only the server owning the socket may do
+    crate::ext::server_listening(&mut srv);
     ipc::serve(listener, move |conn| match conn {
         Ok(s) => atx.send(Event::Conn(s)).is_ok(),
         Err(e) => {
@@ -1711,6 +1721,7 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
     // no new clients from here (kill-server has stopped listening already): one started
     // now finds no server and starts its own
     ipc::cleanup();
+    crate::ext::server_exiting(&mut srv);
     srv.shutdown();
     srv.save_prompt_history();
     log("server exiting");
@@ -1832,6 +1843,7 @@ impl Server {
             cfg_jobs_until: None,
             pane_waits: HashMap::new(),
             editors: HashMap::new(),
+            ext: Default::default(),
         };
         srv.opts_session.set("default-shell", procinfo::default_shell());
         srv
@@ -1896,6 +1908,8 @@ impl Server {
                 Err(e) => self.cfg_causes.push(e),
             }
         }
+        // the extensions' items after the configuration (a theme), before cfg_done
+        cmds.extend(crate::ext::config_end_items());
         cmds.push_back(vec![CFG_DONE.to_string()]);
         let soft = cmds.len();
         self.cfg_started = true;
@@ -2115,6 +2129,7 @@ impl Server {
             Event::Job(id, status, output) => self.job_done(id, status, output),
             Event::ClientUser(cid, user) => self.client_user(cid, user),
             Event::PaneInfo(info) => self.pane_info(info),
+            Event::Ext(ev) => crate::ext::handle_event(self, ev),
             Event::FormatShell(command, output) => {
                 if let Some(e) = self.shell_cache.borrow_mut().get_mut(&command) {
                     e.0 = output;
@@ -3094,6 +3109,7 @@ impl Server {
     }
 
     fn tick_second(&mut self) {
+        crate::ext::tick(self);
         self.control_subscriptions();
         self.check_monitors();
         self.request_pane_info();
@@ -4523,6 +4539,14 @@ impl Server {
             }
             if name == *CFG_DONE {
                 self.cfg_done();
+                continue;
+            }
+            // an item of the extensions: the commands it gives run next
+            if let Some(next) = crate::ext::queue_item(self, &cmd) {
+                for c in next.into_iter().rev() {
+                    q.cmds.push_front(c);
+                    q.soft += 1;
+                }
                 continue;
             }
             if name == *KEY_EVENT {

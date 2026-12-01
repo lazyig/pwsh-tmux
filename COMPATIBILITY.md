@@ -8,6 +8,12 @@ investigation is kept below under [Earlier baseline: tmux 3.6a](#earlier-baselin
 The [3.8 C source](https://github.com/tmux/tmux/tree/3.8) is the authority for defaults
 and edge cases.
 
+Builds with the optional `ext-*` cargo features ([`EXTENSIONS.md`](EXTENSIONS.md)) are
+outside this baseline: they change option defaults (`base-index 1`), apply a theme and add
+`ai-*` commands on purpose. Everything below describes the default build (no features),
+which is also what the release archives contain; the test suite runs the extension build
+with `PWSH_TMUX_NO_EXT=1` and checks the same tmux behaviour.
+
 How it was checked:
 
 - **Reference build.** tmux 3.8, built from the release for Linux (musl), runs in a

@@ -3,6 +3,8 @@ mod client;
 mod cmdparse;
 #[allow(dead_code)]
 mod copymode;
+/// Opt-in extensions (cargo features ext-*); empty hooks without them.
+mod ext;
 mod format;
 mod ipc;
 #[allow(dead_code)]
@@ -122,7 +124,7 @@ fn main() {
                 }
                 'N' => g.no_start = true,
                 'V' => {
-                    println!("pwsh-tmux {}", env!("CARGO_PKG_VERSION"));
+                    println!("pwsh-tmux {}{}", env!("CARGO_PKG_VERSION"), ext::version_suffix());
                     return;
                 }
                 'h' => {
@@ -138,7 +140,7 @@ fn main() {
                         return;
                     }
                     if a == "--version" {
-                        println!("pwsh-tmux {}", env!("CARGO_PKG_VERSION"));
+                        println!("pwsh-tmux {}{}", env!("CARGO_PKG_VERSION"), ext::version_suffix());
                         return;
                     }
                 }

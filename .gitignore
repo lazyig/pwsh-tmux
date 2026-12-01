@@ -1,5 +1,7 @@
 # Build output
 /target
+# the ext feature build (cargo test --features ext with its own target dir)
+/target-ext
 # Release binaries handed out by hand
 /dist
 # Codex cross-review reports (codex_review.py writes them here)

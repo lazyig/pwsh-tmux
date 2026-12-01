@@ -147,6 +147,15 @@ PowerShell prompt hook described below.
   shell's descendant processes. On Unix they come from `/proc` and the pty's foreground process
   group.
 
+## Optional extensions
+
+Builds made with `cargo build --release --features ext` add features tmux does not have:
+windows numbered from 1 with the mouse on, the [catppuccin](https://github.com/catppuccin/tmux)
+theme built in and applied after your configuration, and AI agent sessions (Claude Code,
+Codex, Antigravity) that come back after a reboot or `kill-server`. They are opt-in at compile time and off in the default build
+and the release archives, which stay plain tmux 3.8; `PWSH_TMUX_NO_EXT=1` turns them off at
+run time. See [`EXTENSIONS.md`](EXTENSIONS.md).
+
 ## Limits
 
 - Access restrictions, resource limits and security validation are described in

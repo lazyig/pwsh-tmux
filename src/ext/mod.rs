@@ -1,0 +1,340 @@
+//! Opt-in extensions beyond tmux, compiled in only with the `ext-*` cargo features (see
+//! EXTENSIONS.md). The default build has none of them and behaves as tmux 3.8.
+//!
+//! The server core calls into this module at a few hook points and knows nothing else
+//! about the extensions. Without features every hook below is an empty function (or an
+//! empty table) that the compiler removes, so the default build runs exactly the code it
+//! runs without this module. The hooks, in the order a server meets them:
+//!
+//! | hook | called from | for |
+//! |---|---|---|
+//! | [`before_startup_config`] | `server::run`, before `load_config` | ext-defaults |
+//! | [`config_end_items`] | `Server::load_config`, before cfg_done | items after the config |
+//! | [`queue_item`] | `Server::run_queue_inner` | runs those items (theme, restore) |
+//! | [`server_listening`] | `server::run`, once the socket is the server's | the restore waits for it |
+//! | [`builtin_file`] | `source-file` in `server/cmds.rs` | embedded read-only files |
+//! | [`COMMANDS`], [`ARG_COUNTS`], [`USAGE`], [`command`] | the command table and dispatcher in `server/cmds.rs` | `ai-*` commands |
+//! | [`format_var`] | `VarCtx::get` in `server/vars.rs` | extra format variables |
+//! | [`tick`] | `Server::tick_second` | periodic work (once a second) |
+//! | [`Event`], [`handle_event`] | `server::Event::Ext`, `Server::handle` | results of helper threads |
+//! | [`State`] | the `Server::ext` field | the extensions' server state |
+//! | [`server_exiting`] | `server::run`, before the panes are killed | shutdown |
+//!
+//! Every hook is also off at run time when the server's environment has
+//! `PWSH_TMUX_NO_EXT=1` ([`enabled`]); the integration tests set it so the tmux
+//! behaviour they check is the same in `--features ext` builds.
+
+#![cfg_attr(not(any(feature = "ext-defaults", feature = "ext-catppuccin", feature = "ext-ai-sessions")), allow(dead_code))]
+
+use crate::opts::Opts;
+use crate::server::{ClientId, Ctx, Flow, PaneId, Server, SessId, WinId};
+
+#[cfg(feature = "ext-ai-sessions")]
+mod ai_sessions;
+#[cfg(feature = "ext-catppuccin")]
+mod catppuccin;
+#[cfg(feature = "ext-defaults")]
+mod defaults;
+
+/// The cargo features compiled in, as `-V` lists them.
+const FEATURES: &[&str] = &[
+    #[cfg(feature = "ext-defaults")]
+    "ext-defaults",
+    #[cfg(feature = "ext-catppuccin")]
+    "ext-catppuccin",
+    #[cfg(feature = "ext-ai-sessions")]
+    "ext-ai-sessions",
+];
+
+/// What `-V` adds after the version: " (+ext-a +ext-b)", empty without extensions.
+/// (`#{version}` stays the tmux release, 3.8.)
+pub fn version_suffix() -> String {
+    if FEATURES.is_empty() {
+        return String::new();
+    }
+    format!(" ({})", FEATURES.iter().map(|f| format!("+{f}")).collect::<Vec<_>>().join(" "))
+}
+
+/// The environment variable that turns every extension off at run time (read by the
+/// server when it starts).
+pub const NO_EXT_ENV: &str = "PWSH_TMUX_NO_EXT";
+
+/// Whether the extensions compiled in are on: `PWSH_TMUX_NO_EXT` set to anything but
+/// empty or `0` turns them off for the server's lifetime.
+pub fn enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os(NO_EXT_ENV).is_none_or(|v| v.is_empty() || v == "0"));
+    *ON
+}
+
+/// Whether a user option that switches an extension off (`@pwsh_tmux_theme`,
+/// `@ai-restore`) says off: off, none, no, false or 0, in any case.
+#[cfg_attr(not(any(feature = "ext-catppuccin", feature = "ext-ai-sessions")), allow(dead_code))]
+pub(crate) fn is_off(v: Option<&str>) -> bool {
+    v.is_some_and(|v| ["off", "no", "false", "0", "none"].contains(&v.trim().to_ascii_lowercase().as_str()))
+}
+
+// ---- startup -------------------------------------------------------------------------
+
+/// Before the startup configuration is read: built-in option defaults that differ from
+/// tmux's (ext-defaults), set like tmux's own defaults so the configuration overrides
+/// them.
+pub fn before_startup_config(_srv: &mut Server) {
+    #[cfg(feature = "ext-defaults")]
+    if enabled() {
+        defaults::apply(_srv);
+    }
+}
+
+/// The queue item that runs [`after_startup_config`] once the startup configuration's
+/// commands have run (a marker like the core's, so no command can be typed to forge it).
+static AFTER_CONFIG: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::server::internal_mark("ext-after-config"));
+
+/// Items `load_config` queues after the startup configuration's files and before
+/// cfg_done, so they run after every command of the configuration (also those a
+/// `run-shell` held back) and before the first client's command, like TPM's `run` at
+/// the end of a configuration.
+pub fn config_end_items() -> Vec<Vec<String>> {
+    if cfg!(any(feature = "ext-catppuccin", feature = "ext-ai-sessions")) && enabled() {
+        vec![vec![AFTER_CONFIG.clone()]]
+    } else {
+        Vec::new()
+    }
+}
+
+/// A queue item for the extensions: the commands to run in its place (in the same
+/// queue, with its context), or None when the item is not one of [`config_end_items`].
+pub fn queue_item(_srv: &mut Server, _cmd: &[String]) -> Option<Vec<Vec<String>>> {
+    #[cfg(any(feature = "ext-catppuccin", feature = "ext-ai-sessions"))]
+    if _cmd.first() == Some(&*AFTER_CONFIG) {
+        return Some(after_startup_config(_srv));
+    }
+    #[cfg(feature = "ext-ai-sessions")]
+    if ai_sessions::queue_item(_srv, _cmd) {
+        return Some(Vec::new());
+    }
+    None
+}
+
+/// After the startup configuration: the theme (ext-catppuccin), then (ext-ai-sessions)
+/// the AI sessions of the last server are restored, before the first client's command
+/// runs.
+#[cfg(any(feature = "ext-catppuccin", feature = "ext-ai-sessions"))]
+fn after_startup_config(_srv: &mut Server) -> Vec<Vec<String>> {
+    #[allow(unused_mut)]
+    let mut cmds = Vec::new();
+    #[cfg(feature = "ext-catppuccin")]
+    cmds.extend(catppuccin::after_config(_srv));
+    // the automatic restore, after the theme's commands (so a restored session's status
+    // line is themed from the start)
+    #[cfg(feature = "ext-ai-sessions")]
+    cmds.extend(ai_sessions::after_config());
+    cmds
+}
+
+/// The server owns its socket (after `listen`, before it serves the first client): work
+/// that must not be done by a server that loses the race to start (ext-ai-sessions: the
+/// automatic restore, queued by [`after_startup_config`], waits for this).
+pub fn server_listening(_srv: &mut Server) {
+    #[cfg(feature = "ext-ai-sessions")]
+    if enabled() {
+        ai_sessions::server_listening(_srv);
+    }
+}
+
+// ---- embedded files ------------------------------------------------------------------
+
+/// The root of the read-only files compiled into the binary, which `source-file` reads
+/// like files on disk: `#{current_file}` inside one is its path under this root, so
+/// `#{d:current_file}/...` names the files next to it.
+#[cfg_attr(not(feature = "ext-catppuccin"), allow(dead_code))]
+pub const BUILTIN_ROOT: &str = "pwsh-tmux-builtin:/";
+
+/// `source-file` for a path under [`BUILTIN_ROOT`]: Some((its normalised path, its
+/// text)), Some(Err) when no such file is compiled in, None for any other path (also
+/// when the extensions are off), which is read from disk as usual.
+pub fn builtin_file(_path: &str) -> Option<Result<(String, &'static str), ()>> {
+    #[cfg(feature = "ext-catppuccin")]
+    if enabled() {
+        let rest = _path.strip_prefix(BUILTIN_ROOT)?;
+        let name = normalise(rest);
+        let text = catppuccin::FILES.iter().find(|(n, _)| *n == name).map(|(_, t)| *t);
+        return Some(text.map(|t| (format!("{BUILTIN_ROOT}{name}"), t)).ok_or(()));
+    }
+    None
+}
+
+/// A path under [`BUILTIN_ROOT`] without `.`, `..` and repeated separators (`\` is a
+/// separator too, as #{d:} splits at it on Windows). `..` stops at the root.
+#[cfg_attr(not(feature = "ext-catppuccin"), allow(dead_code))]
+fn normalise(rest: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for p in rest.split(['/', '\\']) {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    parts.join("/")
+}
+
+// ---- commands ------------------------------------------------------------------------
+
+/// Commands the extensions add, in the core's table format (name, alias, flags without
+/// value, flags with value). Their names start with `ai-`, which tmux never uses; the
+/// default build has none, so its list-commands is tmux's. They are appended to the
+/// core table at compile time (see `server/cmds.rs`), so lookup, flag parsing and
+/// list-commands treat them as any command; [`command`] runs them.
+pub const COMMANDS: &[(&str, &str, &str, &str)] = {
+    #[cfg(feature = "ext-ai-sessions")]
+    {
+        &ai_sessions::COMMANDS
+    }
+    #[cfg(not(feature = "ext-ai-sessions"))]
+    {
+        &[]
+    }
+};
+
+/// Argument counts of [`COMMANDS`] (min, max; -1 is no limit), as the core's ARG_COUNTS.
+pub const ARG_COUNTS: &[(&str, i32, i32)] = {
+    #[cfg(feature = "ext-ai-sessions")]
+    {
+        &ai_sessions::ARG_COUNTS
+    }
+    #[cfg(not(feature = "ext-ai-sessions"))]
+    {
+        &[]
+    }
+};
+
+/// Usage strings of [`COMMANDS`] for list-commands, as the core's USAGE.
+pub const USAGE: &[(&str, &str)] = {
+    #[cfg(feature = "ext-ai-sessions")]
+    {
+        &ai_sessions::USAGE
+    }
+    #[cfg(not(feature = "ext-ai-sessions"))]
+    {
+        &[]
+    }
+};
+
+/// Runs one of [`COMMANDS`] (`name` is its full name, its flags parsed). None for a
+/// name that is not an extension command. They fail while [`enabled`] is false.
+pub fn command(_srv: &mut Server, _name: &str, _o: &Opts, _ctx: &mut Ctx) -> Option<Result<Flow, String>> {
+    if !COMMANDS.iter().any(|c| c.0 == _name) {
+        return None;
+    }
+    if !enabled() {
+        return Some(Err(format!("{_name}: extensions are turned off ({NO_EXT_ENV})")));
+    }
+    #[cfg(feature = "ext-ai-sessions")]
+    if let Some(r) = ai_sessions::command(_srv, _name, _o, _ctx) {
+        return Some(r);
+    }
+    None
+}
+
+/// Appends `b` to `a` at compile time (the command tables). `N` must be the sum of the
+/// lengths and `a` must not be empty.
+pub const fn concat<T: Copy, const N: usize>(a: &[T], b: &[T]) -> [T; N] {
+    assert!(a.len() + b.len() == N);
+    let mut out = [a[0]; N];
+    let mut i = 0;
+    while i < b.len() {
+        out[a.len() + i] = b[i];
+        i += 1;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        out[i] = a[i];
+        i += 1;
+    }
+    out
+}
+
+// ---- formats, timers, events ---------------------------------------------------------
+
+/// A format variable the core does not know (asked before options of the same name).
+/// `sid`, `wid` and `pane` are the target with format_defaults applied.
+pub fn format_var(_srv: &Server, _name: &str, _client: Option<ClientId>, _sid: Option<SessId>, _wid: Option<WinId>, _pane: Option<PaneId>) -> Option<String> {
+    #[cfg(feature = "ext-ai-sessions")]
+    if enabled() {
+        return ai_sessions::format_var(_srv, _name, _pane);
+    }
+    None
+}
+
+/// Once a second on the server loop (tick_second). Must not block: slow work goes to a
+/// helper thread that answers with an [`Event`].
+pub fn tick(_srv: &mut Server) {
+    #[cfg(feature = "ext-ai-sessions")]
+    if enabled() {
+        ai_sessions::tick(_srv);
+    }
+}
+
+/// What the extensions' helper threads send back to the server loop
+/// (`server::Event::Ext`). Uninhabited without extensions that use it.
+pub enum Event {
+    /// ext-ai-sessions: the agents found in the panes.
+    #[cfg(feature = "ext-ai-sessions")]
+    Ai(ai_sessions::Event),
+}
+
+/// Handles an [`Event`] on the server loop.
+pub fn handle_event(_srv: &mut Server, ev: Event) {
+    match ev {
+        #[cfg(feature = "ext-ai-sessions")]
+        Event::Ai(ev) => ai_sessions::handle(_srv, ev),
+    }
+}
+
+/// The extensions' part of the server state (`Server::ext`).
+#[derive(Default)]
+pub struct State {
+    /// ext-ai-sessions: the agents found and the snapshot written.
+    #[cfg(feature = "ext-ai-sessions")]
+    pub(crate) ai: ai_sessions::State,
+}
+
+/// The server is going (kill-server, its last session gone, a signal): before its panes
+/// are killed.
+pub fn server_exiting(_srv: &mut Server) {
+    #[cfg(feature = "ext-ai-sessions")]
+    ai_sessions::server_exiting(_srv);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_paths_normalise() {
+        assert_eq!(normalise("catppuccin/status/../utils/status_module.conf"), "catppuccin/utils/status_module.conf");
+        assert_eq!(normalise("./catppuccin//themes/./x.conf"), "catppuccin/themes/x.conf");
+        assert_eq!(normalise("../../catppuccin\\utils\\a.conf"), "catppuccin/utils/a.conf");
+    }
+
+    #[test]
+    fn concat_tables() {
+        const A: &[u8] = &[1, 2];
+        const B: &[u8] = &[3];
+        const C: [u8; 3] = concat(A, B);
+        assert_eq!(C, [1, 2, 3]);
+        const D: [u8; 2] = concat(A, &[]);
+        assert_eq!(D, [1, 2]);
+    }
+
+    #[test]
+    fn version_suffix_lists_features() {
+        let s = version_suffix();
+        assert_eq!(s.is_empty(), FEATURES.is_empty());
+        for f in FEATURES {
+            assert!(s.contains(&format!("+{f}")), "{s}");
+        }
+    }
+}

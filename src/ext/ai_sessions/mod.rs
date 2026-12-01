@@ -1,0 +1,497 @@
+//! ext-ai-sessions: remembers which AI agent sessions (Claude Code, Codex, Antigravity)
+//! run in which tmux session and window, and brings back only those after the server
+//! has gone (a reboot, a crash, kill-server).
+//!
+//! - Every few seconds a helper thread looks at what runs under each pane
+//!   ([`detect`]); the server loop turns the answer into a snapshot (session, window,
+//!   pane, layout, directory, agent, session id) and writes it when it changed
+//!   ([`snapshot`]). An agent that ended drops out of the next snapshot (once two looks
+//!   agree, so that panes dying while the machine shuts down do not empty it); while
+//!   the server goes away the snapshot is left as it is.
+//! - When the server starts, after the configuration and the theme, once it owns its
+//!   socket and before the first client's command, the snapshot is restored (`@ai-restore off` turns that
+//!   off) and renamed to `<file>.restored`. Each window gets back its session, index
+//!   and name; its agent panes start the default shell and have the agent's resume
+//!   command typed into them (`@ai-resume-<agent>`, `@ai-continue-<agent>`).
+//! - `ai-list`, `ai-save` and `ai-restore` show, write and restore by hand;
+//!   `#{pane_ai_agent}` and `#{pane_ai_session_id}` name a pane's agent.
+
+mod detect;
+mod json;
+mod procs;
+mod snapshot;
+
+use crate::opts::Opts;
+use crate::server::{Ctx, Flow, PaneId, Server, SessId};
+use snapshot::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+/// The panes are looked at every this many seconds (ticks).
+const SCAN_EVERY: u32 = 5;
+
+/// The commands of this extension: (name, alias, flags without value, flags with value).
+pub const COMMANDS: [(&str, &str, &str, &str); 3] = [("ai-list", "", "", ""), ("ai-restore", "", "n", ""), ("ai-save", "", "", "")];
+/// Their argument counts.
+pub const ARG_COUNTS: [(&str, i32, i32); 3] = [("ai-list", 0, 0), ("ai-restore", 0, 0), ("ai-save", 0, 0)];
+/// Their usage strings.
+pub const USAGE: [(&str, &str); 3] = [("ai-list", ""), ("ai-restore", "[-n]"), ("ai-save", "")];
+
+/// The server state of this extension.
+#[derive(Default)]
+pub struct State {
+    /// The agent in each pane, as last found.
+    found: HashMap<PaneId, detect::Found>,
+    detector: Option<Arc<Mutex<detect::Detector>>>,
+    /// A look is running on the helper thread.
+    busy: bool,
+    ticks: u32,
+    /// The entries this server last wrote (None before its first write: an older
+    /// snapshot is not replaced by an empty one).
+    written: Option<Vec<Entry>>,
+    /// The keys (Entry::key) of a look that lacked some of those written: the removal is
+    /// written when the next look has the same keys.
+    pending: Option<Vec<String>>,
+    /// The agent sessions this server restored (Entry::key).
+    restored: HashSet<String>,
+    /// The server is going: nothing more is written.
+    exiting: bool,
+    /// The server owns its socket ([`server_listening`]).
+    listening: bool,
+    /// The automatic restore was reached before that: it runs then.
+    restore_due: bool,
+}
+
+/// What the helper thread sends back: the agents found (None if the look failed).
+pub enum Event {
+    Found(Option<Vec<detect::Found>>),
+}
+
+/// The snapshot file of this server (None when there is no home or state directory).
+fn file() -> Option<PathBuf> {
+    static FILE: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| Some(snapshot::file(&snapshot::state_dir()?, &snapshot::own_label())));
+    FILE.clone()
+}
+
+fn detector(srv: &mut Server) -> Arc<Mutex<detect::Detector>> {
+    srv.ext.ai.detector.get_or_insert_with(|| Arc::new(Mutex::new(detect::Detector::new(detect::Dirs::from_env())))).clone()
+}
+
+/// The live panes, for a look.
+fn pane_requests(srv: &Server) -> Vec<detect::PaneReq> {
+    srv.panes
+        .values()
+        .filter(|p| p.dead.is_none())
+        .map(|p| detect::PaneReq { id: p.id, generation: p.generation, pid: p.pid, path: if p.current_path.is_empty() { p.start_path.clone() } else { p.current_path.clone() } })
+        .collect()
+}
+
+/// Once a second: every [`SCAN_EVERY`] seconds a look on the helper thread.
+pub fn tick(srv: &mut Server) {
+    let st = &mut srv.ext.ai;
+    if st.exiting || st.busy {
+        return;
+    }
+    st.ticks = st.ticks.wrapping_add(1);
+    if st.ticks % SCAN_EVERY != 1 {
+        return;
+    }
+    let req = pane_requests(srv);
+    let det = detector(srv);
+    let tx = srv.tx.clone();
+    let spawned = std::thread::Builder::new().name("ai-sessions".into()).spawn(move || {
+        // always answer, so that a failed look does not stop the next ones
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| det.lock().unwrap_or_else(|e| e.into_inner()).scan(&req))).ok();
+        let _ = tx.send(crate::server::Event::Ext(super::Event::Ai(Event::Found(found))));
+    });
+    srv.ext.ai.busy = spawned.is_ok();
+}
+
+pub fn handle(srv: &mut Server, ev: Event) {
+    match ev {
+        Event::Found(found) => {
+            srv.ext.ai.busy = false;
+            if srv.ext.ai.exiting {
+                return;
+            }
+            if let Some(found) = found {
+                set_found(srv, found);
+                if let Err(e) = save(srv, false) {
+                    crate::server::log(&format!("ai-sessions: {e}"));
+                }
+            }
+        }
+    }
+}
+
+/// Keeps what was found in panes that are still the ones looked at.
+fn set_found(srv: &mut Server, found: Vec<detect::Found>) {
+    let live = |f: &detect::Found| srv.panes.get(&f.pane).is_some_and(|p| p.generation == f.generation && p.dead.is_none());
+    let found = found.into_iter().filter(live).map(|f| (f.pane, f)).collect();
+    srv.ext.ai.found = found;
+}
+
+/// The server is going away: the snapshot stays as it is.
+pub fn server_exiting(srv: &mut Server) {
+    srv.ext.ai.exiting = true;
+}
+
+/// The current entries, in session, window and pane order.
+fn entries(srv: &Server) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for f in srv.ext.ai.found.values() {
+        let Some(p) = srv.panes.get(&f.pane).filter(|p| p.generation == f.generation && p.dead.is_none()) else { continue };
+        let Some(wid) = srv.window_of(p.id) else { continue };
+        let Some(w) = srv.windows.get(&wid) else { continue };
+        // the window's oldest session (a group's first), at its first index there
+        let Some((sid, idx)) = srv.sessions.iter().filter_map(|(sid, s)| s.links.iter().find(|(_, w)| **w == wid).map(|(i, _)| (*sid, *i))).min() else {
+            continue;
+        };
+        let panes = w.panes();
+        let base = srv.opt_window_num(Some(wid), "pane-base-index").max(0) as usize;
+        out.push(Entry {
+            session: srv.sessions[&sid].name.clone(),
+            window_index: idx,
+            window_name: w.name.clone(),
+            automatic_rename: srv.opt_window(Some(wid), "automatic-rename") == "on",
+            pane_index: (panes.iter().position(|x| *x == p.id).unwrap_or(0) + base) as u32,
+            window_layout: srv.window_layout(wid, false, None).unwrap_or_default(),
+            window_panes: panes.len() as u32,
+            cwd: f.cwd.clone(),
+            agent: f.agent,
+            session_id: f.session_id.clone(),
+        });
+    }
+    out.sort_by(|a, b| (&a.session, a.window_index, a.pane_index).cmp(&(&b.session, b.window_index, b.pane_index)));
+    out
+}
+
+/// Writes the snapshot if it changed (always with `force`). Without `force` it is not
+/// written while the server has no sessions (it is going), nor emptied by a server that
+/// has not written one yet, and an agent that is gone is left out only once two looks
+/// agree. Some(file) when it was written.
+fn save(srv: &mut Server, force: bool) -> Result<Option<PathBuf>, String> {
+    let entries = entries(srv);
+    let no_sessions = srv.sessions.is_empty();
+    let st = &mut srv.ext.ai;
+    if !force {
+        if no_sessions || st.written.as_ref() == Some(&entries) {
+            st.pending = None;
+            return Ok(None);
+        }
+        if st.written.is_none() && entries.is_empty() {
+            return Ok(None);
+        }
+        // (only which agents run is compared: a layout or name that changes between the
+        // two looks does not hold the removal back)
+        let keys: Vec<String> = entries.iter().map(Entry::key).collect();
+        let gone = st.written.as_ref().is_some_and(|old| old.iter().any(|o| !keys.contains(&o.key())));
+        if gone && st.pending.as_ref() != Some(&keys) {
+            st.pending = Some(keys);
+            return Ok(None);
+        }
+    }
+    let path = file().ok_or("no directory for the snapshot (HOME or LOCALAPPDATA)")?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    snapshot::write_atomic(&path, &snapshot::to_json(&entries, now)).map_err(|e| format!("{}: {e}", path.display()))?;
+    st.written = Some(entries);
+    st.pending = None;
+    Ok(Some(path))
+}
+
+// ---- restore -------------------------------------------------------------------------------
+
+/// The marker item queued after the configuration (and the theme): the automatic
+/// restore.
+static RESTORE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::server::internal_mark("ext-ai-restore"));
+
+/// The items to run after the startup configuration.
+pub fn after_config() -> Vec<Vec<String>> {
+    vec![vec![RESTORE.clone()]]
+}
+
+/// Runs [`after_config`]'s item: true when `cmd` was it. The restore waits until the
+/// server owns its socket ([`server_listening`]): a server that loses the race to start
+/// (or cannot listen) must not use up the snapshot. Either way it runs before the first
+/// client's command, which can only come once the server listens.
+pub fn queue_item(srv: &mut Server, cmd: &[String]) -> bool {
+    if cmd.first() != Some(&*RESTORE) {
+        return false;
+    }
+    if srv.ext.ai.listening {
+        auto_restore(srv);
+    } else {
+        srv.ext.ai.restore_due = true;
+    }
+    true
+}
+
+/// The server owns its socket: the automatic restore, if the configuration has been run.
+pub fn server_listening(srv: &mut Server) {
+    srv.ext.ai.listening = true;
+    if std::mem::take(&mut srv.ext.ai.restore_due) {
+        auto_restore(srv);
+    }
+}
+
+/// Whether a user option says off.
+fn off(v: Option<&str>) -> bool {
+    super::is_off(v)
+}
+
+/// The automatic restore at server start: the snapshot is renamed to `.restored` first
+/// (a server that dies while restoring does not restore it again), then restored.
+fn auto_restore(srv: &mut Server) {
+    if off(srv.opts_session.get("@ai-restore")) || off(srv.opts_server.get("@ai-restore")) {
+        return;
+    }
+    let Some(path) = file() else { return };
+    let text = match snapshot::read_snapshot(&path) {
+        Ok(Some(t)) => t,
+        Ok(None) => return,
+        Err(e) => {
+            srv.add_message(&format!("ai-sessions: not restored, {}: {e}", path.display()));
+            return;
+        }
+    };
+    let backup = snapshot::restored_file(&path);
+    if let Err(e) = std::fs::rename(&path, &backup) {
+        srv.add_message(&format!("ai-sessions: not restored, {} cannot be renamed: {e}", path.display()));
+        return;
+    }
+    match snapshot::from_json(&text) {
+        Ok((entries, refused)) => {
+            let (done, errors) = restore(srv, &entries, false);
+            let mut msg = format!("ai-sessions: restored {} of {} panes from {}", done.len(), entries.len() + refused, backup.display());
+            if refused > 0 {
+                msg.push_str(&format!(" ({refused} refused)"));
+            }
+            srv.add_message(&msg);
+            for e in errors {
+                srv.add_message(&format!("ai-sessions: {e}"));
+            }
+        }
+        Err(e) => srv.add_message(&format!("ai-sessions: {}: {e}", backup.display())),
+    }
+}
+
+/// Restores `entries`, skipping agent sessions that run in this server or that it
+/// restored already. With `dry_run` nothing is done. The lines of what was (or would
+/// be) restored, and errors.
+fn restore(srv: &mut Server, entries: &[Entry], dry_run: bool) -> (Vec<String>, Vec<String>) {
+    let running: HashSet<String> = entries_now(srv).iter().map(Entry::key).collect();
+    let mut windows: BTreeMap<(String, u32), Vec<&Entry>> = BTreeMap::new();
+    // (an agent session is restored once, also when the file names it in two windows)
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut sorted: Vec<&Entry> = entries.iter().collect();
+    sorted.sort_by(|a, b| (&a.session, a.window_index, a.pane_index).cmp(&(&b.session, b.window_index, b.pane_index)));
+    for e in sorted {
+        let key = e.key();
+        if running.contains(&key) || srv.ext.ai.restored.contains(&key) || !seen.insert(key) {
+            continue;
+        }
+        windows.entry((e.session.clone(), e.window_index)).or_default().push(e);
+    }
+    let (mut done, mut errors) = (Vec::new(), Vec::new());
+    for (_, mut group) in windows {
+        group.sort_by_key(|e| e.pane_index);
+        let option = |name: &str| srv.opts_session.get(name).map(str::to_string);
+        let commands: Vec<(&Entry, String)> = group.iter().filter_map(|e| Some((*e, snapshot::resume_command(e.agent, e.session_id.as_deref(), option)?))).collect();
+        if commands.is_empty() {
+            continue;
+        }
+        let line = |e: &Entry, cmd: &str| format!("{}:{}.{} {} {} {}: {cmd}", e.session, e.window_index, e.pane_index, e.agent.name(), e.session_id.as_deref().unwrap_or("-"), e.cwd);
+        if dry_run {
+            done.extend(commands.iter().map(|(e, c)| line(e, c)));
+            continue;
+        }
+        match restore_window(srv, &commands) {
+            Ok(()) => {
+                for (e, c) in &commands {
+                    srv.ext.ai.restored.insert(e.key());
+                    done.push(line(e, c));
+                }
+            }
+            Err(err) => errors.push(format!("{}:{}: {err}", group[0].session, group[0].window_index)),
+        }
+    }
+    (done, errors)
+}
+
+/// The entries of what runs now (the agents last found).
+fn entries_now(srv: &Server) -> Vec<Entry> {
+    entries(srv)
+}
+
+/// Runs a command as the configuration would (no client), and the pane it made.
+fn run(srv: &mut Server, argv: &[&str]) -> Result<Option<PaneId>, String> {
+    let before: HashSet<PaneId> = srv.panes.keys().copied().collect();
+    srv.exec(argv.iter().map(|s| s.to_string()).collect(), &mut Ctx::default())?;
+    let mut new: Vec<PaneId> = srv.panes.keys().copied().filter(|p| !before.contains(p)).collect();
+    new.sort_unstable();
+    Ok(new.pop())
+}
+
+/// The session named `name`.
+fn session_named(srv: &Server, name: &str) -> Option<SessId> {
+    srv.sessions.values().find(|s| s.name == name).map(|s| s.id)
+}
+
+/// One window of agents: its session (made if missing), the window at its index (the
+/// next free one if that is taken) with its name, a pane per agent (each starting the
+/// default shell in its directory), the layout, and each agent's command typed in.
+/// Names and directories are passed as arguments (`#` doubled: -s, -n and -c are
+/// formats), never through a shell.
+fn restore_window(srv: &mut Server, commands: &[(&Entry, String)]) -> Result<(), String> {
+    let first = commands[0].0;
+    let esc = |s: &str| s.replace('#', "##");
+    let window_of = |srv: &Server, sid: SessId, pane: PaneId| {
+        let wid = srv.window_of(pane)?;
+        srv.sessions.get(&sid)?.links.iter().find(|(_, w)| **w == wid).map(|(i, _)| *i)
+    };
+    let mut new_window: Vec<&str> = Vec::new();
+    let name = esc(&first.window_name);
+    if !first.window_name.is_empty() {
+        new_window.extend(["-n", name.as_str()]);
+    }
+    let cwd = esc(&first.cwd);
+    new_window.extend(["-c", cwd.as_str()]);
+    let pane = match session_named(srv, &first.session) {
+        None => {
+            let session = esc(&first.session);
+            let mut argv = vec!["new-session", "-d", "-s", session.as_str()];
+            argv.extend(&new_window);
+            let pane = run(srv, &argv)?.ok_or("no pane made")?;
+            let sid = session_named(srv, &first.session).ok_or("session not made")?;
+            let wanted = first.window_index;
+            if window_of(srv, sid, pane) != Some(wanted) {
+                // (a new session has only this window: the index is free)
+                run(srv, &["move-window", "-s", &format!("%{pane}"), "-t", &format!("${sid}:{wanted}")])?;
+            }
+            pane
+        }
+        Some(sid) => {
+            let links = &srv.sessions[&sid].links;
+            let idx = (first.window_index..=u32::MAX).find(|i| !links.contains_key(i)).ok_or("no free window index")?;
+            let target = format!("${sid}:{idx}");
+            let mut argv = vec!["new-window", "-d", "-t", target.as_str()];
+            argv.extend(&new_window);
+            run(srv, &argv)?.ok_or("no pane made")?
+        }
+    };
+    if first.automatic_rename && !first.window_name.is_empty() {
+        run(srv, &["set-option", "-w", "-t", &format!("%{pane}"), "automatic-rename", "on"])?;
+    }
+    let mut panes = vec![pane];
+    for (e, _) in &commands[1..] {
+        let cwd = esc(&e.cwd);
+        let prev = format!("%{}", panes[panes.len() - 1]);
+        let new = run(srv, &["split-window", "-d", "-t", &prev, "-c", &cwd])?.ok_or("no pane made")?;
+        panes.push(new);
+    }
+    if panes.len() > 1 {
+        let target = format!("%{pane}");
+        let saved = (panes.len() as u32 == first.window_panes && !first.window_layout.is_empty()).then_some(first.window_layout.as_str());
+        if saved.is_none_or(|l| run(srv, &["select-layout", "-t", &target, l]).is_err()) {
+            run(srv, &["select-layout", "-t", &target, "tiled"])?;
+        }
+    }
+    for (p, (_, cmd)) in panes.iter().zip(commands) {
+        let target = format!("%{p}");
+        run(srv, &["send-keys", "-t", &target, "-l", cmd])?;
+        run(srv, &["send-keys", "-t", &target, "Enter"])?;
+    }
+    Ok(())
+}
+
+// ---- commands and formats ------------------------------------------------------------------
+
+/// Runs `ai-list`, `ai-save` or `ai-restore`.
+pub fn command(srv: &mut Server, name: &str, o: &Opts, ctx: &mut Ctx) -> Option<Result<Flow, String>> {
+    let path = file();
+    let shown = path.as_ref().map_or_else(|| "(none)".to_string(), |p| p.display().to_string());
+    Some(match name {
+        "ai-list" => {
+            let mut out = format!("snapshot: {shown}\n");
+            for e in entries(srv) {
+                out.push_str(&format!("{}:{}.{} {} {} {}\n", e.session, e.window_index, e.pane_index, e.agent.name(), e.session_id.as_deref().unwrap_or("-"), e.cwd));
+            }
+            ctx.out.push_str(&out);
+            Ok(Flow::Next)
+        }
+        "ai-save" => {
+            // a look now, unless the helper thread is looking (the server loop never waits
+            // for it): then what was found last is written
+            let req = pane_requests(srv);
+            let det = detector(srv);
+            let found = match det.try_lock() {
+                Ok(mut d) => Some(d.scan(&req)),
+                Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().scan(&req)),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            if let Some(found) = found {
+                set_found(srv, found);
+            }
+            save(srv, true).map(|_| Flow::Next)
+        }
+        "ai-restore" => {
+            let Some(path) = path else { return Some(Err("no directory for the snapshot (HOME or LOCALAPPDATA)".into())) };
+            let backup = snapshot::restored_file(&path);
+            let text = match snapshot::read_snapshot(&path).and_then(|t| match t {
+                Some(t) => Ok(Some(t)),
+                None => snapshot::read_snapshot(&backup),
+            }) {
+                Ok(Some(t)) => t,
+                Ok(None) => return Some(Err(format!("no snapshot: {shown}"))),
+                Err(e) => return Some(Err(format!("{shown}: {e}"))),
+            };
+            let (entries, _) = match snapshot::from_json(&text) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(format!("{shown}: {e}"))),
+            };
+            let (done, errors) = restore(srv, &entries, o.has('n'));
+            if o.has('n') {
+                for l in done {
+                    ctx.out.push_str(&l);
+                    ctx.out.push_str("\n");
+                }
+            }
+            if errors.is_empty() { Ok(Flow::Next) } else { Err(errors.join("\n")) }
+        }
+        _ => return None,
+    })
+}
+
+/// `#{pane_ai_agent}` (claude, codex, agy or empty) and `#{pane_ai_session_id}`.
+pub fn format_var(srv: &Server, name: &str, pane: Option<PaneId>) -> Option<String> {
+    let found = || pane.and_then(|p| srv.ext.ai.found.get(&p)).filter(|f| srv.panes.get(&f.pane).is_some_and(|p| p.generation == f.generation));
+    match name {
+        "pane_ai_agent" => Some(found().map(|f| f.agent.name().to_string()).unwrap_or_default()),
+        "pane_ai_session_id" => Some(found().and_then(|f| f.session_id.clone()).unwrap_or_default()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_tables_agree() {
+        for (c, a, u) in COMMANDS.iter().zip(ARG_COUNTS).zip(USAGE).map(|((c, a), u)| (c, a, u)) {
+            assert!(c.0.starts_with("ai-") && c.1.is_empty());
+            assert_eq!((c.0, c.0), (a.0, u.0));
+        }
+    }
+
+    #[test]
+    fn options_say_off() {
+        for v in ["off", "OFF", " no", "false", "0", "none"] {
+            assert!(off(Some(v)), "{v}");
+        }
+        for v in [None, Some("on"), Some(""), Some("1")] {
+            assert!(!off(v), "{v:?}");
+        }
+    }
+}

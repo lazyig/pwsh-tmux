@@ -17,8 +17,13 @@ pub fn command_names() -> impl Iterator<Item = &'static str> {
     COMMANDS.iter().map(|c| c.0)
 }
 
-/// (name, alias, flags without value, flags with value)
-const COMMANDS: &[(&str, &str, &str, &str)] = &[
+/// (name, alias, flags without value, flags with value): tmux's commands, then the
+/// extensions' (none without ext features).
+const COMMANDS: &[(&str, &str, &str, &str)] = &ALL_COMMANDS;
+const ALL_COMMANDS: [(&str, &str, &str, &str); TMUX_COMMANDS.len() + crate::ext::COMMANDS.len()] = crate::ext::concat(TMUX_COMMANDS, crate::ext::COMMANDS);
+
+/// tmux 3.8's commands.
+const TMUX_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("attach-session", "attach", "dErx", "cfst"),
     ("bind-key", "bind", "nr", "TN"),
     ("break-pane", "breakp", "abdPW", "FnstLxXyY"),
@@ -123,8 +128,17 @@ pub fn canonical(name: &str) -> Option<&'static str> {
         return Some(c.0);
     }
     // unique prefix, like tmux
-    let m: Vec<&(&str, &str, &str, &str)> = COMMANDS.iter().filter(|c| c.0.starts_with(name)).collect();
-    if m.len() == 1 { Some(m[0].0) } else { None }
+    let m = prefix_matches(name);
+    if m.len() == 1 { Some(m[0]) } else { None }
+}
+
+/// The commands `name` is a prefix of. tmux's own commands are matched first, so the
+/// extensions' commands (crate::ext::COMMANDS, none in the default build) never make a
+/// tmux prefix such as `a` ambiguous: they match by prefix only when no tmux command does.
+fn prefix_matches(name: &str) -> Vec<&'static str> {
+    let of = |t: &'static [(&'static str, &'static str, &'static str, &'static str)]| t.iter().map(|c| c.0).filter(|c| c.starts_with(name)).collect::<Vec<_>>();
+    let m = of(TMUX_COMMANDS);
+    if m.is_empty() { of(crate::ext::COMMANDS) } else { m }
 }
 
 /// Whether a command starts the server when none is running (tmux's CMD_STARTSERVER:
@@ -606,7 +620,7 @@ fn print_built_command(words: Vec<(String, bool)>, aliases: &[String], expand: b
     }
     let args: Vec<(String, bool)> = words.into_iter().skip(1).map(|(a, brace)| if brace { (format!("{{ {a} }}"), true) } else { (a, false) }).collect();
     let full = canonical(&name).ok_or_else(|| {
-        let m: Vec<&str> = COMMANDS.iter().map(|c| c.0).filter(|c| c.starts_with(name.as_str())).collect();
+        let m = prefix_matches(&name);
         if m.len() > 1 { format!("ambiguous command: {name}, could be: {}", m.join(", ")) } else { format!("unknown command: {name}") }
     })?;
     let spec = COMMANDS.iter().find(|c| c.0 == full).unwrap();
@@ -5019,6 +5033,31 @@ impl Server {
                         }
                         continue;
                     }
+                    // a file the extensions compiled in (pwsh-tmux-builtin:/...), read
+                    // like one on disk
+                    if let Some(builtin) = crate::ext::builtin_file(&pat) {
+                        let Ok((name, text)) = builtin else {
+                            if !o.has('q') {
+                                errors.push(format!("No such file or directory: {pat}"));
+                            }
+                            continue;
+                        };
+                        found += 1;
+                        match self.load_text(text, &name, o.has('n'), o.has('v'), ctx) {
+                            Ok((mut cmds, verbose)) => {
+                                for v in verbose {
+                                    ctx.out.push_str(&v);
+                                    ctx.out.push('\n');
+                                }
+                                if let Some(push) = cmds.first_mut() {
+                                    push.push("s".into());
+                                }
+                                injected.extend(cmds);
+                            }
+                            Err(e) => causes.push(e),
+                        }
+                        continue;
+                    }
                     let path = self.resolve_path(ctx, &pat);
                     let files = glob_files(&path);
                     // cmdq_error(item, "%s: %s", strerror(ENOENT), path): the path as given
@@ -5309,7 +5348,8 @@ impl Server {
                 }
                 Ok(Flow::Next)
             }
-            _ => err(format!("{cmd}: not implemented")),
+            // the extensions' commands (crate::ext::COMMANDS)
+            _ => crate::ext::command(self, cmd, &o, ctx).unwrap_or_else(|| err(format!("{cmd}: not implemented"))),
         }
     }
 
@@ -6101,8 +6141,12 @@ const READ_ONLY_OK: &[&str] = &[
     "capture-pane", "refresh-client", "switch-client", "server-access", "copy-mode", "send-keys",
 ];
 
+/// Argument counts: tmux's, then the extensions' commands'.
+const ARG_COUNTS: &[(&str, i32, i32)] = &ALL_ARG_COUNTS;
+const ALL_ARG_COUNTS: [(&str, i32, i32); TMUX_ARG_COUNTS.len() + crate::ext::ARG_COUNTS.len()] = crate::ext::concat(TMUX_ARG_COUNTS, crate::ext::ARG_COUNTS);
+
 /// tmux 3.8's argument counts (args_parse's lower and upper; -1 is no limit).
-const ARG_COUNTS: &[(&str, i32, i32)] = &[
+const TMUX_ARG_COUNTS: &[(&str, i32, i32)] = &[
     ("attach-session", 0, 0),
     ("bind-key", 1, -1),
     ("break-pane", 0, 0),
@@ -6197,8 +6241,13 @@ const ARG_COUNTS: &[(&str, i32, i32)] = &[
     ("wait-for", 1, 1),
 ];
 
-/// tmux 3.8's usage strings, in cmd_table order (list-commands prints them in this order).
-const USAGE: &[(&str, &str)] = &[
+/// Usage strings: tmux's, then the extensions' commands' (list-commands prints them in
+/// this order).
+const USAGE: &[(&str, &str)] = &ALL_USAGE;
+const ALL_USAGE: [(&str, &str); TMUX_USAGE.len() + crate::ext::USAGE.len()] = crate::ext::concat(TMUX_USAGE, crate::ext::USAGE);
+
+/// tmux 3.8's usage strings, in cmd_table order.
+const TMUX_USAGE: &[(&str, &str)] = &[
     ("attach-session", "[-dErx] [-c working-directory] [-f flags] [-t target-session]"),
     ("bind-key", "[-nr] [-T key-table] [-N note] key [command [argument ...]]"),
     ("break-pane", "[-abdPW] [-F format] [-n window-name] [-s src-pane] [-t dst-window] [-x width] [-y height] [-X x-position] [-Y y-position]"),
