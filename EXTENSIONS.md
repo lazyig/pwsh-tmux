@@ -374,9 +374,11 @@ by mistake, it is **not a security boundary**.
 `waiting` comes only from `@ai_state`. When a pane's `@ai_state` becomes `waiting`
 (checked once a second) its window gets a bell, once, through tmux's alerts:
 `monitor-bell`, `bell-action`, `visual-bell`, the `alert-bell` hook and
-`#{window_bell_flag}` apply, so a status line that styles bell windows (the catppuccin
-theme of ext-catppuccin does) shows the window. It rings again only after the state was
-something else. For example, in a status line:
+`#{window_bell_flag}` apply, and `#{window_flags}` shows `!`. catppuccin's window tabs
+(ext-catppuccin) give every part its own colours, so `window-status-bell-style` does not
+show through, in tmux as here; `set -g @catppuccin_window_flags icon` makes them show a
+bell icon after the window's name. It rings again only after the state was something
+else. For example, in a status line:
 `#{?#{==:#{ai_state},waiting},⏳,}`.
 
 ### Telling pwsh-tmux what the agent does (hooks)
@@ -396,6 +398,7 @@ and macOS, and with Git Bash on Windows when it is installed:
 {
   "hooks": {
     "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state working", "timeout": 5}]}],
+    "PostToolUse": [{"hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state working", "timeout": 5}]}],
     "Notification": [{"matcher": "permission_prompt|idle_prompt|elicitation_dialog", "hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state waiting", "timeout": 5}]}],
     "Stop": [{"hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state idle", "timeout": 5}]}],
     "SessionEnd": [{"hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state ''", "timeout": 5}]}]
@@ -416,7 +419,9 @@ What to expect, from Claude Code's hook documentation: `Notification` comes late
 always. A permission prompt notifies after about 6 seconds, `idle_prompt` about 60
 seconds after a reply, and in a terminal only when you seem to be away from it, so
 `waiting` can lag or be missed. `Stop` does not run when you interrupt Claude (Esc), so
-`working` stays until the next prompt or `Stop`. `SessionEnd` clears the option, so
+`working` stays until the next prompt or `Stop`. Nothing reports that a permission prompt
+was answered: `PostToolUse` (after each tool call) sets `working` again once the approved
+tool has run; without it `waiting` stays until `Stop`. `SessionEnd` clears the option, so
 `#{ai_state}` falls back to what it can see (`idle`, `working`).
 
 **Codex** has lifecycle hooks with the same layout, in `~/.codex/hooks.json` (or
