@@ -1062,7 +1062,7 @@ pub struct Client {
     pub repeat_until: Option<Instant>,
     pub keyp: keys::Parser,
     pub input_state: input::InputState,
-    pub term_caps: BTreeMap<String, String>,
+    pub term_caps: features::Caps,
     /// terminal-overrides as they were when the terminal description was made
     /// (tty_term_create) or its features last changed (tty_update_features).
     pub term_overrides: Option<Vec<String>>,

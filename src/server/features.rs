@@ -1,7 +1,32 @@
 //! Terminal features of a client's outer terminal (tmux `terminal-features` / `-T`):
 //! what the renderer may send it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// A client's terminal capabilities: terminfo's with terminal-overrides applied
+/// (overrides). Clients whose terminal and overrides give the same capabilities as
+/// terminfo share one copy of them; a change makes the client its own.
+#[derive(Clone, Debug, Default)]
+pub struct Caps(Arc<BTreeMap<String, String>>);
+
+impl std::ops::Deref for Caps {
+    type Target = BTreeMap<String, String>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Caps {
+    pub fn insert(&mut self, name: String, value: String) -> Option<String> {
+        Arc::make_mut(&mut self.0).insert(name, value)
+    }
+
+    #[cfg(test)]
+    pub fn remove(&mut self, name: &str) -> Option<String> {
+        Arc::make_mut(&mut self.0).remove(name)
+    }
+}
 
 /// tmux's tty_features table, in its order (client_termfeatures lists features this way).
 pub const KNOWN: &[&str] = &[
@@ -336,13 +361,11 @@ mod tests {
 
 /// Apply terminfo overrides to the capabilities used by our VT renderer.
 /// String capabilities are retained so an explicit Ss/Se is never replaced by cstyle.
-pub fn overrides(term: &str, table: &[String], features: &mut Features) -> std::collections::BTreeMap<String, String> {
-    let mut caps = terminfo_capabilities(term);
-    // a terminfo entry without csr cannot scroll a region (render.rs, can_scroll); kept
-    // as `csr@` keeps it, which a later csr= override replaces
-    if !caps.is_empty() {
-        caps.entry("csr".into()).or_default();
-    }
+///
+/// terminfo's capabilities are shared with the other clients of the same terminal and
+/// copied only once an override changes them.
+pub fn overrides(term: &str, table: &[String], features: &mut Features) -> Caps {
+    let mut caps = Caps(terminfo_capabilities(term));
     for entry in table {
         let parts = override_tokens(entry);
         let mut parts = parts.iter().map(String::as_str);
@@ -370,7 +393,10 @@ pub fn overrides(term: &str, table: &[String], features: &mut Features) -> std::
                 if value.is_empty() { features.0.remove(feature); }
                 else { features.add(feature); }
             }
-            caps.insert(name.to_string(), decode_capability(&value));
+            let value = decode_capability(&value);
+            if caps.get(name) != Some(&value) {
+                caps.insert(name.to_string(), value);
+            }
         }
     }
     caps
@@ -432,13 +458,12 @@ pub fn codepoint_widths(entries: &[String]) -> Vec<(u32, u32, u16)> {
 
 /// Windows consoles have no terminfo database; use their native VT capabilities.
 #[cfg(windows)]
-fn terminfo_capabilities(_: &str) -> std::collections::BTreeMap<String, String> { Default::default() }
+fn terminfo_capabilities(_: &str) -> Arc<BTreeMap<String, String>> { Default::default() }
 
 #[cfg(unix)]
-fn terminfo_capabilities(term: &str) -> std::collections::BTreeMap<String, String> {
-    use std::collections::BTreeMap;
+fn terminfo_capabilities(term: &str) -> Arc<BTreeMap<String, String>> {
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<BTreeMap<String, BTreeMap<String, String>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<BTreeMap<String, Arc<BTreeMap<String, String>>>>> = OnceLock::new();
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
     if let Some(caps) = cache.get(term) { return caps.clone(); }
     let mut caps = BTreeMap::new();
@@ -454,6 +479,12 @@ fn terminfo_capabilities(term: &str) -> std::collections::BTreeMap<String, Strin
             }
         }
     }
+    // a terminfo entry without csr cannot scroll a region (render.rs, can_scroll); kept
+    // as `csr@` keeps it, which a later csr= override replaces
+    if !caps.is_empty() {
+        caps.entry("csr".into()).or_default();
+    }
+    let caps = Arc::new(caps);
     if cache.len() < 128 { cache.insert(term.to_string(), caps.clone()); }
     caps
 }
