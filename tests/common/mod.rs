@@ -327,10 +327,15 @@ impl Term {
     }
 
     pub fn wait_exit(&mut self) {
+        self.wait_exit_status();
+    }
+
+    /// Waits for the program to exit; how it did.
+    pub fn wait_exit_status(&mut self) -> portable_pty::ExitStatus {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(20) {
-            if self.child.try_wait().ok().flatten().is_some() {
-                return;
+            if let Some(status) = self.child.try_wait().ok().flatten() {
+                return status;
             }
             std::thread::sleep(Duration::from_millis(100));
         }

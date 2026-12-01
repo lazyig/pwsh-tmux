@@ -136,17 +136,23 @@ impl Pipe {
         unsafe { libc::write(self.w, b"x".as_ptr().cast(), 1) };
     }
 
-    fn drain(&self) {
+    /// Empties the pipe; true when it had been written to.
+    fn drain(&self) -> bool {
         let mut buf = [0u8; 64];
-        while unsafe { libc::read(self.r, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+        let mut any = false;
+        while unsafe { libc::read(self.r, buf.as_mut_ptr().cast(), buf.len()) } > 0 {
+            any = true;
+        }
+        any
     }
 
     /// Blocks until the pipe has been written to (or a signal interrupts the wait, or
-    /// `timeout_ms` passes unless it is -1), then empties it.
-    fn wait(&self, timeout_ms: libc::c_int) {
+    /// `timeout_ms` passes unless it is -1), then empties it; true when it had been
+    /// written to.
+    fn wait(&self, timeout_ms: libc::c_int) -> bool {
         let mut fds = libc::pollfd { fd: self.r, events: libc::POLLIN, revents: 0 };
         unsafe { libc::poll(&mut fds, 1, timeout_ms) };
-        self.drain();
+        self.drain()
     }
 }
 
@@ -222,9 +228,11 @@ fn errno_location() -> *mut libc::c_int {
     std::ptr::null_mut()
 }
 
+/// From a signal handler: writes to the pipe `fd` names (if any), keeping errno for the
+/// code the handler interrupted.
 #[cfg(unix)]
-extern "C" fn on_winch(_: libc::c_int) {
-    let fd = WINCH_FD.load(std::sync::atomic::Ordering::Relaxed);
+fn notify_from_handler(fd: &std::sync::atomic::AtomicI32) {
+    let fd = fd.load(std::sync::atomic::Ordering::Relaxed);
     if fd < 0 {
         return;
     }
@@ -234,6 +242,56 @@ extern "C" fn on_winch(_: libc::c_int) {
     if !errno.is_null() {
         unsafe { *errno = saved };
     }
+}
+
+#[cfg(unix)]
+extern "C" fn on_winch(_: libc::c_int) {
+    notify_from_handler(&WINCH_FD);
+}
+
+#[cfg(unix)]
+static HUP: std::sync::OnceLock<Option<Pipe>> = std::sync::OnceLock::new();
+#[cfg(unix)]
+static HUP_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(unix)]
+extern "C" fn on_hup(_: libc::c_int) {
+    notify_from_handler(&HUP_FD);
+}
+
+/// Catches SIGHUP, whatever the client inherited for it (ignored under nohup or by some
+/// launchers): tmux's client always sets its own handler (proc_set_signals) and leaves
+/// when the signal comes (client_signal). `hung_up` runs once, on a thread of its own,
+/// when it does. The handler (SA_RESTART, so other threads' blocking calls carry on) is
+/// reset by exec, so commands the client runs get SIGHUP's default as tmux's do.
+#[cfg(unix)]
+pub fn on_hangup(hung_up: impl FnOnce() + Send + 'static) {
+    let Some(pipe) = HUP
+        .get_or_init(|| {
+            let pipe = Pipe::new()?;
+            HUP_FD.store(pipe.w, std::sync::atomic::Ordering::Relaxed);
+            let installed = unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = on_hup as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                sa.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut()) == 0
+            };
+            if !installed {
+                HUP_FD.store(-1, std::sync::atomic::Ordering::Relaxed);
+                return None;
+            }
+            Some(pipe)
+        })
+        .as_ref()
+    else {
+        return;
+    };
+    std::thread::spawn(move || {
+        // a wait another signal interrupts wrote nothing
+        while !pipe.wait(-1) {}
+        hung_up();
+    });
 }
 
 /// Whether the kernel sends us SIGWINCH for the terminal `size` reads: it goes only to

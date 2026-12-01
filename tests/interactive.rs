@@ -380,9 +380,66 @@ fn terminal_closed_under_client() {
     let mut t = start(&ctx, "h");
     t.hangup();
     // the client exits (no busy loop on a dead console) and the session stays, detached
-    t.wait_exit();
+    let status = t.wait_exit_status();
     wait_for("detached", || !ctx.ok(&["ls"]).contains("attached"));
     ctx.ok(&["has-session", "-t", "h"]);
+    // Unix: SIGHUP, which tmux's client takes as a lost terminal (client_signal)
+    if cfg!(unix) {
+        assert_eq!((status.exit_code(), status.signal()), (1, None));
+        t.wait("lost tty", || t.raw_text().contains("[lost tty]"));
+    }
+}
+
+/// `sh -c` running the binary under test with SIGHUP ignored, as nohup or some
+/// launchers leave it.
+#[cfg(unix)]
+fn hup_ignored(args: &[&str]) -> Vec<std::ffi::OsString> {
+    let mut argv: Vec<std::ffi::OsString> = vec!["-c".into(), "trap '' HUP; exec \"$0\" \"$@\"".into(), binary()];
+    argv.extend(args.iter().map(|a| a.into()));
+    argv
+}
+
+/// tmux's client catches SIGHUP whatever it inherited (proc_set_signals): an attached
+/// client leaves with "[lost tty]" and is detached, a command client waiting on the
+/// server just ends, and a control client prints %exit.
+#[cfg(unix)]
+#[test]
+fn sighup_ends_clients_that_inherited_it_ignored() {
+    use std::process::{Command, Stdio};
+    let ctx = Ctx::new("hup-ignored");
+    ctx.ok(&["new-session", "-d", "-s", "h"]);
+    let mut cb = portable_pty::CommandBuilder::new("sh");
+    cb.args(hup_ignored(&["attach", "-t", "h"]));
+    isolate_pty(&mut cb);
+    cb.env("PWSH_TMUX_SOCKET", &ctx.socket);
+    cb.env("TERM", "xterm-256color");
+    let mut t = Term::spawn(cb, 80, 24);
+    t.wait_screen("attached", |s| s.contains("[h]"));
+    t.hangup();
+    let status = t.wait_exit_status();
+    assert_eq!((status.exit_code(), status.signal()), (1, None));
+    t.wait("lost tty", || t.raw_text().contains("[lost tty]"));
+    wait_for("detached", || ctx.ok(&["list-clients"]).is_empty());
+    ctx.ok(&["has-session", "-t", "h"]);
+
+    for (args, printed) in [(&["wait-for", "never"][..], ""), (&["-C", "attach", "-t", "h"][..], "%exit\n")] {
+        let mut c = Command::new("sh");
+        isolate(&mut c).env("PWSH_TMUX_SOCKET", &ctx.socket).args(hup_ignored(args));
+        let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let pid = child.id().to_string();
+        // a SIGHUP before the client has caught it is ignored: send it until it goes
+        let start = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(20), "{args:?} did not exit on SIGHUP");
+            Command::new("kill").args(["-HUP", &pid]).status().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(if printed.is_empty() { stdout.is_empty() } else { stdout.ends_with(printed) }, "{args:?} printed {stdout:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{args:?}");
+    }
 }
 
 #[test]

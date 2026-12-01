@@ -388,6 +388,21 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
     ];
     ident.extend(std::env::vars().map(|(k, v)| format!("{k}={v}")));
     let stream = Arc::new(stream);
+    // client_signal: SIGHUP ends the client, however it came ignored (set up after the
+    // server is started, which keeps what it inherited). Shutting the connection ends
+    // the read below, which then leaves as tmux does; the server detaches the client
+    // as it goes (tmux: MSG_EXITING).
+    #[cfg(unix)]
+    let hung_up = {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (set, stream) = (flag.clone(), stream.clone());
+        term::on_hangup(move || {
+            set.store(true, std::sync::atomic::Ordering::SeqCst);
+            let Stream::UdSocket(socket) = &*stream;
+            let _ = socket.inner().shutdown(std::net::Shutdown::Both);
+        });
+        flag
+    };
     let write_lock = Arc::new(Mutex::new(()));
     let post = {
         let stream = stream.clone();
@@ -403,6 +418,9 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
     let _ = post(C_IDENTIFY, &encode_args(&ident)) && post(C_COMMAND, &command_payload);
 
     let mut raw: Option<term::RawMode> = None;
+    // the server has attached this terminal client (client_attached: MSG_READY)
+    #[cfg(unix)]
+    let mut attached = false;
     let mut server_exiting = false;
     let mut control_started = false;
     let mut alternate = true;
@@ -497,6 +515,10 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 }
             }
             Ok((S_ATTACHED, payload)) => {
+                #[cfg(unix)]
+                {
+                    attached = true;
+                }
                 alternate = payload != b"no-clear";
                 if raw.is_none() {
                     match term::RawMode::enter() {
@@ -639,6 +661,27 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 post(C_RESUMED, b"");
             }
             Ok(_) => {}
+            #[cfg(unix)]
+            Err(_) if hung_up.load(std::sync::atomic::Ordering::SeqCst) => {
+                // client_signal, then client_main: an attached client leaves with
+                // "[lost tty]" and 1; any other just ends (a control client with its
+                // %exit), with 0
+                if attached {
+                    drop(raw.take());
+                    restore(&mut out, alternate);
+                    let _ = writeln!(out, "[lost tty]");
+                    let _ = out.flush();
+                    std::process::exit(1);
+                }
+                if g.control > 0 {
+                    let _ = out.write_all(b"%exit\n");
+                    if g.control == 2 {
+                        let _ = out.write_all(b"\x1b\\");
+                    }
+                    let _ = out.flush();
+                }
+                std::process::exit(0);
+            }
             Err(_) => {
                 let was_attached = raw.is_some();
                 drop(raw.take());
