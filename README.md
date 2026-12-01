@@ -57,6 +57,14 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.4.0 adds optional extensions, compiled in with `--features ext` and published
+as `tmux-ext-*` archives: windows numbered from 1 with the mouse on, the catppuccin theme
+built in, and AI agent sessions (Claude Code, Codex, Antigravity) brought back after a
+reboot or `kill-server` (see [`EXTENSIONS.md`](EXTENSIONS.md)). The plain `tmux-*`
+archives stay tmux 3.8, now also starting the server for `attach` and rechecking window
+names whenever `automatic-rename` is set, as tmux does, and reading
+`#{pane_current_path}` as the format is expanded on Unix. The client and server messages
+are unchanged from 0.3.2; restart existing servers (`kill-server`) to use the new server.
 Version 0.3.2 adds macOS: `#{pane_current_command}`, `#{pane_current_path}` and
 automatic-rename follow the pane there as in tmux. The server also removes its
 socket's lock file once it listens and keeps its log below 1 MiB. The client and

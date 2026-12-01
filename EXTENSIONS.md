@@ -27,7 +27,7 @@ build, so build one of the two at a time or give the other its own `--target-dir
 
 ```
 $ pwsh-tmux -V
-pwsh-tmux 0.3.2 (+ext-defaults +ext-catppuccin +ext-ai-sessions)
+pwsh-tmux 0.4.0 (+ext-defaults +ext-catppuccin +ext-ai-sessions)
 ```
 
 `#{version}` stays `3.8`, so configurations that check the tmux version work unchanged.
