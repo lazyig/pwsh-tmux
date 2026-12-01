@@ -70,6 +70,40 @@ pub(crate) fn check_render() -> bool {
 // While set, a frame is composed from scratch: nothing kept from earlier frames is used.
 thread_local! { static FROM_SCRATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
+/// What a client's frames keep for later frames, each part only while what it was made
+/// from is the same (which [`check_render`] checks).
+#[derive(Default)]
+pub struct RenderCache {
+    /// The status lines drawn from formats, by line (see [`Server::status_line`]).
+    status: std::cell::RefCell<Vec<Option<KeptStatusLine>>>,
+    /// The theme palette (see [`Server::client_palette`]).
+    pub(super) palette: std::cell::RefCell<Option<super::theme::KeptPalette>>,
+}
+
+/// A status line drawn from its format, with what it was drawn from: the format, the
+/// base style, the width, the target, the width rules and draw palette in force, the
+/// clock's second (and UTC offset) when the expansion read the clock, and what expanding
+/// the format and parsing the styles in the text asked of their variables.
+struct KeptStatusLine {
+    template: String,
+    base: Style,
+    width: u16,
+    target: Target,
+    widths: (Vec<(u32, u32, u16)>, bool),
+    palette: Option<[Color; 10]>,
+    clock: Option<(i64, i32)>,
+    expanded: std::rc::Rc<format::Trace>,
+    styled: std::rc::Rc<format::Trace>,
+    drawn: StatusCells,
+}
+
+/// A status line's cells, the mouse range of each and the link of each (style link=).
+type StatusCells = (Vec<Cell>, Vec<Option<format::Range>>, Vec<Option<String>>);
+
+// How many status lines were drawn from their formats rather than kept.
+#[cfg(test)]
+thread_local! { static STATUS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// How two frames composed for the same client differ, for [`check_render`]: None when
 /// they are the same in everything the client is sent or that is kept for later frames.
 fn render_difference(a: Option<&RenderState>, b: Option<&RenderState>) -> Option<String> {
@@ -123,7 +157,7 @@ fn render_difference(a: Option<&RenderState>, b: Option<&RenderState>) -> Option
 /// A frame composed from what earlier frames left differs from the one composed from
 /// scratch: say so wherever it can be seen (the server's stderr is not, so also its log
 /// and a file the test harness looks for) and panic.
-fn render_check_failed(cid: ClientId, diff: &str) -> ! {
+pub(super) fn render_check_failed(cid: ClientId, diff: &str) -> ! {
     let report = format!("render check failed for client {cid} (server {}): the frame composed from what earlier frames left is not the one composed from scratch\n{diff}\n", std::process::id());
     eprintln!("{report}");
     if !cfg!(test) {
@@ -980,14 +1014,6 @@ fn pane_number(panes: &[PaneId], base: usize, pane: Option<PaneId>) -> String {
 }
 
 impl Server {
-    /// A status line format. As status.c's format_defaults(ft, c, NULL, NULL, NULL), its
-    /// type is unknown (the window list entries are window formats); the target only
-    /// fills in what the client's session would.
-    fn expand_status_time(&self, t: Target, cid: ClientId, template: &str, ftype: &str) -> String {
-        let extra = HashMap::from([(vars::FORMAT_TYPE.to_string(), ftype.to_string())]);
-        format::expand_status_time(template, &vars::VarCtx { srv: self, t, client: Some(cid), extra })
-    }
-
     /// A pane status line (tmux window_make_pane_status): pane-border-format drawn over the
     /// border line in `width` cells; None cells keep the border. The ranges are what a click
     /// on the line hits (window_pane_status_get_range).
@@ -997,6 +1023,47 @@ impl Server {
         format::draw_line(&format::spans_with(&text, base, Some(&ctx)), width, base)
     }
 
+    /// Status line `line` drawn from `template` in `width` cells over `base`, for client
+    /// `cid` and target `t` (the status_redraw of one line): the line drawn last is used
+    /// again when it was drawn from the same, and the same questions get the same answers
+    /// (see [`format::Trace`]).
+    fn status_line(&self, cid: ClientId, line: usize, template: &str, base: Style, t: Target, width: u16) -> StatusCells {
+        // As status.c's format_defaults(ft, c, NULL, NULL, NULL), the format's type is
+        // unknown (the window list entries are window formats); the target only fills in
+        // what the client's session would. Its styles are parsed for the target.
+        let expanding = vars::VarCtx { srv: self, t, client: Some(cid), extra: HashMap::from([(vars::FORMAT_TYPE.to_string(), String::new())]) };
+        let styling = vars::VarCtx { srv: self, t, client: Some(cid), extra: HashMap::new() };
+        let draw = |expanding: &dyn format::Vars, styling: &dyn format::Vars| {
+            let text = format::expand_status_time(template, expanding);
+            format::layout_line_links(&format::spans_with(&text, base, Some(styling)), width as usize, base)
+        };
+        let Some(c) = self.clients.get(&cid).filter(|_| !FROM_SCRATCH.get()) else { return draw(&expanding, &styling) };
+        let now = format::now();
+        let second = (now.timestamp(), now.offset().local_minus_utc());
+        let palette = format::draw_palette();
+        let kept = c.render_cache.status.borrow_mut().get_mut(line).and_then(Option::take);
+        let kept = kept.filter(|k| {
+            k.template == template && k.base == base && k.width == width && k.target == t && k.palette == palette && crate::width::rules_are(&k.widths.0, k.widths.1)
+                && k.clock.is_none_or(|c| c == second) && k.expanded.holds(&expanding) && k.styled.holds(&styling)
+        });
+        let kept = kept.unwrap_or_else(|| {
+            #[cfg(test)]
+            STATUS_DRAWN.set(STATUS_DRAWN.get() + 1);
+            let (expand_recorder, style_recorder) = (format::Recorder::new(&expanding), format::Recorder::new(&styling));
+            let drawn = draw(&expand_recorder, &style_recorder);
+            let (expanded, styled) = (expand_recorder.trace(), style_recorder.trace());
+            let clock = (expanded.read_clock() || styled.read_clock()).then_some(second);
+            KeptStatusLine { template: template.into(), base, width, target: t, widths: crate::width::rules(), palette, clock, expanded, styled, drawn }
+        });
+        let drawn = kept.drawn.clone();
+        let mut status = c.render_cache.status.borrow_mut();
+        if status.len() <= line {
+            status.resize_with(line + 1, || None);
+        }
+        status[line] = Some(kept);
+        drawn
+    }
+
     pub fn render_all(&mut self) {
         self.notify_pane_themes();
         // a blocked client is not drawn to until its timer unblocks it (TTY_BLOCK)
@@ -1004,14 +1071,9 @@ impl Server {
             .filter_map(|(id, c)| (!c.block_maybe()).then_some(*id)).collect();
         for id in ids {
             // theme colours parsed without a client are drawn in this client's palette
-            let palette = vars::VarCtx { srv: self, t: Target::default(), client: Some(id), extra: HashMap::new() }.theme_palette();
+            let palette = self.client_palette(id);
             format::with_draw_palette(palette, || self.render(id));
         }
-    }
-
-    fn styled_spans(&self, text: &str, base: Style, t: Target, cid: ClientId) -> Vec<format::Span> {
-        let ctx = vars::VarCtx { srv: self, t, client: Some(cid), extra: HashMap::new() };
-        format::spans_with(text, base, Some(&ctx))
     }
 
     /// Expand a style option with the rendering client and target (options_string_to_style).
@@ -1357,7 +1419,9 @@ impl Server {
     /// kept from earlier frames is used) and the two must be the same.
     fn compose_into(&self, cid: ClientId, spare: Option<Frame>, frozen: Option<Frame>) -> Option<RenderState> {
         if !check_render() || FROM_SCRATCH.get() {
-            return self.compose_frame(cid, spare, frozen);
+            // what a frame shows of the time is of one time (and what was kept of it, see
+            // Server::status_line, is checked against that)
+            return format::with_clock_held(|| self.compose_frame(cid, spare, frozen));
         }
         // both see the same time (a status line's clock, the clock mode)
         format::with_clock_held(|| {
@@ -1625,8 +1689,7 @@ impl Server {
                 let (line, tags, links) = if !custom.is_empty() {
                     let base = self.status_style(sid, cid);
                     let cur = Target { sid: Some(sid), idx: Some(s.active), wid: Some(wid), pane: Some(win.active) };
-                    let text = self.expand_status_time(cur, cid, custom, "");
-                    format::layout_line_links(&self.styled_spans(&text, base, cur, cid), cw as usize, base)
+                    self.status_line(cid, i as usize, custom, base, cur, cw)
                 } else {
                     (vec![Cell { text: " ".into(), style: self.status_style(sid, cid) }; cw as usize], vec![None; cw as usize], vec![None; cw as usize])
                 };
@@ -2926,6 +2989,100 @@ mod scroll_tests {
         // the line, the scroll, the status line and the cursor: not 39 lines of 100 bytes
         assert!(bytes / 40 < 400, "{} bytes a line", bytes / 40);
         same_as_full_redraw(&mut srv, &frames, &term, "one line");
+        kill(&mut srv);
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+    use super::super::pan::tests::{clients, kill, run};
+
+    /// Client 1 (80x24) attached to a new session.
+    fn attached() -> Server {
+        let (mut srv, _) = clients((80, 24), None);
+        run(&mut srv, 1, &["new-session", "-d", "-s", "s", "-x", "80", "-y", "23"]).unwrap();
+        let sid = *srv.sessions.keys().next().unwrap();
+        srv.attach_client(1, sid);
+        srv
+    }
+
+    /// Renders client 1 (checked against a frame composed from scratch); returns its
+    /// status line and how many status lines were drawn from their formats so far.
+    fn redraw(srv: &mut Server) -> (String, usize) {
+        srv.clients.get_mut(&1).unwrap().dirty = true;
+        srv.render_all();
+        let f = &srv.clients[&1].prev.as_ref().unwrap().frame;
+        (f.row(f.h - 1).iter().map(|c| c.text.as_str()).collect(), STATUS_DRAWN.get())
+    }
+
+    fn feed(srv: &mut Server, data: &[u8]) {
+        let pane = srv.client_active_pane(1).unwrap();
+        let g = srv.panes[&pane].generation;
+        srv.pane_data(pane, g, data);
+    }
+
+    #[test]
+    fn status_lines_are_drawn_again_when_what_they_show_changes() {
+        let mut srv = attached();
+        format::with_clock_held(|| {
+            let (_, n) = redraw(&mut srv);
+            assert_eq!(redraw(&mut srv).1, n, "nothing changed");
+            // output the default status line does not show
+            feed(&mut srv, b"hello\r\n");
+            assert_eq!(redraw(&mut srv).1, n);
+            // the pane title it shows
+            feed(&mut srv, b"\x1b]2;a new title\x07");
+            let (line, m) = redraw(&mut srv);
+            assert!(m == n + 1 && line.contains("a new title"), "{line}");
+            run(&mut srv, 1, &["rename-window", "renamed"]).unwrap();
+            let (line, m) = redraw(&mut srv);
+            assert!(m == n + 2 && line.contains("renamed"), "{line}");
+            // a window list entry for a new window, from a loop over the windows
+            run(&mut srv, 1, &["new-window", "-d", "-n", "other"]).unwrap();
+            let (line, m) = redraw(&mut srv);
+            assert!(m == n + 3 && line.contains("other"), "{line}");
+            // a user option the format reads, and a style it sets
+            run(&mut srv, 1, &["set", "-g", "status-left", "#[fg=#{@c}]<#{@v}>"]).unwrap();
+            run(&mut srv, 1, &["set", "-g", "@v", "one"]).unwrap();
+            let (line, m) = redraw(&mut srv);
+            assert!(m == n + 4 && line.starts_with("<one>"), "{line}");
+            assert_eq!(redraw(&mut srv).1, m);
+            run(&mut srv, 1, &["set", "-g", "@c", "red"]).unwrap();
+            assert_eq!(redraw(&mut srv).1, n + 5);
+            let f = &srv.clients[&1].prev.as_ref().unwrap().frame;
+            assert_eq!(f.get(0, f.h - 1).unwrap().style.fg, Color::Idx(1));
+            // the time, while it is the same second
+            run(&mut srv, 1, &["set", "-g", "status-right", "%H:%M:%S"]).unwrap();
+            assert_eq!(redraw(&mut srv).1, n + 6);
+            assert_eq!(redraw(&mut srv).1, n + 6);
+        });
+        // ... and once it is not
+        let second = format::now().timestamp();
+        while format::now().timestamp() == second {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (_, n) = redraw(&mut srv);
+        let second = format::now().timestamp();
+        let (_, m) = redraw(&mut srv);
+        assert_eq!(m, n + (format::now().timestamp() != second) as usize);
+        kill(&mut srv);
+    }
+
+    #[test]
+    fn a_client_palette_follows_the_options_its_formats_read() {
+        let mut srv = attached();
+        let green = format::theme_index("themegreen").unwrap();
+        run(&mut srv, 1, &["set", "-g", "theme", "dark"]).unwrap();
+        run(&mut srv, 1, &["set", "-g", "dark-theme-green", "#{@g}"]).unwrap();
+        run(&mut srv, 1, &["set", "-g", "@g", "red"]).unwrap();
+        assert_eq!(srv.client_palette(1)[green], Color::Idx(1));
+        assert_eq!(srv.client_palette(1)[green], Color::Idx(1));
+        run(&mut srv, 1, &["set", "-g", "@g", "blue"]).unwrap();
+        assert_eq!(srv.client_palette(1)[green], Color::Idx(4));
+        run(&mut srv, 1, &["set", "-g", "theme", "light"]).unwrap();
+        run(&mut srv, 1, &["set", "-g", "light-theme-green", "yellow"]).unwrap();
+        assert_eq!(srv.client_palette(1)[green], Color::Idx(3));
         kill(&mut srv);
     }
 }

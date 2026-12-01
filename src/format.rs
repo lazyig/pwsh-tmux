@@ -56,6 +56,195 @@ pub trait Vars {
     fn environ(&self, _name: &str) -> Option<String> {
         None
     }
+    /// Called when the expansion reads the clock (strftime, the t modifier): the text it
+    /// gives depends on the time as well as on the answers (see [`Recorder`]).
+    fn note_clock(&self) {}
+}
+
+/// One question a [`Recorder`] was asked, with the answer its variables gave.
+enum Call {
+    Get(String, Option<String>),
+    Shell(String, Option<String>),
+    /// The trace of each context's own questions, with its active state.
+    Contexts(char, String, Vec<(std::rc::Rc<Trace>, bool)>),
+    Search(String, bool, bool, usize),
+    Entries(char, String, Vec<HashMap<String, String>>),
+    ClientContexts(String, Vec<std::rc::Rc<Trace>>),
+    ClientInfo(char, String, Option<String>),
+    UserOptions(Vec<(String, String)>),
+    ThemeColor(String, Option<Color>),
+    ColourEscape(String, bool, Option<String>),
+    Environ(String, Option<String>),
+}
+
+/// Whether an expansion (and the loop contexts in it) read the clock or showed an
+/// animation, shared by the recorders of one expansion.
+#[derive(Default)]
+struct TraceFlags {
+    clock: std::cell::Cell<bool>,
+    animated: std::cell::Cell<bool>,
+}
+
+/// What an expansion asked its [`Vars`] and was told, recorded by a [`Recorder`].
+/// An expansion reads nothing else but the clock (see [`Vars::note_clock`]), the width
+/// rules and the draw palette: with those the same, the same answers again
+/// ([`Trace::holds`]) mean expanding again gives the same text.
+#[derive(Default)]
+pub struct Trace {
+    calls: std::cell::RefCell<Vec<Call>>,
+    flags: std::rc::Rc<TraceFlags>,
+}
+
+impl Trace {
+    /// Whether the expansion read the clock.
+    pub fn read_clock(&self) -> bool {
+        self.flags.clock.get()
+    }
+
+    /// Whether `vars` gives every answer recorded again, asking in the same order (a
+    /// question with side effects, `#()`, has them as expanding again would). Never for
+    /// an expansion that showed an animation, which changes with the time.
+    pub fn holds(&self, vars: &dyn Vars) -> bool {
+        !self.flags.animated.get() && self.answers_hold(vars)
+    }
+
+    fn answers_hold(&self, vars: &dyn Vars) -> bool {
+        self.calls.borrow().iter().all(|call| match call {
+            Call::Get(name, v) => vars.get(name) == *v,
+            Call::Shell(command, v) => vars.shell(command) == *v,
+            Call::Contexts(kind, flags, traces) => {
+                let contexts = vars.contexts(*kind, flags);
+                contexts.len() == traces.len() && contexts.iter().zip(traces).all(|((v, active), (t, was))| active == was && t.answers_hold(v.as_ref()))
+            }
+            Call::Search(pattern, regex, ignore_case, v) => vars.search(pattern, *regex, *ignore_case) == *v,
+            Call::Entries(kind, flags, v) => vars.entries(*kind, flags) == *v,
+            Call::ClientContexts(flags, traces) => {
+                let contexts = vars.client_contexts(flags);
+                contexts.len() == traces.len() && contexts.iter().zip(traces).all(|(v, t)| t.answers_hold(v.as_ref()))
+            }
+            Call::ClientInfo(kind, name, v) => vars.client_info(*kind, name) == *v,
+            Call::UserOptions(v) => vars.user_options() == *v,
+            Call::ThemeColor(name, v) => vars.theme_color(name) == *v,
+            Call::ColourEscape(name, background, v) => vars.colour_escape(name, *background) == *v,
+            Call::Environ(name, v) => vars.environ(name) == *v,
+        })
+    }
+}
+
+enum Recorded<'a> {
+    Borrowed(&'a dyn Vars),
+    Owned(Box<dyn Vars + 'a>),
+}
+
+/// [`Vars`] that answer as the variables they are made with do, recording every question
+/// and answer in a [`Trace`]; the loop contexts they give record theirs in it too.
+pub struct Recorder<'a> {
+    vars: Recorded<'a>,
+    trace: std::rc::Rc<Trace>,
+}
+
+impl<'a> Recorder<'a> {
+    pub fn new(vars: &'a dyn Vars) -> Self {
+        Recorder { vars: Recorded::Borrowed(vars), trace: Default::default() }
+    }
+
+    /// What was asked and answered so far.
+    pub fn trace(&self) -> std::rc::Rc<Trace> {
+        self.trace.clone()
+    }
+
+    fn vars(&self) -> &dyn Vars {
+        match &self.vars {
+            Recorded::Borrowed(v) => *v,
+            Recorded::Owned(v) => v.as_ref(),
+        }
+    }
+
+    fn record(&self, call: Call) {
+        self.trace.calls.borrow_mut().push(call);
+    }
+
+    /// A recorder for a context these variables gave, with its trace.
+    fn context<'b>(&self, vars: Box<dyn Vars + 'b>) -> (Recorder<'b>, std::rc::Rc<Trace>) {
+        let trace = std::rc::Rc::new(Trace { calls: Default::default(), flags: self.trace.flags.clone() });
+        (Recorder { vars: Recorded::Owned(vars), trace: trace.clone() }, trace)
+    }
+}
+
+impl Vars for Recorder<'_> {
+    fn get(&self, name: &str) -> Option<String> {
+        let v = self.vars().get(name);
+        self.record(Call::Get(name.into(), v.clone()));
+        v
+    }
+    fn shell(&self, command: &str) -> Option<String> {
+        let v = self.vars().shell(command);
+        self.record(Call::Shell(command.into(), v.clone()));
+        v
+    }
+    fn contexts(&self, kind: char, flags: &str) -> Vec<(Box<dyn Vars + '_>, bool)> {
+        let mut traces = Vec::new();
+        let contexts = self.vars().contexts(kind, flags).into_iter().map(|(v, active)| {
+            let (recorder, trace) = self.context(v);
+            traces.push((trace, active));
+            (Box::new(recorder) as Box<dyn Vars + '_>, active)
+        }).collect();
+        self.record(Call::Contexts(kind, flags.into(), traces));
+        contexts
+    }
+    fn search(&self, pattern: &str, regex: bool, ignore_case: bool) -> usize {
+        let v = self.vars().search(pattern, regex, ignore_case);
+        self.record(Call::Search(pattern.into(), regex, ignore_case, v));
+        v
+    }
+    fn entries(&self, kind: char, flags: &str) -> Vec<HashMap<String, String>> {
+        let v = self.vars().entries(kind, flags);
+        self.record(Call::Entries(kind, flags.into(), v.clone()));
+        v
+    }
+    fn client_contexts(&self, flags: &str) -> Vec<Box<dyn Vars + '_>> {
+        let mut traces = Vec::new();
+        let contexts = self.vars().client_contexts(flags).into_iter().map(|v| {
+            let (recorder, trace) = self.context(v);
+            traces.push(trace);
+            Box::new(recorder) as Box<dyn Vars + '_>
+        }).collect();
+        self.record(Call::ClientContexts(flags.into(), traces));
+        contexts
+    }
+    fn client_info(&self, kind: char, name: &str) -> Option<String> {
+        let v = self.vars().client_info(kind, name);
+        self.record(Call::ClientInfo(kind, name.into(), v.clone()));
+        v
+    }
+    fn schedule_animation(&self) {
+        self.trace.flags.animated.set(true);
+        self.vars().schedule_animation()
+    }
+    fn user_options(&self) -> Vec<(String, String)> {
+        let v = self.vars().user_options();
+        self.record(Call::UserOptions(v.clone()));
+        v
+    }
+    fn theme_color(&self, name: &str) -> Option<Color> {
+        let v = self.vars().theme_color(name);
+        self.record(Call::ThemeColor(name.into(), v));
+        v
+    }
+    fn colour_escape(&self, name: &str, background: bool) -> Option<String> {
+        let v = self.vars().colour_escape(name, background);
+        self.record(Call::ColourEscape(name.into(), background, v.clone()));
+        v
+    }
+    fn environ(&self, name: &str) -> Option<String> {
+        let v = self.vars().environ(name);
+        self.record(Call::Environ(name.into(), v.clone()));
+        v
+    }
+    fn note_clock(&self) {
+        self.trace.flags.clock.set(true);
+        self.vars().note_clock()
+    }
 }
 
 impl Vars for HashMap<String, String> {
@@ -90,14 +279,16 @@ pub fn instant_now() -> std::time::Instant {
     HELD_CLOCK.with(|c| c.get()).map_or_else(std::time::Instant::now, |c| c.1)
 }
 
-/// Run `f` with the clock [`now`] and [`instant_now`] read held where it is now, so what
-/// it expands or draws twice is the same however long it takes.
+/// Run `f` with the clock [`now`] and [`instant_now`] read held where it is now (or
+/// where an outer call holds it), so what it expands or draws twice is the same however
+/// long it takes.
 pub fn with_clock_held<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(Option<(DateTime<Local>, std::time::Instant)>);
     impl Drop for Restore {
         fn drop(&mut self) { HELD_CLOCK.with(|c| c.set(self.0)); }
     }
-    let _restore = Restore(HELD_CLOCK.with(|c| c.replace(Some((Local::now(), std::time::Instant::now())))));
+    let held = HELD_CLOCK.with(|c| c.get());
+    let _restore = Restore(HELD_CLOCK.with(|c| c.replace(Some(held.unwrap_or_else(|| (Local::now(), std::time::Instant::now()))))));
     f()
 }
 
@@ -354,6 +545,7 @@ impl<'a> Expander<'a> {
         self.budget.set(self.budget.get() - s.len() - 1);
         let timed;
         let s = if self.time && s.contains('%') {
+            self.vars.note_clock();
             timed = strftime(s, &self.now);
             if timed != s {
                 self.log(depth, || format!("after time expanded: {timed}"));
@@ -848,6 +1040,7 @@ impl<'a> Expander<'a> {
     /// over difference over pretty over the format, and the default is ctime(3). None for a
     /// value that is not a positive number.
     fn format_time(&self, v: &str, mods: &[Modifier]) -> Option<String> {
+        self.vars.note_clock();
         let (mut pretty, mut relative, mut difference, mut format) = (false, false, false, None);
         for m in mods.iter().filter(|m| m.name == "t") {
             let Some(f) = m.args.first() else { continue };
@@ -950,6 +1143,9 @@ impl Vars for Overlay<'_> {
     }
     fn environ(&self, name: &str) -> Option<String> {
         self.base.environ(name)
+    }
+    fn note_clock(&self) {
+        self.base.note_clock()
     }
 }
 
@@ -1779,6 +1975,11 @@ pub fn with_draw_palette<R>(palette: [Color; 10], f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(DRAW_PALETTE.with(|p| p.replace(Some(palette))));
     f()
+}
+
+/// The palette [`with_draw_palette`] set, if any.
+pub fn draw_palette() -> Option<[Color; 10]> {
+    DRAW_PALETTE.with(|p| p.get())
 }
 
 /// A theme name parsed without a client: the drawn client's colour, else the dark default.

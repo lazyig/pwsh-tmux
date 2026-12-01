@@ -1136,6 +1136,8 @@ pub struct Client {
     pub pan: Option<(WinId, u16, u16)>,
     /// The client cannot keep up (TTY_BLOCK).
     pub block: block::Block,
+    /// What its frames keep for later frames.
+    pub render_cache: render::RenderCache,
 }
 
 #[derive(Default)]
@@ -2339,6 +2341,7 @@ impl Server {
                 io,
                 pan: None,
                 block: Default::default(),
+                render_cache: Default::default(),
             },
         );
     }

@@ -305,26 +305,107 @@ impl VarCtx<'_> {
     }
 
     fn theme_value(&self, name: &str) -> Option<String> {
-        let suffix = match name {
-            "themeblack" => "black", "themewhite" => "white",
-            "themelightgrey" => "light-grey", "themedarkgrey" => "dark-grey",
-            "themegreen" => "green", "themeyellow" => "yellow", "themered" => "red",
-            "themeblue" => "blue", "themecyan" => "cyan", "thememagenta" => "magenta",
-            _ => return None,
-        };
-        let Some(client) = self.client.and_then(|id| self.srv.clients.get(&id)) else {
+        let suffix = theme_suffix(name)?;
+        let theme = self.theme_source();
+        if theme == Theme::Terminal {
             return format::theme_color(name, Theme::Terminal).map(colour_name);
-        };
-        let theme = match self.srv.opt_server("theme").as_str() {
-            "terminal" => return format::theme_color(name, Theme::Terminal).map(colour_name),
+        }
+        // Palette values expand with jobs disabled and cannot recurse via colour modifiers.
+        let client_only = VarCtx { srv: self.srv, t: Default::default(), client: self.client, extra: HashMap::new() };
+        Some(format::expand(&self.srv.opt_server(&theme_option(theme, suffix)), &PaletteVars(&client_only)))
+    }
+
+    /// Where theme_value takes this context's theme colours from: the terminal's own
+    /// (Terminal: there is no client, or the theme option is terminal), else the options
+    /// of the light or dark theme.
+    fn theme_source(&self) -> Theme {
+        let Some(client) = self.client.and_then(|id| self.srv.clients.get(&id)) else { return Theme::Terminal };
+        match self.srv.opt_server("theme").as_str() {
+            "terminal" => Theme::Terminal,
             "light" => Theme::Light,
             "dark" => Theme::Dark,
             _ => client.terminal.detected().unwrap_or(Theme::Dark),
-        };
-        let option = format!("{}-theme-{suffix}", if theme == Theme::Light { "light" } else { "dark" });
-        // Palette values expand with jobs disabled and cannot recurse via colour modifiers.
-        let client_only = VarCtx { srv: self.srv, t: Default::default(), client: self.client, extra: HashMap::new() };
-        Some(format::expand(&self.srv.opt_server(&option), &PaletteVars(&client_only)))
+        }
+    }
+}
+
+/// The option suffix of a theme colour name (themelightgrey: light-grey).
+fn theme_suffix(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "themeblack" => "black", "themewhite" => "white",
+        "themelightgrey" => "light-grey", "themedarkgrey" => "dark-grey",
+        "themegreen" => "green", "themeyellow" => "yellow", "themered" => "red",
+        "themeblue" => "blue", "themecyan" => "cyan", "thememagenta" => "magenta",
+        _ => return None,
+    })
+}
+
+/// The option a light or dark theme takes the colour with this suffix from.
+fn theme_option(theme: Theme, suffix: &str) -> String {
+    format!("{}-theme-{suffix}", if theme == Theme::Light { "light" } else { "dark" })
+}
+
+/// A client's theme palette as [`Server::client_palette`] keeps it: the theme and the
+/// option values it was resolved from, the width rules and draw palette in force, and
+/// what expanding each value read.
+pub(super) struct KeptPalette {
+    theme: Theme,
+    values: [String; 10],
+    widths: (Vec<(u32, u32, u16)>, bool),
+    drawn_in: Option<[Color; 10]>,
+    /// The second (and UTC offset) the clock showed, when an expansion read it.
+    clock: Option<(i64, i32)>,
+    traces: Vec<std::rc::Rc<format::Trace>>,
+    palette: [Color; 10],
+}
+
+impl Server {
+    /// The colours theme names resolve to for a client (VarCtx::theme_palette), kept for
+    /// its next frames: they are the same while the theme, the option values they come
+    /// from, what the values' formats read and, when they read it, the clock's second are.
+    pub(super) fn client_palette(&self, cid: ClientId) -> [Color; 10] {
+        format::with_clock_held(|| {
+            let ctx = VarCtx { srv: self, t: Default::default(), client: Some(cid), extra: HashMap::new() };
+            let palette = self.kept_palette(&ctx, cid);
+            if super::render::check_render() {
+                let full = ctx.theme_palette();
+                if palette != full {
+                    super::render::render_check_failed(cid, &format!("theme palette: {palette:?} kept against {full:?} from scratch"));
+                }
+            }
+            palette
+        })
+    }
+
+    fn kept_palette(&self, ctx: &VarCtx, cid: ClientId) -> [Color; 10] {
+        let theme = ctx.theme_source();
+        let Some(c) = self.clients.get(&cid).filter(|_| theme != Theme::Terminal) else { return ctx.theme_palette() };
+        let values: [String; 10] = std::array::from_fn(|i| self.opt_server(&theme_option(theme, theme_suffix(format::theme_name(i)).unwrap_or_default())));
+        let now = format::now();
+        let second = (now.timestamp(), now.offset().local_minus_utc());
+        // as theme_value expands them
+        let client_only = VarCtx { srv: self, t: Default::default(), client: Some(cid), extra: HashMap::new() };
+        let vars = PaletteVars(&client_only);
+        let drawn_in = format::draw_palette();
+        let kept = c.render_cache.palette.take().filter(|k| {
+            k.theme == theme && k.values == values && k.drawn_in == drawn_in && crate::width::rules_are(&k.widths.0, k.widths.1)
+                && k.clock.is_none_or(|c| c == second) && k.traces.iter().all(|t| t.holds(&vars))
+        });
+        let kept = kept.unwrap_or_else(|| {
+            let mut traces = Vec::new();
+            let palette = std::array::from_fn(|i| {
+                let recorder = format::Recorder::new(&vars);
+                let value = format::expand(&values[i], &recorder);
+                traces.push(recorder.trace());
+                // resolve_theme_colour
+                if value.to_ascii_lowercase().starts_with("theme") { Color::Default } else { format::parse_color(&value).unwrap_or(Color::Default) }
+            });
+            let clock = traces.iter().any(|t| t.read_clock()).then_some(second);
+            KeptPalette { theme, values, widths: crate::width::rules(), drawn_in, clock, traces, palette }
+        });
+        let palette = kept.palette;
+        c.render_cache.palette.replace(Some(kept));
+        palette
     }
 }
 
@@ -657,6 +738,7 @@ mod tests {
             io: Default::default(),
             pan: None,
             block: Default::default(),
+            render_cache: Default::default(),
         });
         let c = srv.clients.get_mut(&1).unwrap();
         c.attached = true;

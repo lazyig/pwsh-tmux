@@ -68,6 +68,7 @@ pub(super) fn fixture() -> (Server, mpsc::Receiver<Event>) {
             io: Default::default(),
             pan: None,
             block: Default::default(),
+            render_cache: Default::default(),
         },
     );
     srv.acl.push(("publication-review-readonly".into(), false));

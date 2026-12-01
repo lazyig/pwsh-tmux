@@ -10,6 +10,14 @@ impl Drop for Guard { fn drop(&mut self) { RULES.with(|r| *r.borrow_mut() = std:
 pub fn enter(ranges: Vec<(u32, u32, u16)>, variation: bool) -> Guard {
     Guard(RULES.with(|r| r.replace((ranges, variation))))
 }
+/// Whether the rules in force are `ranges` and `variation`.
+pub fn rules_are(ranges: &[(u32, u32, u16)], variation: bool) -> bool {
+    RULES.with(|r| { let r = r.borrow(); r.0 == ranges && r.1 == variation })
+}
+/// The rules in force: codepoint-widths ranges and variation-selector-always-wide.
+pub fn rules() -> (Vec<(u32, u32, u16)>, bool) {
+    RULES.with(|r| r.borrow().clone())
+}
 /// codepoint-widths applies to UTF-8 characters only: tmux handles 7-bit characters directly.
 /// After it comes tmux's built-in table (utf8_default_width_cache), then the Unicode width.
 pub fn char_width(ch: char) -> Option<usize> {

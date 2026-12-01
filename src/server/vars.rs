@@ -9,7 +9,7 @@ pub fn pane_mode_name(p: &Pane) -> &'static str {
     p.mode.as_ref().map_or("", |m| m.name())
 }
 
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Target {
     pub sid: Option<SessId>,
     pub idx: Option<u32>,
