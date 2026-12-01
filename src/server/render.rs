@@ -1042,9 +1042,10 @@ impl Server {
                 let scr = p.screen();
                 for y in span(y0, h, clip.1) {
                     let row = scr.history_row(scr.scrollback_len() + y as usize);
+                    let vrow = scr.visible_row(y);
                     for x in span(x0, w, clip.0) {
                         let Some((ax, ay)) = vis(x, y) else { continue };
-                        let Some(vc) = scr.cell(y, x) else {
+                        let Some(vc) = vrow.as_ref().and_then(|r| r.cell(x)) else {
                             f.set_parts(ax, oy + ay, " ", wstyle);
                             continue;
                         };
@@ -1612,8 +1613,9 @@ impl Server {
                         let scr = p.screen();
                         for y in 0..ih {
                             let row = scr.history_row(scr.scrollback_len() + y as usize);
+                            let vrow = scr.visible_row(y);
                             for x in 0..iw {
-                                if let Some(vc) = scr.cell(y, x) {
+                                if let Some(vc) = vrow.as_ref().and_then(|r| r.cell(x)) {
                                     let mut cell = crate::cells::cell_from_vt(vc);
                                     if vc.is_wide() && x + 1 >= iw {
                                         cell.text = " ".into();

@@ -653,4 +653,33 @@ mod tests {
         assert_eq!(texts, ["uwerosumvqueullhaujzjnzjs", "wsoceeamizajzukpwaxgvqunv", "nsffhfezwlonsluvvuicbublc", "ffemsgmimjphtrvbrnypwffl\u{1F1F0}\u{1F1F7}", ""]);
         assert_eq!(p.screen().cursor_position(), (2, 25));
     }
+
+    #[test]
+    fn visible_row_matches_the_rows_the_screen_shows() {
+        // Screen::visible_row (and Screen::cell through it) indexes the scrolled view
+        // directly: it must be the row contents() walks, at every scrollback offset
+        let nz = crate::server::nz;
+        let mut p = vt100::Parser::new(nz(5), nz(12), 20);
+        for i in 0..17 {
+            p.process(format!("line {i}\r\n").as_bytes());
+        }
+        p.process(b"\x1b[31mlast");
+        let len = p.screen().scrollback_len();
+        assert!(len > 5);
+        for offset in 0..=len + 2 {
+            p.screen_mut().set_scrollback(offset);
+            let scr = p.screen();
+            let want: Vec<String> = scr.contents().split('\n').map(str::to_string).collect();
+            for y in 0..5u16 {
+                let row = scr.visible_row(y).expect("row on screen");
+                let mut text = String::new();
+                row.write_plain(&mut text, 12);
+                assert_eq!(text.trim_end(), want.get(y as usize).map_or("", |l| l.trim_end()), "offset {offset} row {y}");
+                for x in 0..12 {
+                    assert_eq!(row.cell(x).map(|c| c.contents()), scr.cell(y, x).map(|c| c.contents()), "offset {offset} row {y} col {x}");
+                }
+            }
+            assert!(scr.visible_row(5).is_none());
+        }
+    }
 }

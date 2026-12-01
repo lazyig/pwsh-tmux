@@ -866,6 +866,13 @@ impl Screen {
         self.grid().visible_cell(crate::grid::Pos { row, col })
     }
 
+    /// Visible row `row` (as [`Screen::cell`] sees it, with the scrollback
+    /// view offset), to read several of its cells.
+    #[must_use]
+    pub fn visible_row(&self, row: u16) -> Option<crate::capture::RowContents<'_>> {
+        self.grid().visible_row(row).map(crate::capture::RowContents)
+    }
+
     /// Number of rows of the active screen counting history: scrollback rows
     /// followed by the visible screen. Index these with [`Screen::history_row`].
     #[must_use]

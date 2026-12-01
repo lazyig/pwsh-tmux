@@ -423,8 +423,18 @@ impl Grid {
         self.rows.iter_mut()
     }
 
+    /// Row `row` of [`Grid::visible_rows`], looked up directly: the rows of
+    /// scrollback the view is scrolled back over, then the screen's rows.
     pub fn visible_row(&self, row: u16) -> Option<&crate::row::Row> {
-        self.visible_rows().nth(usize::from(row))
+        let row = usize::from(row);
+        if row >= self.rows.len() {
+            return None;
+        }
+        match &self.scrollback {
+            Some(s) if row < s.offset => s.rows.get(s.rows.len() - s.offset + row),
+            Some(s) => self.rows.get(row - s.offset),
+            None => self.rows.get(row),
+        }
     }
 
     pub fn drawing_row(&self, row: u16) -> Option<&crate::row::Row> {

@@ -167,3 +167,10 @@ the cursor on its top row, so RI on row 0 above the region does nothing
 (upstream scrolled the region). ICH of more than half of the rest of the line
 blanks all `n` cells where tmux's grid_move_cells leaves some old cells behind
 (see COMPATIBILITY.md). Tests: lib.rs::tmux_screen_tests.
+
+Local change: `Grid::visible_row` indexes the scrollback rows the view is scrolled
+back over, then the screen's rows, directly; upstream walked `visible_rows` to the
+row, so `Screen::cell` cost a walk down the screen for every cell. Local addition:
+`Screen::visible_row` returns that row as `RowContents`, so a renderer reads a row's
+cells after one lookup. Tests: src/cells.rs
+(visible_row_matches_the_rows_the_screen_shows).
