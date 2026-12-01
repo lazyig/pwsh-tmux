@@ -75,25 +75,51 @@ const MAX_DEPTH: usize = 64;
 const MAX_FORMAT_BYTES: usize = 1 << 20;
 const MAX_FORMAT_WORK: usize = 1 << 20;
 
+thread_local! {
+    /// The clock while it is held (see [`with_clock_held`]).
+    static HELD_CLOCK: std::cell::Cell<Option<(DateTime<Local>, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The time formats are expanded at: now, or the time [`with_clock_held`] holds.
+pub fn now() -> DateTime<Local> {
+    HELD_CLOCK.with(|c| c.get()).map_or_else(Local::now, |c| c.0)
+}
+
+/// [`std::time::Instant::now`], or the instant [`with_clock_held`] holds.
+pub fn instant_now() -> std::time::Instant {
+    HELD_CLOCK.with(|c| c.get()).map_or_else(std::time::Instant::now, |c| c.1)
+}
+
+/// Run `f` with the clock [`now`] and [`instant_now`] read held where it is now, so what
+/// it expands or draws twice is the same however long it takes.
+pub fn with_clock_held<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(DateTime<Local>, std::time::Instant)>);
+    impl Drop for Restore {
+        fn drop(&mut self) { HELD_CLOCK.with(|c| c.set(self.0)); }
+    }
+    let _restore = Restore(HELD_CLOCK.with(|c| c.replace(Some((Local::now(), std::time::Instant::now())))));
+    f()
+}
+
 /// Expand a format string.
 pub fn expand(template: &str, vars: &dyn Vars) -> String {
-    Expander::top(vars, Local::now(), None, &std::cell::Cell::new(MAX_FORMAT_WORK)).expand(template, 0)
+    Expander::top(vars, now(), None, &std::cell::Cell::new(MAX_FORMAT_WORK)).expand(template, 0)
 }
 
 /// Like expand, but also applies strftime(3) `%` sequences (status-left/right, display-message).
 /// As in tmux, strftime is applied to the template before format expansion, so `%` characters
 /// inside variable values (pane titles etc) are left alone.
 pub fn expand_time(template: &str, vars: &dyn Vars) -> String {
-    expand_time_at(template, vars, Local::now())
+    expand_time_at(template, vars, now())
 }
 
 /// expand_time for status line formats (tmux's FORMAT_STATUS): only these show the frames
 /// of an `A` animation; elsewhere it expands to nothing.
 pub fn expand_status_time(template: &str, vars: &dyn Vars) -> String {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let ms = instant_now().saturating_duration_since(*START.get_or_init(std::time::Instant::now)).as_millis() as u64;
     let budget = std::cell::Cell::new(MAX_FORMAT_WORK);
-    Expander { time: true, ..Expander::top(vars, Local::now(), Some(ms), &budget) }.expand(template, 0)
+    Expander { time: true, ..Expander::top(vars, now(), Some(ms), &budget) }.expand(template, 0)
 }
 
 /// display-message -v: expand_time, also returning the steps as tmux's FORMAT_VERBOSE logs
@@ -101,7 +127,7 @@ pub fn expand_status_time(template: &str, vars: &dyn Vars) -> String {
 pub fn expand_time_verbose(template: &str, vars: &dyn Vars) -> (String, Vec<String>) {
     let budget = std::cell::Cell::new(MAX_FORMAT_WORK);
     let log = std::cell::RefCell::new(Vec::new());
-    let out = Expander { time: true, log: Some(&log), ..Expander::top(vars, Local::now(), None, &budget) }.expand(template, 0);
+    let out = Expander { time: true, log: Some(&log), ..Expander::top(vars, now(), None, &budget) }.expand(template, 0);
     (out, log.into_inner())
 }
 

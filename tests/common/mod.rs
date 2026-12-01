@@ -34,8 +34,13 @@ pub fn home() -> String {
 /// state directory, no agent directories, no outer tmux and the extensions of an `ext`
 /// build off (PWSH_TMUX_NO_EXT), so the tmux behaviour the tests check is the same in
 /// every build. The ext tests turn them back on with [`Ctx::with_ext`].
+///
+/// It also turns the server's render check on (PWSH_TMUX_CHECK_RENDER, see
+/// [`render_check`]).
 pub fn test_env() -> Vec<(&'static str, Option<String>)> {
-    let mut env = vec![("HOME", Some(home())), ("XDG_CONFIG_HOME", None), ("PWSH_TMUX", None), ("PWSH_TMUX_PANE", None), (NO_EXT, Some("1".into()))];
+    started();
+    let mut env = vec![("HOME", Some(home())), ("XDG_CONFIG_HOME", None), ("PWSH_TMUX", None), ("PWSH_TMUX_PANE", None), (NO_EXT, Some("1".into())),
+        (CHECK_RENDER, Some("1".into()))];
     // where ext-ai-sessions keeps its snapshot and finds the agents' records: never the
     // user's own
     env.extend([("XDG_STATE_HOME", None), ("CLAUDE_CONFIG_DIR", None), ("CODEX_HOME", None)]);
@@ -65,6 +70,32 @@ pub fn isolate_pty(cb: &mut CommandBuilder) {
 }
 /// The variable that turns an ext build's extensions off (src/ext).
 pub const NO_EXT: &str = "PWSH_TMUX_NO_EXT";
+
+/// The variable that has a debug build's server compose every frame it composes from
+/// what earlier frames left a second time from scratch, and panic when the two differ.
+pub const CHECK_RENDER: &str = "PWSH_TMUX_CHECK_RENDER";
+
+/// When this test binary started using the harness.
+fn started() -> std::time::SystemTime {
+    static STARTED: std::sync::OnceLock<std::time::SystemTime> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| std::time::SystemTime::now() - Duration::from_secs(1))
+}
+
+/// Panics with the report of a server started by this test binary whose render check
+/// failed. Such a server panics too, but its stderr goes nowhere: it leaves its report
+/// in the temporary directory (pwsh-tmux-render-check-PID.txt).
+pub fn render_check() {
+    let Ok(dir) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for e in dir.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("pwsh-tmux-render-check-") || !e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t >= started()) {
+            continue;
+        }
+        if let Ok(report) = std::fs::read_to_string(e.path()) {
+            panic!("{}: {report}", e.path().display());
+        }
+    }
+}
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -131,6 +162,9 @@ impl Ctx {
 impl Drop for Ctx {
     fn drop(&mut self) {
         let _ = self.cmd(&["kill-server"]);
+        if !std::thread::panicking() {
+            render_check();
+        }
     }
 }
 
@@ -142,6 +176,8 @@ pub fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    // a server whose render check failed has gone
+    render_check();
     panic!("timed out waiting for {what}");
 }
 
@@ -323,6 +359,8 @@ impl Term {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        // a server whose render check failed has gone
+        render_check();
         panic!("timed out waiting for {what}; screen:\n{}", self.contents());
     }
 
@@ -339,6 +377,8 @@ impl Term {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        // a server whose render check failed has gone
+        render_check();
         panic!("client did not exit");
     }
 
@@ -384,6 +424,8 @@ impl Term {
         let raw = self.raw_text();
         let tail: String = raw.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
         let cursor = self.screen.lock().unwrap().screen().cursor_position();
+        // a server whose render check failed has gone
+        render_check();
         panic!("timed out waiting for {what}; cursor {cursor:?}; screen:\n{}\noutput tail: {tail:?}", self.contents());
     }
 }

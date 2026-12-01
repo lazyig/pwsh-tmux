@@ -48,6 +48,91 @@ thread_local! { static OLD_PATH: std::cell::Cell<bool> = const { std::cell::Cell
 // frame so composing does not allocate it each time (see Server::compose_into).
 thread_local! { static COVERED: std::cell::Cell<Vec<bool>> = const { std::cell::Cell::new(Vec::new()) }; }
 
+/// The environment variable that turns [`check_render`] on in a debug build.
+pub const CHECK_RENDER_ENV: &str = "PWSH_TMUX_CHECK_RENDER";
+
+/// Whether every frame composed with what earlier frames left behind is checked against
+/// the same frame composed from scratch (see [`Server::compose_into`]): always in unit
+/// tests, and in a debug build whose server started with `PWSH_TMUX_CHECK_RENDER` set (to
+/// anything but empty or `0`), as the integration tests start theirs. A difference
+/// panics.
+pub(crate) fn check_render() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    if !cfg!(debug_assertions) {
+        return false;
+    }
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os(CHECK_RENDER_ENV).is_some_and(|v| !v.is_empty() && v != "0"));
+    *ON
+}
+
+// While set, a frame is composed from scratch: nothing kept from earlier frames is used.
+thread_local! { static FROM_SCRATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// How two frames composed for the same client differ, for [`check_render`]: None when
+/// they are the same in everything the client is sent or that is kept for later frames.
+fn render_difference(a: Option<&RenderState>, b: Option<&RenderState>) -> Option<String> {
+    let (a, b) = match (a, b) {
+        (None, None) => return None,
+        (Some(a), Some(b)) => (a, b),
+        (a, b) => return Some(format!("composed: {} from what was kept, {} from scratch", a.is_some(), b.is_some())),
+    };
+    let mut out = Vec::new();
+    let frames = |what: &str, x: &Frame, y: &Frame, out: &mut Vec<String>| {
+        if (x.w, x.h) != (y.w, y.h) {
+            out.push(format!("{what}: size {}x{} against {}x{}", x.w, x.h, y.w, y.h));
+            return;
+        }
+        let cells: Vec<String> = (0..x.cells.len()).filter(|&i| x.cells[i] != y.cells[i] || x.links.get(&i) != y.links.get(&i))
+            .take(8).map(|i| format!("({},{}) {:?} {:?} link {:?} against {:?} {:?} link {:?}", i % x.w as usize, i / x.w as usize,
+                x.cells[i].text, x.cells[i].style, x.links.get(&i).map(|l| &l.uri), y.cells[i].text, y.cells[i].style, y.links.get(&i).map(|l| &l.uri))).collect();
+        if !cells.is_empty() {
+            out.push(format!("{what} cells: {}", cells.join("; ")));
+        }
+    };
+    frames("frame", &a.frame, &b.frame, &mut out);
+    match (&a.frozen, &b.frozen) {
+        (Some(x), Some(y)) => frames("frozen", x, y, &mut out),
+        (None, None) => {}
+        _ => out.push(format!("frozen: {} against {}", a.frozen.is_some(), b.frozen.is_some())),
+    }
+    match (&a.status_under, &b.status_under) {
+        (Some(x), Some(y)) => frames("status_under", x, y, &mut out),
+        (None, None) => {}
+        _ => out.push(format!("status_under: {} against {}", a.status_under.is_some(), b.status_under.is_some())),
+    }
+    if a.cursor != b.cursor || a.park != b.park {
+        out.push(format!("cursor: {:?} park {} against {:?} park {}", a.cursor, a.park, b.cursor, b.park));
+    }
+    if a.modes != b.modes {
+        out.push(format!("modes: {:?} against {:?}", a.modes, b.modes));
+    }
+    if a.status_ranges != b.status_ranges {
+        out.push(format!("status_ranges: {:?} against {:?}", a.status_ranges, b.status_ranges));
+    }
+    if a.freeze != b.freeze {
+        out.push(format!("freeze: {:?} against {:?}", a.freeze, b.freeze));
+    }
+    if a.message != b.message {
+        out.push("message differs".into());
+    }
+    (!out.is_empty()).then(|| out.join("\n"))
+}
+
+/// A frame composed from what earlier frames left differs from the one composed from
+/// scratch: say so wherever it can be seen (the server's stderr is not, so also its log
+/// and a file the test harness looks for) and panic.
+fn render_check_failed(cid: ClientId, diff: &str) -> ! {
+    let report = format!("render check failed for client {cid} (server {}): the frame composed from what earlier frames left is not the one composed from scratch\n{diff}\n", std::process::id());
+    eprintln!("{report}");
+    if !cfg!(test) {
+        super::log(&report);
+        let _ = std::fs::write(std::env::temp_dir().join(format!("pwsh-tmux-render-check-{}.txt", std::process::id())), &report);
+    }
+    panic!("{report}");
+}
+
 pub struct Frame {
     pub w: u16,
     pub h: u16,
@@ -221,7 +306,7 @@ impl Frame {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Modes {
     pub app_cursor: bool,
     pub bracketed_paste: bool,
@@ -1065,7 +1150,7 @@ impl Server {
         if matches!(p.mode, Some(PaneMode::Clock)) && (w as usize * h as usize) <= 1 << 20 {
             // style_apply of clock-mode-colour: a format, theme colours from the client
             let colour = self.style_option(&format!("fg={}", self.opt_window(Some(wid), "clock-mode-colour")), Style::default(), pane_target, Some(cid)).map_or(Color::Idx(4), |s| s.fg);
-            let text = clock_text(&self.opt_window(Some(wid), "clock-mode-style"), chrono::Local::now().time());
+            let text = clock_text(&self.opt_window(Some(wid), "clock-mode-style"), format::now().time());
             let mut pf = Frame::new(w, h);
             let marker = Style { attrs: 0x80, ..Style::default() };
             pf.cells.iter_mut().for_each(|c| c.style = marker);
@@ -1267,7 +1352,34 @@ impl Server {
     /// [`Server::compose`] into `spare` (see [`Frame::reuse`]). `frozen` is the previous
     /// render's [`RenderState::frozen`], taken from it: the panes held while the client is
     /// frozen, whose buffer is reused (see [`Server::freeze_panes`]).
+    ///
+    /// With [`check_render`] on, the frame is composed a second time from scratch (nothing
+    /// kept from earlier frames is used) and the two must be the same.
     fn compose_into(&self, cid: ClientId, spare: Option<Frame>, frozen: Option<Frame>) -> Option<RenderState> {
+        if !check_render() || FROM_SCRATCH.get() {
+            return self.compose_frame(cid, spare, frozen);
+        }
+        // both see the same time (a status line's clock, the clock mode)
+        format::with_clock_held(|| {
+            let held = frozen.clone();
+            let next = self.compose_frame(cid, spare, frozen);
+            let full = {
+                struct Scratch;
+                impl Drop for Scratch {
+                    fn drop(&mut self) { FROM_SCRATCH.set(false); }
+                }
+                FROM_SCRATCH.set(true);
+                let _scratch = Scratch;
+                self.compose_frame(cid, None, held)
+            };
+            if let Some(diff) = render_difference(next.as_ref(), full.as_ref()) {
+                render_check_failed(cid, &diff);
+            }
+            next
+        })
+    }
+
+    fn compose_frame(&self, cid: ClientId, spare: Option<Frame>, frozen: Option<Frame>) -> Option<RenderState> {
         let _widths = self.width_context();
         let c = self.clients.get(&cid)?;
         let sid = c.session?;

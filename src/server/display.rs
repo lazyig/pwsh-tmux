@@ -103,7 +103,7 @@ impl Server {
         let active = self.windows.get(&wid).is_some_and(|w| w.active == pane);
         let pad_style = if active && pst("window-active-style") != Style::default() { pst("window-active-style") } else { pst("window-style") };
         Some(Scrollbar { x, y: ry, width, pad, left, height: r.h, slider_y, slider_h, style, pad_style,
-            visible: option == "on" || p.scrollbar_until.is_some_and(|d| d > Instant::now()) })
+            visible: option == "on" || p.scrollbar_until.is_some_and(|d| d > crate::format::instant_now()) })
     }
 
     pub fn show_scrollbar(&mut self, pane: PaneId) {

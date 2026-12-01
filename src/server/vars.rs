@@ -545,7 +545,7 @@ impl Vars for VarCtx<'_> {
             "pane_command_duration" => pane.and_then(|p| {
                 let o = &p.parser.callbacks().osc;
                 if o.cmd_start == 0 { return None; }
-                let end = if o.cmd_running { crate::server::now_secs() } else { o.cmd_end };
+                let end = if o.cmd_running { format::now().timestamp().max(0) as u64 } else { o.cmd_end };
                 Some(end.saturating_sub(o.cmd_start).to_string())
             }),
             "pane_pipe" => pane.map(|p| b(p.pipe.is_some())),
@@ -642,7 +642,7 @@ impl Vars for VarCtx<'_> {
             "wrap_flag" => pane.map(|p| b(p.screen().wrap_mode())),
             "mouse_utf8_flag" => pane.map(|p| b(p.screen().mouse_encodings().0)),
             "bracket_paste_flag" => pane.map(|p| b(p.screen().bracketed_paste())),
-            "synchronized_output_flag" => pane.map(|p| b(p.track.sync_since.is_some_and(|t| t.elapsed() < Duration::from_secs(1)))),
+            "synchronized_output_flag" => pane.map(|p| b(p.track.sync_since.is_some_and(|t| format::instant_now().saturating_duration_since(t) < Duration::from_secs(1)))),
             "alternate_saved_x" | "alternate_saved_y" => pane.map(|p| {
                 // tmux shows UINT_MAX until the alternate screen saved a cursor
                 p.screen().alternate_saved_cursor().map_or(u32::MAX.to_string(), |(y, x)| if name == "alternate_saved_x" { x } else { y }.to_string())
