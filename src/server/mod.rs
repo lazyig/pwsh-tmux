@@ -53,6 +53,9 @@ use std::time::{Duration, Instant, SystemTime};
 pub const MAX_SIZE: u16 = 10000;
 /// A message without a timer (delay 0) stays until a key press.
 pub const MESSAGE_FOREVER: Duration = Duration::from_secs(86_400 * 365);
+/// The longest the server waits on its way out for its exit messages to be written to
+/// a client that is not reading.
+const SHUTDOWN_FLUSH: Duration = Duration::from_millis(150);
 
 pub type PaneId = u32;
 pub type WinId = u32;
@@ -1247,6 +1250,12 @@ impl Client {
             return;
         }
         self.io.written.fetch_add(terminal, Ordering::Relaxed);
+    }
+
+    /// The writer has written every frame queued, or the connection is closed (nothing
+    /// more is written).
+    pub fn written_out(&self) -> bool {
+        self.pending.load(std::sync::atomic::Ordering::SeqCst) == 0 || self.closed.is_closed()
     }
 
     /// How long output has been waiting to be written to this client.
@@ -3296,7 +3305,15 @@ impl Server {
                 c.send(S_REPLY, &encode_reply(0, ""));
             }
         }
-        thread::sleep(Duration::from_millis(150));
+        // server_send_exit, then server_loop waits for the clients to go. Here the exit
+        // messages only have to be in the connections: what was written stays readable
+        // after the server is gone (a socket, or a named pipe its handle closes), so this
+        // waits until each writer has written its queue or given up, and no longer than
+        // SHUTDOWN_FLUSH for a client that is not reading.
+        let deadline = Instant::now() + SHUTDOWN_FLUSH;
+        while self.clients.values().any(|c| !c.written_out()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     // ---- panes ------------------------------------------------------------------------

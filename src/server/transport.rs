@@ -393,6 +393,40 @@ mod tests {
         assert!(took < Duration::from_millis(500), "reader ended after {took:?}");
     }
 
+    /// On its way out the server waits for its replies to be written, not a fixed time,
+    /// and what it wrote is read after it is gone. A client that reads nothing holds it
+    /// up for SHUTDOWN_FLUSH at most.
+    #[test]
+    fn shutdown_waits_only_until_exit_messages_are_written() {
+        let (tx, _events) = mpsc::sync_channel(64);
+        let mut srv = Server::new(tx);
+        let (server, mut reading) = pair();
+        srv.accept(server);
+        let started = Instant::now();
+        srv.shutdown();
+        let took = started.elapsed();
+        assert!(took < SHUTDOWN_FLUSH, "shutdown took {took:?} with nothing left to write");
+        drop(srv);
+        let (kind, payload) = read_frame(&mut reading).expect("reply after shutdown");
+        assert_eq!((kind, decode_reply(&payload)), (S_REPLY, (0, String::new())));
+
+        let (tx, _events) = mpsc::sync_channel(64);
+        let mut srv = Server::new(tx);
+        let (server, _silent) = pair();
+        srv.accept(server);
+        // more than the socket holds, for a peer that never reads
+        for c in srv.clients.values() {
+            c.send(S_OUTPUT, &vec![0; 4 << 20]);
+        }
+        let started = Instant::now();
+        srv.shutdown();
+        let took = started.elapsed();
+        assert!(took >= SHUTDOWN_FLUSH && took < Duration::from_secs(2), "shutdown took {took:?} for a stalled client");
+        for c in srv.clients.values() {
+            c.closed.close();
+        }
+    }
+
     #[test]
     fn invalid_first_frames_are_disconnected_before_reading_body() {
         for (kind, len) in [(C_IDENTIFY, MAX_CLIENT_FRAME + 1), (C_INPUT, 32)] {
