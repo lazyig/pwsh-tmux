@@ -670,6 +670,8 @@ fn customize_mode_toggles_cycles_appends_and_describes() {
     t.send(b"S");
     t.wait_screen("global prompt", |s| s.contains("(status-left-length, global) 44"));
     t.send(b"\x1b");
+    // the prompt is drawn over the first line of the tree, which line_of counts from
+    t.wait_screen("prompt closed", |s| s.lines().any(|l| l.starts_with("(0)")));
     // a whole array gets the [+] prompt, which adds an element
     t.send(b"\x1b[H");
     for _ in 0..line_of(&|l: &str| l.contains("command-alias") && !l.contains('[')) {
