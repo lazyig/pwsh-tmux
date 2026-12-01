@@ -204,6 +204,24 @@ pub struct WinSeen {
     pub floats: String,
 }
 
+/// A window's layout string and floating panes (WinSeen's layout and floats) with the
+/// tree and area they were made from, so they are made again only once those change.
+pub struct LayoutKey {
+    node: crate::layout::Node,
+    area: crate::layout::Rect,
+    layout: String,
+    floats: String,
+}
+
+/// WinSeen's layout and floats for a window as it is now (to_layout_string over its
+/// window_area, float_key), from `cache` while its tree and area are the same.
+fn layout_key<'a>(cache: &'a mut HashMap<WinId, LayoutKey>, wid: WinId, w: &Window, area: crate::layout::Rect) -> &'a LayoutKey {
+    if cache.get(&wid).is_none_or(|k| k.area != area || !k.node.same(&w.layout)) {
+        cache.insert(wid, LayoutKey { node: w.layout.clone(), area, layout: w.layout.to_layout_string(area), floats: w.layout.float_key() });
+    }
+    &cache[&wid]
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct PaneSeen {
     pub wid: WinId,
@@ -260,6 +278,8 @@ pub struct State {
     /// Hook formats of the running command (cmdq_add_formats).
     pub cur_formats: Option<Arc<HashMap<String, String>>>,
     pub seen: Seen,
+    /// The layout keys detect_changes last made for each window.
+    pub layouts: HashMap<WinId, LayoutKey>,
     pub spawned: Vec<Spawned>,
     /// swap-pane fires movement for the source before the destination.
     pub pane_move_order: Vec<PaneId>,
@@ -1622,22 +1642,23 @@ impl Server {
     /// that ran, if any.
     pub fn detect_changes(&mut self, command: Option<&str>) {
         // panes resized as layouts were fixed come first
-        let mut panes: Vec<(PaneId, WinId)> = Vec::new();
+        let mut panes: Vec<(PaneId, WinId, Option<u32>)> = Vec::new();
         let mut all: Vec<WinId> = self.windows.keys().copied().collect();
         all.sort_unstable();
         for &wid in &all {
             if let Some(w) = self.windows.get(&wid) {
-                panes.extend(w.panes().into_iter().map(|p| (p, wid)));
+                // session_of_pane, once for the window's panes
+                let idx = self.session_of_window(wid).map(|x| x.1);
+                panes.extend(w.panes().into_iter().map(|p| (p, wid, idx)));
             }
         }
         let live: HashSet<PaneId> = panes.iter().map(|p| p.0).collect();
         self.ev.seen.panes.retain(|p, _| live.contains(p));
         self.ev.focused.retain(|p| live.contains(p));
         let mut pane_changes: Vec<(PaneId, WinId, Option<u32>, PaneSeen)> = Vec::new();
-        for (pane, wid) in panes {
+        for (pane, wid, idx) in panes {
             let Some(pp) = self.panes.get(&pane) else { continue };
             let size = pp.size;
-            let idx = self.session_of_pane(pane).map(|x| x.1);
             let Some(old) = self.ev.seen.panes.insert(pane, PaneSeen { wid, idx, size }) else {
                 // a new pane starts at the window's size (window_pane_create) and is
                 // resized as it is laid out
@@ -1726,12 +1747,17 @@ impl Server {
         }
         // then the active pane changes, pane moves, the window events and modes
         let mut changed: Vec<(WinId, WinSeen, WinSeen)> = Vec::new();
+        self.ev.layouts.retain(|w, _| self.windows.contains_key(w));
         for &wid in &wids {
             let Some(w) = self.windows.get(&wid) else { continue };
-            let now = WinSeen { name: w.name.clone(), active: w.active, zoomed: w.zoomed, size: (w.sx, w.sy), layout: w.layout.to_layout_string(self.window_area(wid)), floats: self.float_key(wid) };
-            let Some(old) = self.ev.seen.windows.get(&wid).cloned() else { continue };
-            if old != now || self.ev.renamed.contains_key(&wid) {
-                self.ev.seen.windows.insert(wid, now.clone());
+            let area = self.window_area(wid);
+            let Some(old) = self.ev.seen.windows.get(&wid) else { continue };
+            let key = layout_key(&mut self.ev.layouts, wid, w, area);
+            let same = old.name == w.name && old.active == w.active && old.zoomed == w.zoomed && old.size == (w.sx, w.sy)
+                && old.layout == key.layout && old.floats == key.floats;
+            if !same || self.ev.renamed.contains_key(&wid) {
+                let now = WinSeen { name: w.name.clone(), active: w.active, zoomed: w.zoomed, size: (w.sx, w.sy), layout: key.layout.clone(), floats: key.floats.clone() };
+                let old = self.ev.seen.windows.insert(wid, now.clone()).unwrap_or_default();
                 changed.push((wid, old, now));
             }
         }

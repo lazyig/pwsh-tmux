@@ -116,6 +116,26 @@ impl Node {
         out
     }
 
+    /// The floating panes' geometries by pane, as text (Server::float_key).
+    pub fn float_key(&self) -> String {
+        let mut floats = self.floats();
+        floats.sort_by_key(|f| f.0);
+        format!("{floats:?}")
+    }
+
+    /// The same tree: the same splits (ratios to the bit), panes and floating cells, so
+    /// whatever is made from it (its layout string) is the same too.
+    pub fn same(&self, other: &Node) -> bool {
+        match (self, other) {
+            (Node::Leaf(p), Node::Leaf(q)) => p == q,
+            (Node::Float(p, g), Node::Float(q, h)) => p == q && g == h,
+            (Node::Split { horizontal, ratio, a, b }, Node::Split { horizontal: h2, ratio: r2, a: a2, b: b2 }) => {
+                horizontal == h2 && ratio.to_bits() == r2.to_bits() && a.same(a2) && b.same(b2)
+            }
+            _ => false,
+        }
+    }
+
     fn visit(&self, f: &mut dyn FnMut(&Node)) {
         f(self);
         if let Node::Split { a, b, .. } = self {

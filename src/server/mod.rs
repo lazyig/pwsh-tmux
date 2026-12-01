@@ -2046,7 +2046,11 @@ impl Server {
     }
 
     pub fn session_of_pane(&self, pane: PaneId) -> Option<(SessId, u32)> {
-        let wid = self.window_of(pane)?;
+        self.session_of_window(self.window_of(pane)?)
+    }
+
+    /// The session (and index) a window's panes are taken to be in (session_of_pane).
+    pub fn session_of_window(&self, wid: WinId) -> Option<(SessId, u32)> {
         let links = self.links_of(wid);
         // Prefer a session where this window is current.
         links.iter().find(|(s, i)| self.sessions[s].active == *i).or(links.first()).copied()

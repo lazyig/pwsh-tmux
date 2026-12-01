@@ -508,10 +508,7 @@ impl Server {
     /// leaves them out). Not the z-order a raised pane changes: tmux fires
     /// window-layout-changed for move-pane -z but not for selecting a pane.
     pub fn float_key(&self, wid: WinId) -> String {
-        let Some(w) = self.windows.get(&wid) else { return String::new() };
-        let mut floats = w.layout.floats();
-        floats.sort_by_key(|f| f.0);
-        format!("{floats:?}")
+        self.windows.get(&wid).map_or_else(String::new, |w| w.layout.float_key())
     }
 
     /// Expand a size or position argument for a target (tmux
