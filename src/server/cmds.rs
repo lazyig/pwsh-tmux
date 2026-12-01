@@ -5747,6 +5747,15 @@ impl Server {
             }
             // options_push_changes
             "monitor-silence" => self.alerts_reset_all(),
+            // options_push_changes: every window with automatic-rename on has its active
+            // pane marked PANE_CHANGED, even when the value did not change
+            "automatic-rename" => {
+                let actives: Vec<PaneId> = self.windows.iter()
+                    .filter(|(wid, _)| self.opt_window_on(Some(**wid), "automatic-rename"))
+                    .map(|(_, w)| w.active)
+                    .collect();
+                self.name_changed.extend(actives);
+            }
             // every client goes to its session's new default key table
             "key-table" => {
                 let cids: Vec<ClientId> = self.clients.keys().copied().collect();

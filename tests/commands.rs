@@ -4386,3 +4386,23 @@ fn pane_current_path_is_read_as_the_format_is_expanded() {
     wait_for("sleep runs", || ctx.fmt("cp", "#{pane_current_command}") == "sleep");
     assert_eq!(ctx.fmt("cp", "#{pane_current_path}"), "/");
 }
+
+/// options_push_changes: setting automatic-rename, even to the value it has, marks the
+/// active pane of every window with it on, so a name that missed a silent exec catches up
+#[cfg(unix)]
+#[test]
+fn setting_automatic_rename_rechecks_every_window_name() {
+    let ctx = Ctx::new("autoren");
+    ctx.ok(&["new-session", "-d", "-s", "ar", "sh -c 'sleep 1; exec sleep 30'"]);
+    ctx.ok(&["new-window", "-d", "-t", "ar", "sh -c 'sleep 1; exec sleep 30'"]);
+    for w in ["ar:0", "ar:1"] {
+        wait_for("sleep runs", || ctx.fmt(w, "#{pane_current_command}") == "sleep");
+    }
+    // nothing was written after the exec, so the names were not checked again
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_ne!(ctx.fmt("ar:1", "#W"), "sleep");
+    ctx.ok(&["set", "-w", "-t", "ar:0", "automatic-rename", "on"]);
+    for w in ["ar:0", "ar:1"] {
+        wait_for("renamed", || ctx.fmt(w, "#W") == "sleep");
+    }
+}
