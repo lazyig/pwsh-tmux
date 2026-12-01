@@ -11,6 +11,7 @@ mod control;
 mod copy;
 mod events;
 mod float;
+mod echo;
 mod flow;
 /// The JSON subset tmux parses (layouts, display-message -j).
 pub use cmds::json::{parse as json_parse, Node as Json};
@@ -1493,6 +1494,8 @@ pub struct Server {
     pub tx: mpsc::SyncSender<Event>,
     /// Pane output read and waiting to be queued, for the main loop's coalescing.
     pub backlog: flow::Backlog,
+    /// Panes typed input went to, whose echo ends the coalescing early (echo.rs).
+    pub echo: echo::Echo,
     pub pty: Box<dyn PtySystem + Send>,
     pub sessions: BTreeMap<SessId, Session>,
     pub windows: HashMap<WinId, Window>,
@@ -1682,10 +1685,19 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
         match rx.recv_timeout(timeout) {
             Ok(ev) => {
                 output_only &= matches!(ev, Event::PaneData(..) | Event::Drained);
+                srv.echo.start_turn();
                 srv.handle(ev);
-                // Coalesce bursts of output into one render.
-                let deadline = Instant::now() + Duration::from_millis(4);
-                while let Some(ev) = next_in_burst(&rx, &srv.backlog, deadline) {
+                // Coalesce bursts of output into one render; the echo of typed input
+                // ends the burst early (echo.rs).
+                let mut deadline = Instant::now() + echo::BURST;
+                loop {
+                    let now = Instant::now();
+                    match srv.echo.burst_end(now) {
+                        Some(end) if end <= now => break,
+                        Some(end) => deadline = deadline.min(end),
+                        None => {}
+                    }
+                    let Some(ev) = next_in_burst(&rx, &srv.backlog, deadline) else { break };
                     output_only &= matches!(ev, Event::PaneData(..) | Event::Drained);
                     srv.handle(ev);
                     if Instant::now() > deadline {
@@ -1709,6 +1721,7 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
         srv.ev.activity.clear();
         srv.control_notify();
         srv.render_all();
+        srv.echo.rendered(|| srv.clients.values().any(|c| c.block.deferred));
         // server_loop: the server goes only once every client has gone (here: has its
         // reply), so a command that connected as the last session went is still served
         if srv.quit || srv.would_exit(None, started.elapsed() > Duration::from_secs(30)) {
@@ -1770,6 +1783,7 @@ impl Server {
         let mut srv = Self {
             tx,
             backlog: flow::Backlog::default(),
+            echo: echo::Echo::default(),
             pty: native_pty_system(),
             sessions: BTreeMap::new(),
             windows: HashMap::new(),
@@ -2116,7 +2130,7 @@ impl Server {
                 }
             }
             Event::ClientGone(cid) => self.client_gone(cid),
-            Event::Drained => {}
+            Event::Drained => self.echo.drained(),
             Event::PaneData(id, generation, data, _credit) => self.pane_data(id, generation, &data),
             Event::PaneExit(id, generation, status) => {
                 if self.panes.get(&id).is_some_and(|p| p.generation == generation) {
@@ -2545,6 +2559,9 @@ impl Server {
             return;
         }
         self.block_count(id, data.len());
+        if !data.is_empty() {
+            self.echo.output(id);
+        }
         self.control_output(id, data);
         let scroll_on_clear = options::is_on(&self.opt_pane(id, "scroll-on-clear"));
         let alternate = options::is_on(&self.opt_pane(id, "alternate-screen"));
@@ -3496,6 +3513,7 @@ impl Server {
             p.kill();
             release(p);
         }
+        self.echo.forget(id);
         // window_pane_destroy: an editor killed with its pane changes nothing
         if let Some((_, ed)) = self.editors.remove(&id) {
             let _ = std::fs::remove_file(&ed.path);

@@ -1940,3 +1940,29 @@ fn windows_job_shell_gets_powershell_escapes() {
         assert_eq!(input::fill_block_value("echo '%%'", &["x'y\u{2019}z".into()], input::Reader::Direct, q).unwrap(), "echo 'x''y\u{2019}\u{2019}z'");
     }
 }
+
+#[test]
+fn the_output_of_a_pane_typed_into_ends_the_burst() {
+    // echo.rs: a key written to the pane makes its next output an echo, which ends the
+    // main loop's coalescing at once
+    let mut f = fixture();
+    let pane = f.pane;
+    f.handle_input(1, b"a");
+    assert_eq!(f.pane_input.try_recv().ok().as_deref(), Some(&b"a"[..]));
+    assert_eq!(f.echo.waiting(), [pane]);
+    f.echo.start_turn();
+    let g = f.panes[&pane].generation;
+    f.pane_data(pane, g, b"a");
+    assert!(f.echo.waiting().is_empty());
+    let now = Instant::now();
+    assert_eq!(f.echo.burst_end(now), Some(now));
+    // output nothing was typed for is no echo
+    f.echo.start_turn();
+    f.pane_data(pane, g, b"b");
+    assert_eq!(f.echo.burst_end(now + Duration::from_millis(5)), None);
+    // a pane that goes is not waited for
+    f.handle_input(1, b"c");
+    assert_eq!(f.echo.waiting(), [pane]);
+    f.destroy_pane(pane);
+    assert!(f.echo.waiting().is_empty());
+}

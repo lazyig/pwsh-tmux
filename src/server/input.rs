@@ -1014,6 +1014,7 @@ impl Server {
         if let Some(t) = self.client_active_pane(cid) {
             if self.panes.get(&t).is_some_and(|p| p.mode.is_none() && p.dead.is_none() && p.options.get("@input-disabled") != Some("on")) {
                 self.panes[&t].send(raw);
+                self.echo.typed(t);
             }
         }
     }
@@ -1034,10 +1035,12 @@ impl Server {
         let Some(bytes) = self.encode_pane_key(pane, k, raw.clone()) else { return };
         if let Some(p) = self.panes.get(&pane) {
             p.send(bytes);
+            self.echo.typed(pane);
         }
         for q in self.sync_peers(pane) {
             if let Some(bytes) = self.encode_pane_key(q, k, raw.clone()) {
                 self.panes[&q].send(bytes);
+                self.echo.typed(q);
             }
         }
     }
