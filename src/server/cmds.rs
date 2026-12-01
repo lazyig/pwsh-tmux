@@ -127,6 +127,12 @@ pub fn canonical(name: &str) -> Option<&'static str> {
     if m.len() == 1 { Some(m[0].0) } else { None }
 }
 
+/// Whether a command starts the server when none is running (tmux's CMD_STARTSERVER:
+/// attach-session, new-session and start-server), by any name that resolves to it.
+pub fn starts_server(name: &str) -> bool {
+    matches!(canonical(name), Some("attach-session" | "new-session" | "start-server"))
+}
+
 /// The command given to spawn_pane for a pane without a process (-E, or an empty command).
 pub const EMPTY_PANE: &str = "\u{1}empty-pane";
 /// An empty pane from a single empty argument: its argv stays [""] (pane-created's
@@ -2210,6 +2216,10 @@ impl Server {
                 Ok(Flow::Next)
             }
             "attach-session" => {
+                // cmd_attach_session looks for sessions before it finds -t
+                if self.sessions.is_empty() {
+                    return err("no sessions");
+                }
                 let sid = self.resolve_session(ctx, t)?;
                 if let Some(w) = t.filter(|t| t.contains(':') || t.starts_with('@') || t.starts_with('%')) {
                     let wt = self.resolve_pane(ctx, Some(w))?;

@@ -272,6 +272,28 @@ fn invalid_window_destinations_leave_sessions_unchanged() {
     assert_eq!(ctx.fmt("destination:5", "#{window_id}"), ctx.fmt("source:0", "#{window_id}"));
 }
 
+/// attach-session has CMD_STARTSERVER, by any name it resolves from: with no server it
+/// starts one, which loads the config (and its sessions) before attach runs
+#[test]
+fn attach_starts_the_server_like_tmux() {
+    let ctx = Ctx::new("attach-start");
+    // no sessions: the server starts (no "no server running") and attach fails
+    assert_eq!(ctx.fails(&["attach"]).trim(), "no sessions");
+    assert_eq!(ctx.fails(&["attach", "-t", "nothing"]).trim(), "no sessions");
+    ctx.ok(&["kill-server"]);
+    let ctx = Ctx::new("attach-start-config");
+    let config = std::env::temp_dir().join(format!("{}.conf", ctx.socket));
+    std::fs::write(&config, "new-session -d -s fromcfg\n").unwrap();
+    let config_path = config.to_string_lossy().into_owned();
+    // "a" is attach-session's unique prefix; stdin is not a terminal, so attach itself fails
+    let (_, text) = ctx.cmd(&["-f", &config_path, "a", "-t", "fromcfg"]);
+    let started = ctx.cmd(&["has-session", "-t", "fromcfg"]);
+    std::fs::remove_file(&config).unwrap();
+    assert!(!text.contains("no server running"), "{text}");
+    assert!(started.0, "{}", started.1);
+    ctx.ok(&["kill-server"]);
+}
+
 #[test]
 fn relative_startup_config_uses_the_client_directory() {
     let ctx = Ctx::new("relative-config");

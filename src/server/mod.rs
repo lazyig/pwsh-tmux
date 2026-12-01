@@ -6,6 +6,7 @@
 
 mod block;
 mod cmds;
+pub(crate) use cmds::starts_server;
 mod control;
 mod copy;
 mod events;

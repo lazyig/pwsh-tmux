@@ -353,7 +353,9 @@ mod tests {
 pub fn main(mut args: Vec<String>, g: Global) -> i32 {
     let default_command = args.is_empty();
     let cmds = crate::cmdparse::split_commands(&args);
-    let starts = cmds.iter().any(|c| matches!(c.first().map(String::as_str), Some("new-session" | "new" | "start-server" | "start")));
+    // client_main: the server starts for a command list with any CMD_STARTSERVER command,
+    // named however the parser resolves it (attach, a, new-s, ...)
+    let starts = cmds.iter().any(|c| c.first().is_some_and(|n| crate::server::starts_server(n)));
     if let Err(error) = prepare_stdin_buffers(&mut args, &mut std::io::stdin().lock()) {
         eprintln!("cannot load buffer from stdin: {error}");
         return 1;
