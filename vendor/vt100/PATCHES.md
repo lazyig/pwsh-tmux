@@ -55,6 +55,19 @@ every 8 columns when the width changes), and exposes `origin_mode` and
 `scroll_region`. `Grid` counts rows added to and dropped from history and history
 clears/rewraps (`history_counters`); RIS keeps those counts.
 
+Local addition: `Screen::history_lines_dropped` (`Grid::lines_dropped`), a
+monotonic count of the normal screen's logical lines (rows joined while they
+wrap) that have left the top of its history: dropped at the history limit
+(also by a lower `history-limit`), cleared (`clear_scrollback`, `CSI 3 J`),
+dropped by a rewrap that makes more rows than the history holds, or scrolled
+off with a history limit of 0. With it every logical line of history and screen
+has a number (the first history row's line is `history_lines_dropped()`) that a
+rewrap at another width does not change, unlike row indices; growing the screen
+over a history that lost rows (blank rows pulled in) gives those rows the numbers
+just before. RIS keeps the count. The ext-ai-agents extension (`ai-read -s`) keeps
+a reader's position as such a number. Tests: grid::reflow_tests
+(`logical_lines_keep_their_numbers`).
+
 Local addition: tmux 3.8 grid metadata. OSC 133 A/N/P, B/I, C and D set the
 cursor row's ROW_* flags (GRID_LINE_START_PROMPT and friends; callbacks still get
 OSC 133 for the pane events); erasing a row keeps them, reflow keeps them on the

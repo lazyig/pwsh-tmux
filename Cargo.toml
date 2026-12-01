@@ -20,7 +20,10 @@ ext-catppuccin = []
 # Remembers the AI agent sessions (Claude Code, Codex, Antigravity) panes run and brings
 # them back after the server has gone.
 ext-ai-sessions = []
-ext = ["ext-defaults", "ext-catppuccin", "ext-ai-sessions"]
+# Commands for AI agents working in panes (ai-run, ai-wait, ai-read, ...), #{ai_state}
+# and a bell when an agent waits; uses ext-ai-sessions' agent detection.
+ext-ai-agents = ["ext-ai-sessions"]
+ext = ["ext-defaults", "ext-catppuccin", "ext-ai-sessions", "ext-ai-agents"]
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }

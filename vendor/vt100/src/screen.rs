@@ -1069,6 +1069,18 @@ impl Screen {
         self.grid.history_counters()
     }
 
+    /// The number of the first history row's logical line: how many logical lines
+    /// (rows joined while they wrap) of the normal screen have left the top of its
+    /// history, dropped at the limit, cleared (`clear_scrollback`, `CSI 3 J`) or
+    /// scrolled off with a history limit of 0. Line `n` of
+    /// [`Screen::history_row`]'s rows is `history_lines_dropped() + n` counting the
+    /// rows that end a line; a rewrap at a new width keeps every line's number, and
+    /// a reset (RIS) keeps the count.
+    #[must_use]
+    pub fn history_lines_dropped(&self) -> u64 {
+        self.grid.lines_dropped()
+    }
+
     /// Returns the currently active foreground color.
     #[must_use]
     pub fn fgcolor(&self) -> crate::Color {
@@ -1826,6 +1838,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         }
         let history = self.screen.grid.take_history();
         let counters = self.screen.grid.history_counters();
+        let lines_dropped = self.screen.grid.lines_dropped();
         self.screen = Screen::new(
             self.screen.grid.size(),
             self.screen.grid.scrollback_capacity(),
@@ -1836,6 +1849,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         self.screen.variation_wide = variation_wide;
         self.screen.cursor_style = cursor_style;
         self.screen.grid.set_history_counters(counters);
+        self.screen.grid.set_lines_dropped(lines_dropped);
         self.screen.grid.set_history(history);
         self.screen.set_time(now);
     }

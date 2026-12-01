@@ -508,6 +508,18 @@ pub fn command(srv: &mut Server, name: &str, o: &Opts, ctx: &mut Ctx) -> Option<
     })
 }
 
+/// The agent last found in a pane (claude, codex or agy), for ext-ai-agents.
+#[cfg_attr(not(feature = "ext-ai-agents"), allow(dead_code))]
+pub(crate) fn pane_agent(srv: &Server, pane: PaneId) -> Option<&'static str> {
+    srv.ext.ai.found.get(&pane).filter(|f| srv.panes.get(&f.pane).is_some_and(|p| p.generation == f.generation)).map(|f| f.agent.name())
+}
+
+/// `s` as a JSON string, quotes included.
+#[cfg_attr(not(feature = "ext-ai-agents"), allow(dead_code))]
+pub(crate) fn json_string(s: &str) -> String {
+    json::string(s)
+}
+
 /// `#{pane_ai_agent}` (claude, codex, agy or empty) and `#{pane_ai_session_id}`.
 pub fn format_var(srv: &Server, name: &str, pane: Option<PaneId>) -> Option<String> {
     let found = || pane.and_then(|p| srv.ext.ai.found.get(&p)).filter(|f| srv.panes.get(&f.pane).is_some_and(|p| p.generation == f.generation));

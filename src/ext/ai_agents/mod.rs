@@ -1,0 +1,828 @@
+//! ext-ai-agents: commands for AI agents (Claude Code, Codex, ...) that work in a pane
+//! and need other panes: to run a server or a long build next to them (`ai-run`), wait
+//! for its output instead of polling with sleep (`ai-wait`), read only what is new
+//! (`ai-read -s`), and see what runs where (`ai-ls`). `#{ai_state}` says whether an
+//! agent works, waits for its user or is idle, and a window rings its bell once when
+//! one of its agents starts waiting.
+//!
+//! - The caller of a command is the pane the client was started in (the client sends
+//!   `PWSH_TMUX_PANE`, `Identity::ctx_pane`). `ai-run` marks the panes it makes
+//!   `@ai_owner %<caller>`; `ai-send` and `ai-kill` only act on those, or on a pane the
+//!   user handed over with `@ai_allow on`. The user is the same either way: this keeps
+//!   an agent from typing into the wrong pane by mistake, it is not a security boundary.
+//! - Waits (`ai-wait`, `ai-run -w`) never block the server loop: the command returns
+//!   `Err("\0ext-wait\0<token>")`, `run_queue` hands the rest of the client's queue to
+//!   [`park`], and the wait is checked when the pane has output ([`pane_output`]), when
+//!   its command exits ([`pane_exited`]) and once a second ([`tick`]: idle time,
+//!   timeouts, panes that have gone). Then the queue continues from the pending queues
+//!   (its output in the client's), or is finished with an error. A waiting queue holds
+//!   its client's later items back ([`holds_queue`]), and goes with its client
+//!   ([`client_lost`]); when the server exits the waits fail ([`server_exiting`]).
+
+mod text;
+
+use crate::opts::Opts;
+use crate::server::{ClientId, Ctx, Flow, PaneId, Queue, Server, WinId};
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+/// The commands of this extension: (name, alias, flags without value, flags with value).
+pub const COMMANDS: [(&str, &str, &str, &str); 7] = [
+    ("ai-help", "", "", ""),
+    ("ai-kill", "", "", "t"),
+    ("ai-ls", "", "j", ""),
+    ("ai-read", "", "s", "St"),
+    ("ai-run", "", "kWw", "cnT"),
+    ("ai-send", "", "l", "t"),
+    ("ai-wait", "", "", "ipTt"),
+];
+/// Their argument counts.
+pub const ARG_COUNTS: [(&str, i32, i32); 7] = [("ai-help", 0, 0), ("ai-kill", 0, 0), ("ai-ls", 0, 0), ("ai-read", 0, 0), ("ai-run", 1, -1), ("ai-send", 1, -1), ("ai-wait", 0, 0)];
+/// Their usage strings.
+pub const USAGE: [(&str, &str); 7] = [
+    ("ai-help", ""),
+    ("ai-kill", "[-t target-pane]"),
+    ("ai-ls", "[-j]"),
+    ("ai-read", "[-s] [-S lines] [-t target-pane]"),
+    ("ai-run", "[-kWw] [-c start-directory] [-n name] [-T timeout] shell-command [argument ...]"),
+    ("ai-send", "[-l] [-t target-pane] key ..."),
+    ("ai-wait", "[-i idle-seconds] [-p regex] [-T timeout] [-t target-pane]"),
+];
+
+/// A pane whose agent had output this recently is `working`.
+const WORKING: Duration = Duration::from_secs(3);
+
+/// The queue item `ai-run -w` adds after its output: closes the pane (unless -k).
+static CLOSE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::server::internal_mark("ext-ai-close"));
+
+/// The server state of this extension.
+#[derive(Default)]
+pub struct State {
+    /// Waits a command has set up, until `run_queue` hands over its queue ([`park`]).
+    setup: Vec<Wait>,
+    /// Waits with their queues.
+    waits: Vec<Wait>,
+    next_token: u64,
+    /// `ai-read -s`: where each (reader pane, read pane) has read to.
+    cursors: HashMap<(Option<PaneId>, PaneId), ReadPos>,
+    /// Panes whose `@ai_state` was `waiting` at the last look (pane, generation).
+    waiting: HashSet<(PaneId, u32)>,
+}
+
+/// Where a reader of a pane has read to (`ai-read -s`).
+struct ReadPos {
+    /// The pane's generation (a respawned pane is read from its start).
+    generation: u32,
+    /// The number of the next line to read.
+    next: u64,
+    /// The lines numbered `shown_from` up to `next` as they were read, those that were on
+    /// the screen then (only those can change): a line among them that is different
+    /// now (it grew, or was redrawn) is read again, with what follows it.
+    shown_from: u64,
+    shown: Vec<String>,
+}
+
+struct Wait {
+    token: u64,
+    pane: PaneId,
+    generation: u32,
+    what: What,
+    started: Instant,
+    deadline: Option<Instant>,
+    queue: Option<Queue>,
+}
+
+enum What {
+    /// `ai-run -w`: the pane's text and exit status; the pane is closed after unless `keep`.
+    Run { keep: bool },
+    /// `ai-wait`: a line matching `re`, `idle` without output, or the exit.
+    Wait { re: Option<fancy_regex::Regex>, idle: Option<Duration>, seen: text::Seen },
+}
+
+/// How a wait ends: output (and the exit status for the client), or an error.
+enum Outcome {
+    Out(String, i32),
+    Fail(String),
+}
+
+// ---- helpers -------------------------------------------------------------------------------
+
+/// The pane the command's client runs in (its `PWSH_TMUX_PANE`), if that pane exists.
+fn caller(srv: &Server, ctx: &Ctx) -> Option<PaneId> {
+    let c = ctx.reply.or(ctx.client)?;
+    srv.clients.get(&c)?.ident.as_ref()?.ctx_pane.filter(|p| srv.panes.contains_key(p))
+}
+
+/// The directory the command's client runs in.
+fn client_cwd(srv: &Server, ctx: &Ctx) -> Option<String> {
+    let c = ctx.reply.or(ctx.client)?;
+    srv.clients.get(&c)?.ident.as_ref().map(|i| i.cwd.clone()).filter(|d| !d.is_empty())
+}
+
+/// Whether the queue can wait: it is a client's (as wait-for's check).
+fn able(srv: &Server, ctx: &Ctx) -> bool {
+    ctx.hook_depth < 2 && ctx.reply.or(ctx.client).is_some_and(|c| srv.clients.contains_key(&c))
+}
+
+/// The pane `-t` names (the current pane without it).
+fn target(srv: &Server, ctx: &Ctx, o: &Opts) -> Result<PaneId, String> {
+    srv.resolve_pane(ctx, o.get('t'))?.pane.ok_or_else(|| "no such pane".to_string())
+}
+
+/// Seconds (a decimal number, at least 0) given to `flag`.
+fn seconds(o: &Opts, flag: char) -> Result<Option<Duration>, String> {
+    let Some(v) = o.get(flag) else { return Ok(None) };
+    match v.trim().parse::<f64>() {
+        Ok(s) if s.is_finite() && (0.0..=1e9).contains(&s) => Ok(Some(Duration::from_secs_f64(s))),
+        _ => Err(format!("-{flag}: not a number of seconds: {v}")),
+    }
+}
+
+/// An exit status as words (`3`, `signal 9`) and as the client's exit status. A pane
+/// closed before its command exited is 128 + SIGHUP, as new-pane -W has it.
+fn exit_words(status: Option<i32>) -> (String, i32) {
+    match status {
+        Some(s) => match crate::server::exit_signal(s) {
+            Some(sig) => (format!("signal {sig}"), 128 + sig),
+            None => (s.to_string(), if (0..=255).contains(&s) { s } else { i32::from((s as u32 & 0xff) as u8).max(1) }),
+        },
+        None => ("signal 1".into(), 129),
+    }
+}
+
+/// Whether the caller may type into or close `pane`: it made the pane (`@ai_owner`),
+/// or the user handed it over (`@ai_allow on`).
+fn may_control(srv: &Server, caller: Option<PaneId>, pane: PaneId) -> Result<(), String> {
+    let p = srv.panes.get(&pane).ok_or("no such pane")?;
+    let owner = p.options.get("@ai_owner").unwrap_or("");
+    let mine = caller.is_some_and(|c| owner == format!("%{c}"));
+    if mine || crate::options::is_on(p.options.get("@ai_allow").unwrap_or("")) {
+        return Ok(());
+    }
+    Err(format!("pane %{pane} is not one this agent made with ai-run (the user can hand a pane over with: set -p -t %{pane} @ai_allow on)"))
+}
+
+/// Runs a command as the configuration would, with `pane` as the current pane, and its
+/// output.
+fn run(srv: &mut Server, pane: Option<PaneId>, argv: &[&str]) -> Result<String, String> {
+    let mut ctx = Ctx { pane, ..Ctx::default() };
+    srv.exec(argv.iter().map(|s| s.to_string()).collect(), &mut ctx)?;
+    Ok(ctx.out.to_string())
+}
+
+/// `#{ai_state}` of a pane: its `@ai_state` when set (the agent's own hooks say it),
+/// else `done` for a dead pane, `working` when an agent was found in it that had output
+/// in the last few seconds, else `idle`.
+fn state(srv: &Server, pane: PaneId) -> Option<String> {
+    let p = srv.panes.get(&pane)?;
+    if let Some(v) = p.options.get("@ai_state").filter(|v| !v.is_empty()) {
+        return Some(v.to_string());
+    }
+    Some(if p.dead.is_some() {
+        "done"
+    } else if super::ai_sessions::pane_agent(srv, pane).is_some() && p.last_output.elapsed() < WORKING {
+        "working"
+    } else {
+        "idle"
+    }
+    .into())
+}
+
+/// `#{ai_agent}` (as `#{pane_ai_agent}`) and `#{ai_state}`.
+pub fn format_var(srv: &Server, name: &str, pane: Option<PaneId>) -> Option<String> {
+    match name {
+        "ai_agent" => Some(pane.and_then(|p| super::ai_sessions::pane_agent(srv, p)).unwrap_or_default().to_string()),
+        "ai_state" => Some(pane.and_then(|p| state(srv, p)).unwrap_or_default()),
+        _ => None,
+    }
+}
+
+// ---- waiting -------------------------------------------------------------------------------
+
+/// Sets up a wait for the queue of the command running now; the command returns the
+/// marker this gives.
+fn wait_for(srv: &mut Server, pane: PaneId, what: What, timeout: Option<Duration>) -> String {
+    let st = &mut srv.ext.agents;
+    st.next_token += 1;
+    let token = st.next_token;
+    let generation = srv.panes.get(&pane).map_or(0, |p| p.generation);
+    let now = Instant::now();
+    srv.ext.agents.setup.push(Wait { token, pane, generation, what, started: now, deadline: timeout.map(|t| now + t), queue: None });
+    format!("\0ext-wait\0{token}")
+}
+
+/// `run_queue` hands over the queue of a command that waits; None when it is kept.
+pub fn park(srv: &mut Server, token: &str, q: Queue) -> Option<Queue> {
+    let st = &mut srv.ext.agents;
+    let i = st.setup.iter().position(|w| token.parse() == Ok(w.token))?;
+    let mut w = st.setup.swap_remove(i);
+    // (a wait set up for a command run some other way never gets a queue)
+    st.setup.clear();
+    w.queue = Some(q);
+    st.waits.push(w);
+    None
+}
+
+/// Ends wait `i` of the list: the queue to continue (with the output), or None (it was
+/// finished with an error).
+fn finish(srv: &mut Server, i: usize, outcome: Outcome) -> Option<Queue> {
+    let w = srv.ext.agents.waits.remove(i);
+    let mut q = w.queue?;
+    match outcome {
+        Outcome::Out(text, status) => {
+            q.ctx.out.push_str(&text);
+            if status != 0 {
+                q.ctx.retval = status;
+            }
+            if let What::Run { keep: false } = w.what {
+                q.cmds.push_front(vec![CLOSE.clone(), w.pane.to_string(), w.generation.to_string()]);
+                q.soft += 1;
+            }
+            Some(q)
+        }
+        Outcome::Fail(e) => {
+            srv.finish_queue(q, Some(e));
+            None
+        }
+    }
+}
+
+/// `ai-run -w`'s output: the pane's text and its exit status.
+fn run_output(srv: &Server, pane: PaneId, status: Option<i32>) -> Outcome {
+    let (words, code) = exit_words(status);
+    let mut out = String::new();
+    if let Some(p) = srv.panes.get(&pane) {
+        let l = text::lines(p.screen());
+        out = l.text(l.first, l.end(), None);
+    }
+    out.push_str(&format!("[exit {words}]\n"));
+    Outcome::Out(out, code)
+}
+
+/// Whether wait `w` is over now, looking at the pane's text (`output`) or the clock.
+fn check(srv: &mut Server, i: usize, output: bool, clock: bool) -> Option<Outcome> {
+    let now = Instant::now();
+    let w = &mut srv.ext.agents.waits[i];
+    let Some(p) = srv.panes.get(&w.pane).filter(|p| p.generation == w.generation) else {
+        // closed without an exit seen (kill-pane): as new-pane -W, 128 + SIGHUP
+        return Some(match w.what {
+            What::Run { .. } => Outcome::Out("[exit signal 1]\n".into(), 129),
+            What::Wait { .. } => Outcome::Out("exited signal 1\n".into(), 0),
+        });
+    };
+    if let What::Wait { re, idle, seen } = &mut w.what {
+        if output && let Some(re) = re && let Some(line) = text::find(p.screen(), re, seen) {
+            return Some(Outcome::Out(format!("match: {line}\n"), 0));
+        }
+        if clock && let Some(idle) = idle && now.duration_since(w.started.max(p.last_output)) >= *idle {
+            return Some(Outcome::Out("idle\n".into(), 0));
+        }
+    }
+    if clock && w.deadline.is_some_and(|d| now >= d) {
+        return Some(Outcome::Fail("timeout".into()));
+    }
+    None
+}
+
+/// Checks the waits (on `pane` only, if given) and ends those that are over.
+fn check_all(srv: &mut Server, pane: Option<PaneId>, output: bool, clock: bool) {
+    let mut i = 0;
+    while i < srv.ext.agents.waits.len() {
+        if pane.is_some_and(|p| srv.ext.agents.waits[i].pane != p) {
+            i += 1;
+            continue;
+        }
+        match check(srv, i, output, clock) {
+            Some(outcome) => {
+                if let Some(q) = finish(srv, i, outcome) {
+                    srv.ev.pending.push_back(q);
+                }
+            }
+            None => i += 1,
+        }
+    }
+}
+
+/// Output was parsed into `pane`.
+pub fn pane_output(srv: &mut Server, pane: PaneId) {
+    if srv.ext.agents.waits.iter().any(|w| w.pane == pane && matches!(&w.what, What::Wait { re: Some(_), .. })) {
+        check_all(srv, Some(pane), true, false);
+    }
+}
+
+/// `pane`'s command exited (the pane is still as it was): the queues of the waits that
+/// ended, for the core to continue once it has handled the pane (so its pane-died hook
+/// sees the pane before `ai-run -w` closes it).
+pub fn pane_exited(srv: &mut Server, pane: PaneId, status: Option<i32>) -> Vec<Queue> {
+    let mut done = Vec::new();
+    let mut i = 0;
+    while i < srv.ext.agents.waits.len() {
+        let w = &srv.ext.agents.waits[i];
+        if w.pane != pane || srv.panes.get(&pane).is_none_or(|p| p.generation != w.generation) {
+            i += 1;
+            continue;
+        }
+        let outcome = if matches!(w.what, What::Run { .. }) {
+            run_output(srv, pane, status)
+        } else {
+            // what it printed last may match
+            check(srv, i, true, false).unwrap_or_else(|| Outcome::Out(format!("exited {}\n", exit_words(status).0), 0))
+        };
+        done.extend(finish(srv, i, outcome));
+    }
+    done
+}
+
+/// Whether a wait holds a queue that `own` picks (the client's queue waits).
+pub fn holds_queue(srv: &Server, own: &dyn Fn(&Queue) -> bool) -> bool {
+    srv.ext.agents.waits.iter().any(|w| w.queue.as_ref().is_some_and(own))
+}
+
+/// A client has gone: its waits go (the rest of their command lists does not run).
+pub fn client_lost(srv: &mut Server, cid: ClientId) {
+    let mine = |q: &Queue| q.ctx.reply == Some(cid) || (q.ctx.reply.is_none() && q.ctx.client == Some(cid));
+    srv.ext.agents.waits.retain(|w| !w.queue.as_ref().is_some_and(mine));
+}
+
+/// The server is going: every wait fails, so its client exits with an error (not as if
+/// the command had succeeded, as the reply the server sends its clients at the end says).
+pub fn server_exiting(srv: &mut Server) {
+    for w in std::mem::take(&mut srv.ext.agents.waits) {
+        if let Some(q) = w.queue {
+            srv.finish_queue(q, Some("server exited".into()));
+        }
+    }
+}
+
+/// Once a second: idle times and timeouts, waits whose client has gone (dropped, as
+/// wait-for drops them; [`client_lost`] drops them at once, this is a safety net), read
+/// positions of panes that have gone, and the bell for panes that started waiting.
+pub fn tick(srv: &mut Server) {
+    let gone = |srv: &Server, q: &Option<Queue>| q.as_ref().is_some_and(|q| q.ctx.reply.or(q.ctx.client).is_none_or(|c| !srv.clients.contains_key(&c)));
+    let keep: Vec<bool> = srv.ext.agents.waits.iter().map(|w| !gone(srv, &w.queue)).collect();
+    let mut keep = keep.into_iter();
+    srv.ext.agents.waits.retain(|_| keep.next().unwrap_or(true));
+    check_all(srv, None, false, true);
+    let live = |srv: &Server, p: &PaneId| srv.panes.contains_key(p);
+    let stale: Vec<(Option<PaneId>, PaneId)> = srv.ext.agents.cursors.keys().filter(|(r, p)| !live(srv, p) || r.is_some_and(|r| !live(srv, &r))).copied().collect();
+    for k in stale {
+        srv.ext.agents.cursors.remove(&k);
+    }
+    ring_waiting(srv);
+}
+
+/// Panes whose `@ai_state` became `waiting` since the last look: a bell in their window,
+/// through tmux's alerts (monitor-bell, bell-action, visual-bell, the window's bell flag
+/// and style).
+fn ring_waiting(srv: &mut Server) {
+    let now: HashSet<(PaneId, u32)> = srv.panes.values().filter(|p| p.options.get("@ai_state") == Some("waiting")).map(|p| (p.id, p.generation)).collect();
+    let new: Vec<PaneId> = now.difference(&srv.ext.agents.waiting).map(|(p, _)| *p).collect();
+    srv.ext.agents.waiting = now;
+    for pane in new {
+        if let Some(wid) = srv.window_of(pane) {
+            bell(srv, wid);
+        }
+    }
+}
+
+/// A bell in window `wid`, as a BEL in one of its panes would ring it.
+fn bell(srv: &mut Server, wid: WinId) {
+    if let Some(w) = srv.windows.get_mut(&wid) {
+        w.alerts |= crate::server::ALERT_BELL;
+    }
+    if srv.opt_window_on(Some(wid), "monitor-bell") {
+        srv.alerts_callback(wid);
+    }
+    srv.mark_window_dirty(wid);
+}
+
+/// The item [`finish`] adds after `ai-run -w`'s output: closes the pane, if it is still
+/// the one that ran (and its command has exited). True when `cmd` was it.
+pub fn queue_item(srv: &mut Server, cmd: &[String]) -> bool {
+    if cmd.first() != Some(&*CLOSE) {
+        return false;
+    }
+    let pane: Option<PaneId> = cmd.get(1).and_then(|p| p.parse().ok());
+    let generation: Option<u32> = cmd.get(2).and_then(|g| g.parse().ok());
+    if let Some(pane) = pane.filter(|p| srv.panes.get(p).is_some_and(|p| Some(p.generation) == generation && p.dead.is_some())) {
+        let _ = run(srv, None, &["kill-pane", "-t", &format!("%{pane}")]);
+    }
+    true
+}
+
+// ---- commands ------------------------------------------------------------------------------
+
+pub fn command(srv: &mut Server, name: &str, o: &Opts, ctx: &mut Ctx) -> Option<Result<Flow, String>> {
+    Some(match name {
+        "ai-help" => {
+            ctx.out.push_str(HELP);
+            Ok(Flow::Next)
+        }
+        "ai-run" => cmd_run(srv, o, ctx),
+        "ai-wait" => cmd_wait(srv, o, ctx),
+        "ai-read" => cmd_read(srv, o, ctx),
+        "ai-ls" => {
+            ctx.out.push_str(&if o.has('j') { ls_json(srv) } else { ls_text(srv) });
+            Ok(Flow::Next)
+        }
+        "ai-send" => (|| {
+            let pane = target(srv, ctx, o)?;
+            may_control(srv, caller(srv, ctx), pane)?;
+            let t = format!("%{pane}");
+            let mut argv = vec!["send-keys", "-t", t.as_str()];
+            if o.has('l') {
+                argv.push("-l");
+            }
+            argv.push("--");
+            argv.extend(o.rest.iter().map(String::as_str));
+            run(srv, None, &argv).map(|_| Flow::Next)
+        })(),
+        "ai-kill" => (|| {
+            let pane = target(srv, ctx, o)?;
+            may_control(srv, caller(srv, ctx), pane)?;
+            run(srv, None, &["kill-pane", "-t", &format!("%{pane}")])?;
+            srv.ext.agents.cursors.retain(|(_, p), _| *p != pane);
+            Ok(Flow::Next)
+        })(),
+        _ => return None,
+    })
+}
+
+/// What a pane made by `ai-run` is called: its -n name, else its command (shortened).
+fn label(o: &Opts) -> String {
+    let text = o.get('n').map_or_else(|| o.rest.join(" "), str::to_string);
+    let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if text.chars().count() > 40 { format!("{}...", text.chars().take(37).collect::<String>()) } else { text }
+}
+
+/// `ai-run`: a new pane next to the caller (split from its window: the caller's newest
+/// pane made by ai-run there, else the caller's own pane; side by side when that pane is
+/// wide), or a new window with -W (or when there is no room for a pane).
+fn cmd_run(srv: &mut Server, o: &Opts, ctx: &mut Ctx) -> Result<Flow, String> {
+    let wait = o.has('w');
+    if o.get('T').is_some() && !wait {
+        return Err("ai-run: -T needs -w".into());
+    }
+    let timeout = seconds(o, 'T')?;
+    if wait && !able(srv, ctx) {
+        return Err("ai-run: not able to wait".into());
+    }
+    let caller = caller(srv, ctx);
+    let title = format!("\u{1f916} {}", label(o));
+    let esc = |s: &str| s.replace('#', "##");
+    // -c relative to where ai-run was run (as split-window's -c is to its client's
+    // directory: the commands below run without that client)
+    let cwd = client_cwd(srv, ctx);
+    let dir = match o.get('c') {
+        Some(c) if !c.is_empty() && !c.starts_with('~') && !std::path::Path::new(c).is_absolute() => {
+            Some(cwd.map_or_else(|| c.to_string(), |w| std::path::Path::new(&w).join(c).to_string_lossy().into_owned()))
+        }
+        Some(c) => Some(c.to_string()),
+        None => cwd,
+    }
+    .map(|d| esc(&d));
+    let mut tail: Vec<&str> = Vec::new();
+    if let Some(d) = &dir {
+        tail.extend(["-c", d.as_str()]);
+    }
+    tail.push("--");
+    tail.extend(o.rest.iter().map(String::as_str));
+    let new_window = |srv: &mut Server| -> Result<String, String> {
+        let name = esc(&title);
+        let mut argv = vec!["new-window", "-d", "-P", "-F", "#{pane_id}", "-n", name.as_str()];
+        argv.extend(&tail);
+        run(srv, caller.or(ctx.pane), &argv)
+    };
+    let out = if o.has('W') {
+        new_window(srv)?
+    } else {
+        // the pane to split
+        let base = caller.or_else(|| srv.current(ctx).pane);
+        let owned = |srv: &Server, p: PaneId| caller.is_some_and(|c| srv.panes.get(&p).is_some_and(|p| p.options.get("@ai_owner") == Some(format!("%{c}").as_str())));
+        let split = base.and_then(|b| {
+            let wid = srv.window_of(b)?;
+            let newest = srv.windows.get(&wid)?.panes().into_iter().filter(|p| owned(srv, *p)).max();
+            Some(newest.unwrap_or(b))
+        });
+        let (cols, rows) = split.and_then(|p| srv.panes.get(&p)).map_or((80, 24), |p| p.size);
+        let dir_flag = if cols >= 120 && u32::from(cols) * 2 >= u32::from(rows) * 5 { "-h" } else { "-v" };
+        let t = split.map(|p| format!("%{p}"));
+        let mut argv = vec!["split-window", "-d", dir_flag, "-P", "-F", "#{pane_id}"];
+        if let Some(t) = &t {
+            argv.extend(["-t", t.as_str()]);
+        }
+        argv.extend(&tail);
+        match run(srv, base, &argv) {
+            Ok(out) => out,
+            Err(e) if e.contains("no space") => new_window(srv)?,
+            Err(e) => return Err(e),
+        }
+    };
+    let pane: PaneId = out.trim().strip_prefix('%').and_then(|p| p.parse().ok()).ok_or("ai-run: no pane made")?;
+    let Some(p) = srv.panes.get_mut(&pane) else { return Err("ai-run: no pane made".into()) };
+    if let Some(c) = caller {
+        p.options.set("@ai_owner", format!("%{c}"));
+    }
+    // the title says it is an agent's pane; the program in it cannot change it
+    p.title = title;
+    p.options.set("allow-set-title", "off".into());
+    if wait {
+        p.options.set("remain-on-exit", "on".into());
+    }
+    if let Some(wid) = srv.window_of(pane) {
+        srv.mark_window_dirty(wid);
+    }
+    ctx.out.push_str(&format!("%{pane}\n"));
+    if !wait {
+        return Ok(Flow::Next);
+    }
+    if timeout == Some(Duration::ZERO) {
+        return Err("timeout".into());
+    }
+    Err(wait_for(srv, pane, What::Run { keep: o.has('k') }, timeout))
+}
+
+/// `ai-wait`: until a line matches -p, the pane has no output for -i seconds, or its
+/// command exits.
+fn cmd_wait(srv: &mut Server, o: &Opts, ctx: &mut Ctx) -> Result<Flow, String> {
+    let pane = target(srv, ctx, o)?;
+    let re = o.get('p').map(|p| fancy_regex::Regex::new(p).map_err(|e| format!("ai-wait: bad regex: {e}"))).transpose()?;
+    let idle = seconds(o, 'i')?;
+    let timeout = seconds(o, 'T')?;
+    let p = srv.panes.get(&pane).ok_or("no such pane")?;
+    let mut seen = text::Seen::now(p.screen());
+    // what the screen shows now counts (it may have come before the wait)
+    if let Some(re) = &re && let Some(line) = text::find(p.screen(), re, &mut seen) {
+        ctx.out.push_str(&format!("match: {line}\n"));
+        return Ok(Flow::Next);
+    }
+    if let Some((status, _)) = p.dead {
+        ctx.out.push_str(&format!("exited {}\n", exit_words(status).0));
+        return Ok(Flow::Next);
+    }
+    if timeout == Some(Duration::ZERO) {
+        return Err("timeout".into());
+    }
+    if !able(srv, ctx) {
+        return Err("ai-wait: not able to wait".into());
+    }
+    Err(wait_for(srv, pane, What::Wait { re, idle, seen }, timeout))
+}
+
+/// `ai-read`: the pane's text (history and screen), or with -s what was output since
+/// this caller last read it.
+fn cmd_read(srv: &mut Server, o: &Opts, ctx: &mut Ctx) -> Result<Flow, String> {
+    let pane = target(srv, ctx, o)?;
+    let last = match o.get('S') {
+        Some(n) => Some(n.trim().parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| format!("-S: not a number of lines: {n}"))?),
+        None => None,
+    };
+    let reader = caller(srv, ctx);
+    let p = srv.panes.get(&pane).ok_or("no such pane")?;
+    let generation = p.generation;
+    let l = text::lines(p.screen());
+    let end = l.end();
+    if !o.has('s') {
+        ctx.out.push_str(&l.text(l.first, end, last));
+        return Ok(Flow::Next);
+    }
+    // the alternate screen (a full-screen program) has no lines of its own to follow:
+    // its screen, whole (not the normal screen's history under it)
+    if p.screen().alternate_screen() {
+        ctx.out.push_str(&l.text(l.screen_top, end, last));
+        return Ok(Flow::Next);
+    }
+    let saved = srv.ext.agents.cursors.get(&(reader, pane)).filter(|r| r.generation == generation);
+    let mut from = saved.map_or(l.first, |r| r.next);
+    if let Some(r) = saved {
+        // a line read before that is different now grew (the line the cursor was on)
+        // or was redrawn (a progress display going back up, a clear): read again from
+        // there
+        let changed = r.shown.iter().enumerate().map(|(k, old)| (r.shown_from + k as u64, old)).filter(|(n, _)| *n >= l.first).find(|(n, old)| {
+            let now = l.lines.get((n - l.first) as usize).map_or("", String::as_str);
+            now != old.as_str()
+        });
+        if let Some((n, _)) = changed {
+            from = from.min(n);
+        }
+    }
+    if from < l.first {
+        ctx.out.push_str(&format!("[... {} lines dropped]\n", l.first - from));
+        from = l.first;
+    }
+    ctx.out.push_str(&l.text(from, end, last));
+    let next = end.max(from);
+    let shown_from = l.screen_top.min(next);
+    let at = |n: u64| ((n - l.first) as usize).min(l.lines.len());
+    let shown = l.lines[at(shown_from)..at(next)].to_vec();
+    srv.ext.agents.cursors.insert((reader, pane), ReadPos { generation, next, shown_from, shown });
+    Ok(Flow::Next)
+}
+
+/// One pane for `ai-ls`.
+struct Row {
+    pane: PaneId,
+    target: String,
+    session: String,
+    window: u32,
+    index: usize,
+    command: String,
+    cwd: String,
+    title: String,
+    dead: Option<Option<i32>>,
+    owner: String,
+    allow: bool,
+    agent: &'static str,
+    state: String,
+}
+
+/// Every pane in a window, in session, window and pane order (a window linked into
+/// several sessions once, under the first).
+fn rows(srv: &Server) -> Vec<Row> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for s in srv.sessions.values() {
+        for (idx, wid) in &s.links {
+            let Some(w) = srv.windows.get(wid) else { continue };
+            let base = srv.opt_window_num(Some(*wid), "pane-base-index").max(0) as usize;
+            for (i, pane) in w.panes().into_iter().enumerate() {
+                if !seen.insert(pane) {
+                    continue;
+                }
+                let Some(p) = srv.panes.get(&pane) else { continue };
+                out.push(Row {
+                    pane,
+                    target: format!("{}:{idx}.{}", s.name, i + base),
+                    session: s.name.clone(),
+                    window: *idx,
+                    index: i + base,
+                    command: srv.expand_for_pane(pane, "#{pane_current_command}"),
+                    cwd: srv.expand_for_pane(pane, "#{pane_current_path}"),
+                    title: p.title.clone(),
+                    dead: p.dead.map(|d| d.0),
+                    owner: p.options.get("@ai_owner").unwrap_or("").to_string(),
+                    allow: crate::options::is_on(p.options.get("@ai_allow").unwrap_or("")),
+                    agent: super::ai_sessions::pane_agent(srv, pane).unwrap_or(""),
+                    state: state(srv, pane).unwrap_or_default(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// `ai-ls`: a header, then a line per pane, tab separated (the directory last).
+fn ls_text(srv: &Server) -> String {
+    let dash = |s: &str| if s.is_empty() { "-".to_string() } else { s.to_string() };
+    let mut out = String::from("PANE\tTARGET\tSTATUS\tOWNER\tAGENT\tSTATE\tCOMMAND\tCWD\n");
+    for r in rows(srv) {
+        let status = match r.dead {
+            None => "alive".to_string(),
+            Some(s) => format!("dead:{}", exit_words(s).0.replace(' ', "-")),
+        };
+        let owner = if r.allow { format!("{}+allow", dash(&r.owner)) } else { dash(&r.owner) };
+        out.push_str(&format!("%{}\t{}\t{status}\t{owner}\t{}\t{}\t{}\t{}\n", r.pane, r.target, dash(r.agent), r.state, dash(&r.command), r.cwd));
+    }
+    out
+}
+
+/// `ai-ls -j`: a JSON array, an object per pane, always with the same keys.
+fn ls_json(srv: &Server) -> String {
+    let js = super::ai_sessions::json_string;
+    let rows: Vec<String> = rows(srv)
+        .into_iter()
+        .map(|r| {
+            let (status, signal) = match r.dead {
+                Some(Some(s)) => match crate::server::exit_signal(s) {
+                    Some(sig) => ("null".to_string(), sig.to_string()),
+                    None => (s.to_string(), "null".to_string()),
+                },
+                Some(None) => ("null".into(), "1".into()),
+                None => ("null".into(), "null".into()),
+            };
+            format!(
+                "{{\"pane\":{},\"target\":{},\"session\":{},\"window\":{},\"index\":{},\"command\":{},\"cwd\":{},\"title\":{},\"alive\":{},\"exit_status\":{status},\"exit_signal\":{signal},\"owner\":{},\"allow\":{},\"agent\":{},\"state\":{}}}",
+                js(&format!("%{}", r.pane)),
+                js(&r.target),
+                js(&r.session),
+                r.window,
+                r.index,
+                js(&r.command),
+                js(&r.cwd),
+                js(&r.title),
+                r.dead.is_none(),
+                js(&r.owner),
+                r.allow,
+                js(r.agent),
+                js(&r.state),
+            )
+        })
+        .collect();
+    if rows.is_empty() { "[]\n".into() } else { format!("[\n{}\n]\n", rows.join(",\n")) }
+}
+
+/// `ai-help`.
+const HELP: &str = "\
+pwsh-tmux commands for AI agents (ext-ai-agents). Run them from inside a pane: the
+pane you run them from ($PWSH_TMUX_PANE) is \"the caller\". Times are seconds
+(decimals allowed); waits are checked on output and once a second.
+
+ai-run [-kWw] [-c dir] [-n name] [-T secs] command [arg ...]
+    Runs the command in a new pane next to the caller (a new window with -W, or when
+    there is no room) and prints its id (%N). The pane is the caller's: its title is
+    \"\u{1f916} name\" and it has @ai_owner set to the caller. -c sets the directory
+    (default, and the base of a relative -c: the directory you run ai-run in).
+    -w  waits for the command to exit, then prints its output (history and screen,
+        no colours, wrapped lines joined) and a last line \"[exit N]\" or
+        \"[exit signal S]\"; exits with N (128+S) when that is not 0 (an N outside
+        0-255, a Windows status: its low byte, or 1). The pane is closed after,
+        unless -k.
+    -T  with -w: gives up after this long with the error \"timeout\" (the pane is left
+        running; its id was printed first).
+
+ai-wait -t pane [-p regex] [-i secs] [-T secs]
+    Returns as soon as one of these is true and prints which:
+      match: <line>      a line matches the regex (Rust/fancy-regex syntax). Lines
+                         looked at: everything on the screen when the wait starts and
+                         after, and every line that scrolls off it while waiting.
+                         Older history is not looked at (nor a line that more than
+                         history-limit lines push out within one read of output).
+      idle               no output for -i seconds (counted from the start of the wait
+                         at the earliest)
+      exited N           the pane's command exited (\"exited signal S\" if a signal
+                         ended it or the pane was closed)
+    With neither -p nor -i it waits for the exit. -T: error \"timeout\" (exit 1).
+    If the server exits meanwhile: error \"server exited\".
+
+ai-read -t pane [-s] [-S lines]
+    Prints the pane's text: history and screen, no colours, wrapped lines joined,
+    blank lines at the end left out. -S N: only the last N lines.
+    -s  only what is new since this caller last read this pane with -s: new lines,
+        and a line read before that has changed since (a line that grew, a
+        progress display redrawn in place) with the lines after it. If lines were
+        dropped from the history in between, the first line says
+        \"[... N lines dropped]\". A full-screen program's screen (alternate screen)
+        is printed whole.
+
+ai-ls [-j]
+    Every pane: id, session:window.pane, alive or dead (and how it ended), owner
+    (@ai_owner, +allow with @ai_allow on), agent (claude, codex, agy), #{ai_state},
+    command and directory, tab separated. -j: a JSON array with the keys pane,
+    target, session, window, index, command, cwd, title, alive, exit_status,
+    exit_signal, owner, allow, agent, state.
+
+ai-send -t pane [-l] key ...
+    send-keys to a pane: only one of the caller's own panes (made by its ai-run), or
+    one the user handed over with `set -p -t <pane> @ai_allow on`. -l sends the keys
+    as text. Example: ai-send -t %7 'npm test' Enter
+ai-kill -t pane
+    Closes a pane, with the same rule as ai-send.
+
+ai-help
+    This text.
+
+#{ai_state}: the pane's @ai_state if set (an agent's hooks set it: working, waiting,
+idle, ...), else done (the pane is dead), working (an agent found in the pane had
+output in the last 3 seconds) or idle. When a pane's @ai_state becomes \"waiting\" its
+window rings the bell once. #{ai_agent}: claude, codex, agy or empty.
+
+The owner rule only stops an agent from typing into the user's panes by mistake; it is
+not a security boundary (the agent runs as the same user).
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_tables_agree() {
+        for ((c, a), u) in COMMANDS.iter().zip(ARG_COUNTS).zip(USAGE) {
+            assert!(c.0.starts_with("ai-") && c.1.is_empty());
+            assert_eq!((c.0, c.0), (a.0, u.0));
+        }
+        let mut names: Vec<&str> = COMMANDS.iter().map(|c| c.0).collect();
+        names.sort_unstable();
+        assert_eq!(names, COMMANDS.iter().map(|c| c.0).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn exit_statuses_in_words() {
+        assert_eq!(exit_words(Some(0)), ("0".into(), 0));
+        assert_eq!(exit_words(Some(3)), ("3".into(), 3));
+        assert_eq!(exit_words(None), ("signal 1".into(), 129));
+        if cfg!(unix) {
+            assert_eq!(exit_words(Some(-9)), ("signal 9".into(), 137));
+        } else {
+            // a Windows status over 255 (0xC000013A): its low byte
+            assert_eq!(exit_words(Some(0xC000_013Au32 as i32)).1, 0x3a);
+        }
+        assert_eq!(exit_words(Some(256)).1, 1);
+    }
+
+    #[test]
+    fn help_names_every_command() {
+        for c in COMMANDS {
+            assert!(HELP.contains(c.0), "{}", c.0);
+        }
+    }
+}

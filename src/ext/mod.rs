@@ -10,15 +10,20 @@
 //! |---|---|---|
 //! | [`before_startup_config`] | `server::run`, before `load_config` | ext-defaults |
 //! | [`config_end_items`] | `Server::load_config`, before cfg_done | items after the config |
-//! | [`queue_item`] | `Server::run_queue_inner` | runs those items (theme, restore) |
+//! | [`queue_item`] | `Server::run_queue_inner` | runs those items (theme, restore, `ai-run -w`'s close) |
 //! | [`server_listening`] | `server::run`, once the socket is the server's | the restore waits for it |
 //! | [`builtin_file`] | `source-file` in `server/cmds.rs` | embedded read-only files |
 //! | [`COMMANDS`], [`ARG_COUNTS`], [`USAGE`], [`command`] | the command table and dispatcher in `server/cmds.rs` | `ai-*` commands |
 //! | [`format_var`] | `VarCtx::get` in `server/vars.rs` | extra format variables |
 //! | [`tick`], [`deadline`] | `Server::timers`, `Server::next_timeout` | periodic work, when it is due |
+//! | [`park_queue`] | `Server::run_queue_inner`, an `ext-wait` error | a command that waits (`ai-wait`, `ai-run -w`) |
+//! | [`pane_output`] | `Server::pane_data`, after the output is parsed | wakes waits on that pane |
+//! | [`pane_exited`] | `Server::pane_exited`, before the pane is handled | wakes waits on that pane (continued after it is handled) |
+//! | [`holds_queue`] | `Server::client_blocked` | a client's queue waits in `ai-wait`, `ai-run -w` |
+//! | [`client_lost`] | `Server::client_gone`, after wait-for's | drops the client's waits |
 //! | [`Event`], [`handle_event`] | `server::Event::Ext`, `Server::handle` | results of helper threads |
 //! | [`State`] | the `Server::ext` field | the extensions' server state |
-//! | [`server_exiting`] | `server::run`, before the panes are killed | shutdown |
+//! | [`server_exiting`] | `server::run`, before the panes are killed | shutdown (snapshot; failing waits) |
 //!
 //! Every hook is also off at run time when the server's environment has
 //! `PWSH_TMUX_NO_EXT=1` ([`enabled`]); the integration tests set it so the tmux
@@ -27,8 +32,10 @@
 #![cfg_attr(not(any(feature = "ext-defaults", feature = "ext-catppuccin", feature = "ext-ai-sessions")), allow(dead_code))]
 
 use crate::opts::Opts;
-use crate::server::{ClientId, Ctx, Flow, PaneId, Server, SessId, WinId};
+use crate::server::{ClientId, Ctx, Flow, PaneId, Queue, Server, SessId, WinId};
 
+#[cfg(feature = "ext-ai-agents")]
+mod ai_agents;
 #[cfg(feature = "ext-ai-sessions")]
 mod ai_sessions;
 #[cfg(feature = "ext-catppuccin")]
@@ -44,6 +51,8 @@ const FEATURES: &[&str] = &[
     "ext-catppuccin",
     #[cfg(feature = "ext-ai-sessions")]
     "ext-ai-sessions",
+    #[cfg(feature = "ext-ai-agents")]
+    "ext-ai-agents",
 ];
 
 /// What `-V` adds after the version: " (+ext-a +ext-b)", empty without extensions.
@@ -114,6 +123,10 @@ pub fn queue_item(_srv: &mut Server, _cmd: &[String]) -> Option<Vec<Vec<String>>
     }
     #[cfg(feature = "ext-ai-sessions")]
     if ai_sessions::queue_item(_srv, _cmd) {
+        return Some(Vec::new());
+    }
+    #[cfg(feature = "ext-ai-agents")]
+    if ai_agents::queue_item(_srv, _cmd) {
         return Some(Vec::new());
     }
     None
@@ -192,7 +205,12 @@ fn normalise(rest: &str) -> String {
 /// core table at compile time (see `server/cmds.rs`), so lookup, flag parsing and
 /// list-commands treat them as any command; [`command`] runs them.
 pub const COMMANDS: &[(&str, &str, &str, &str)] = {
-    #[cfg(feature = "ext-ai-sessions")]
+    #[cfg(feature = "ext-ai-agents")]
+    {
+        const ALL: [(&str, &str, &str, &str); ai_sessions::COMMANDS.len() + ai_agents::COMMANDS.len()] = concat(&ai_sessions::COMMANDS, &ai_agents::COMMANDS);
+        &ALL
+    }
+    #[cfg(all(feature = "ext-ai-sessions", not(feature = "ext-ai-agents")))]
     {
         &ai_sessions::COMMANDS
     }
@@ -204,7 +222,12 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = {
 
 /// Argument counts of [`COMMANDS`] (min, max; -1 is no limit), as the core's ARG_COUNTS.
 pub const ARG_COUNTS: &[(&str, i32, i32)] = {
-    #[cfg(feature = "ext-ai-sessions")]
+    #[cfg(feature = "ext-ai-agents")]
+    {
+        const ALL: [(&str, i32, i32); ai_sessions::ARG_COUNTS.len() + ai_agents::ARG_COUNTS.len()] = concat(&ai_sessions::ARG_COUNTS, &ai_agents::ARG_COUNTS);
+        &ALL
+    }
+    #[cfg(all(feature = "ext-ai-sessions", not(feature = "ext-ai-agents")))]
     {
         &ai_sessions::ARG_COUNTS
     }
@@ -216,7 +239,12 @@ pub const ARG_COUNTS: &[(&str, i32, i32)] = {
 
 /// Usage strings of [`COMMANDS`] for list-commands, as the core's USAGE.
 pub const USAGE: &[(&str, &str)] = {
-    #[cfg(feature = "ext-ai-sessions")]
+    #[cfg(feature = "ext-ai-agents")]
+    {
+        const ALL: [(&str, &str); ai_sessions::USAGE.len() + ai_agents::USAGE.len()] = concat(&ai_sessions::USAGE, &ai_agents::USAGE);
+        &ALL
+    }
+    #[cfg(all(feature = "ext-ai-sessions", not(feature = "ext-ai-agents")))]
     {
         &ai_sessions::USAGE
     }
@@ -237,6 +265,10 @@ pub fn command(_srv: &mut Server, _name: &str, _o: &Opts, _ctx: &mut Ctx) -> Opt
     }
     #[cfg(feature = "ext-ai-sessions")]
     if let Some(r) = ai_sessions::command(_srv, _name, _o, _ctx) {
+        return Some(r);
+    }
+    #[cfg(feature = "ext-ai-agents")]
+    if let Some(r) = ai_agents::command(_srv, _name, _o, _ctx) {
         return Some(r);
     }
     None
@@ -267,7 +299,10 @@ pub const fn concat<T: Copy, const N: usize>(a: &[T], b: &[T]) -> [T; N] {
 pub fn format_var(_srv: &Server, _name: &str, _client: Option<ClientId>, _sid: Option<SessId>, _wid: Option<WinId>, _pane: Option<PaneId>) -> Option<String> {
     #[cfg(feature = "ext-ai-sessions")]
     if enabled() {
-        return ai_sessions::format_var(_srv, _name, _pane);
+        let v = ai_sessions::format_var(_srv, _name, _pane);
+        #[cfg(feature = "ext-ai-agents")]
+        let v = v.or_else(|| ai_agents::format_var(_srv, _name, _pane));
+        return v;
     }
     None
 }
@@ -280,6 +315,61 @@ pub fn tick(_srv: &mut Server) {
     if enabled() {
         ai_sessions::tick(_srv);
     }
+    #[cfg(feature = "ext-ai-agents")]
+    if enabled() {
+        ai_agents::tick(_srv);
+    }
+}
+
+/// A command of the extensions returned `Err("\0ext-wait\0<token>")` (after the
+/// queue's hook state was saved in it): the extension keeps the queue and continues it
+/// later (pushes it to the pending queues, or finishes it with an error). The queue
+/// comes back when no extension knows the token (the core then fails it as an internal
+/// error); without extensions no command returns the marker.
+pub fn park_queue(_srv: &mut Server, _token: &str, q: Queue) -> Option<Queue> {
+    #[cfg(feature = "ext-ai-agents")]
+    if enabled() {
+        return ai_agents::park(_srv, _token, q);
+    }
+    Some(q)
+}
+
+/// Output was parsed into a pane (not called for an empty read). Must be cheap: it
+/// only looks at the pane when something waits for it.
+pub fn pane_output(_srv: &mut Server, _pane: PaneId) {
+    #[cfg(feature = "ext-ai-agents")]
+    if enabled() {
+        ai_agents::pane_output(_srv, _pane);
+    }
+}
+
+/// A pane's command exited (`status` as `Pane::dead` has it), before remain-on-exit's
+/// message is written or the pane is closed. The queues of the waits this ends: the
+/// core continues them once the pane is handled (after its pane-died or pane-exited
+/// hooks, as new-pane -W).
+pub fn pane_exited(_srv: &mut Server, _pane: PaneId, _status: Option<i32>) -> Vec<Queue> {
+    #[cfg(feature = "ext-ai-agents")]
+    if enabled() {
+        return ai_agents::pane_exited(_srv, _pane, _status);
+    }
+    Vec::new()
+}
+
+/// Whether a queue the extensions keep waiting is one `own` picks (`client_blocked`: the
+/// client's queue waits, CMDQ_WAITING).
+pub fn holds_queue(_srv: &Server, _own: &dyn Fn(&Queue) -> bool) -> bool {
+    #[cfg(feature = "ext-ai-agents")]
+    if ai_agents::holds_queue(_srv, _own) {
+        return true;
+    }
+    false
+}
+
+/// A client has gone: the waits of its queues go too (as wait-for's
+/// cmd_wait_for_client_lost).
+pub fn client_lost(_srv: &mut Server, _client: ClientId) {
+    #[cfg(feature = "ext-ai-agents")]
+    ai_agents::client_lost(_srv, _client);
 }
 
 /// When [`tick`] next has work to do, so the server loop wakes for it (None: nothing
@@ -314,6 +404,9 @@ pub struct State {
     /// ext-ai-sessions: the agents found and the snapshot written.
     #[cfg(feature = "ext-ai-sessions")]
     pub(crate) ai: ai_sessions::State,
+    /// ext-ai-agents: the waits, read positions and alerts of the `ai-*` pane commands.
+    #[cfg(feature = "ext-ai-agents")]
+    pub(crate) agents: ai_agents::State,
 }
 
 /// The server is going (kill-server, its last session gone, a signal): before its panes
@@ -321,6 +414,8 @@ pub struct State {
 pub fn server_exiting(_srv: &mut Server) {
     #[cfg(feature = "ext-ai-sessions")]
     ai_sessions::server_exiting(_srv);
+    #[cfg(feature = "ext-ai-agents")]
+    ai_agents::server_exiting(_srv);
 }
 
 #[cfg(test)]

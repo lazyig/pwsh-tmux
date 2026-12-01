@@ -32,7 +32,7 @@ latest release:
 - Linux: [`tmux-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/Lazyig/pwsh-tmux/releases/latest/download/tmux-x86_64-unknown-linux-gnu.tar.gz)
 
 Builds with the [optional extensions](EXTENSIONS.md) (default options, the catppuccin
-theme and AI session restore) are published next to them, from 0.4.0:
+theme, AI session restore and commands for AI agents) are published next to them, from 0.4.0:
 
 - Windows: [`tmux-ext-x86_64-pc-windows-msvc.zip`](https://github.com/Lazyig/pwsh-tmux/releases/latest/download/tmux-ext-x86_64-pc-windows-msvc.zip)
 - Linux: [`tmux-ext-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/Lazyig/pwsh-tmux/releases/latest/download/tmux-ext-x86_64-unknown-linux-gnu.tar.gz)
@@ -172,10 +172,12 @@ PowerShell prompt hook described below.
 
 Builds made with `cargo build --release --features ext` add features tmux does not have:
 windows numbered from 1 with the mouse on, the [catppuccin](https://github.com/catppuccin/tmux)
-theme built in and applied after your configuration, and AI agent sessions (Claude Code,
-Codex, Antigravity) that come back after a reboot or `kill-server`. They are opt-in at
-compile time: the default build and the `tmux-*` release archives stay plain tmux 3.8, and
-the `tmux-ext-*` archives have them. `PWSH_TMUX_NO_EXT=1` turns them off at run time. See [`EXTENSIONS.md`](EXTENSIONS.md).
+theme built in and applied after your configuration, AI agent sessions (Claude Code,
+Codex, Antigravity) that come back after a reboot or `kill-server`, and `ai-*` commands
+for an agent working in a pane (run a server or build in a pane of its own, wait for its
+output, read only what is new, `#{ai_state}` and a bell when an agent waits for you).
+They are opt-in at compile time: the default build and the `tmux-*` release archives stay
+plain tmux 3.8, and the `tmux-ext-*` archives have them. `PWSH_TMUX_NO_EXT=1` turns them off at run time. See [`EXTENSIONS.md`](EXTENSIONS.md).
 
 ## Limits
 

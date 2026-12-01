@@ -320,7 +320,8 @@ fn an_agent_that_ends_drops_out_of_the_snapshot() {
 }
 
 /// The ai-* commands do not take tmux's prefixes: `a` is still attach-session (the only
-/// tmux command starting with it), and `ai-l` is still ai-list.
+/// tmux command starting with it), and `ai-li` is still ai-list (`ai-l` too without
+/// ext-ai-agents, whose ai-ls shares it).
 #[test]
 fn tmux_prefixes_keep_their_commands() {
     for ai in [Ai::new("ext-ai-prefix"), Ai::with(Ctx::new("ext-ai-prefix-noext"), "ext-ai-prefix-noext")] {
@@ -331,11 +332,17 @@ fn tmux_prefixes_keep_their_commands() {
         // (and a configuration line with it parses as attach-session too)
         let (_, text) = ai.cmd(&["source-file", "-n", &ai.config("a -t s1\n")]);
         assert!(!text.contains("unknown command") && !text.contains("ambiguous"), "{text}");
-        let (_, text) = ai.cmd(&["ai-l"]);
+        let prefix = if cfg!(feature = "ext-ai-agents") { "ai-li" } else { "ai-l" };
+        let (_, text) = ai.cmd(&[prefix]);
         assert!(!text.contains("unknown command") && !text.contains("ambiguous"), "{text}");
         // an ai-* prefix of several is ambiguous as any other
         let (ok, text) = ai.cmd(&["source-file", "-n", &ai.config("ai\n")]);
-        assert!(!ok && text.contains("ambiguous command: ai, could be: ai-list, ai-restore, ai-save"), "{text}");
+        let all = if cfg!(feature = "ext-ai-agents") {
+            "ai-list, ai-restore, ai-save, ai-help, ai-kill, ai-ls, ai-read, ai-run, ai-send, ai-wait"
+        } else {
+            "ai-list, ai-restore, ai-save"
+        };
+        assert!(!ok && text.contains(&format!("ambiguous command: ai, could be: {all}")), "{text}");
     }
 }
 
