@@ -57,6 +57,11 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.4.1 leaves a configuration with a theme of its own alone in the extension
+build: the built-in catppuccin theme is no longer applied when the configuration sets
+any `@thm_*` palette option or its own `window-status-format` or
+`window-status-current-format`. The plain `tmux-*` archives are unchanged from 0.4.0,
+and so are the client and server messages.
 Version 0.4.0 adds optional extensions, compiled in with `--features ext` and published
 as `tmux-ext-*` archives: windows numbered from 1 with the mouse on, the catppuccin theme
 built in, and AI agent sessions (Claude Code, Codex, Antigravity) brought back after a
