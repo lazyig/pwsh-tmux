@@ -31,6 +31,12 @@ latest release:
 - Windows: [`tmux-x86_64-pc-windows-msvc.zip`](https://github.com/Lazyig/pwsh-tmux/releases/latest/download/tmux-x86_64-pc-windows-msvc.zip)
 - Linux: [`tmux-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/Lazyig/pwsh-tmux/releases/latest/download/tmux-x86_64-unknown-linux-gnu.tar.gz)
 
+Builds with the [optional extensions](EXTENSIONS.md) (default options, the catppuccin
+theme and AI session restore) are published next to them, from 0.4.0:
+
+- Windows: [`tmux-ext-x86_64-pc-windows-msvc.zip`](https://github.com/Lazyig/pwsh-tmux/releases/latest/download/tmux-ext-x86_64-pc-windows-msvc.zip)
+- Linux: [`tmux-ext-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/Lazyig/pwsh-tmux/releases/latest/download/tmux-ext-x86_64-unknown-linux-gnu.tar.gz)
+
 Add `.sha256` to a link for the archive's checksum.
 
 To build a release archive yourself, with its licenses, checksums and build information:
@@ -38,6 +44,8 @@ To build a release archive yourself, with its licenses, checksums and build info
 ```
 python tools/build_release.py
 # dist/release/tmux-<version>-<target>.zip (Windows) or .tar.gz (Linux)
+python tools/build_release.py --ext
+# dist/release/tmux-ext-<version>-<target>.zip or .tar.gz
 ```
 
 Extract the matching archive and put `tmux.exe` or `tmux` on PATH. Keep the license
@@ -45,7 +53,7 @@ files with redistributed binaries. The release builder uses a static Visual C++
 runtime on Windows, remaps local build paths, and records source and file hashes.
 It supports native x86_64 Windows MSVC and Linux GNU builds. `--offline` reuses an
 existing Cargo cache. There is no macOS archive: build it with `cargo build --release`
-(`target/release/pwsh-tmux`). Where tmux is already installed, put it on PATH under
+(`target/release/pwsh-tmux`), adding `--features ext` for the extensions. Where tmux is already installed, put it on PATH under
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
@@ -152,9 +160,9 @@ PowerShell prompt hook described below.
 Builds made with `cargo build --release --features ext` add features tmux does not have:
 windows numbered from 1 with the mouse on, the [catppuccin](https://github.com/catppuccin/tmux)
 theme built in and applied after your configuration, and AI agent sessions (Claude Code,
-Codex, Antigravity) that come back after a reboot or `kill-server`. They are opt-in at compile time and off in the default build
-and the release archives, which stay plain tmux 3.8; `PWSH_TMUX_NO_EXT=1` turns them off at
-run time. See [`EXTENSIONS.md`](EXTENSIONS.md).
+Codex, Antigravity) that come back after a reboot or `kill-server`. They are opt-in at
+compile time: the default build and the `tmux-*` release archives stay plain tmux 3.8, and
+the `tmux-ext-*` archives have them. `PWSH_TMUX_NO_EXT=1` turns them off at run time. See [`EXTENSIONS.md`](EXTENSIONS.md).
 
 ## Limits
 

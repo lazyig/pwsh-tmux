@@ -9,7 +9,7 @@ keywords = ["tmux", "terminal", "multiplexer", "powershell", "conpty"]
 categories = ["command-line-utilities"]
 
 # Opt-in extensions beyond tmux (see EXTENSIONS.md). The default build has none of them
-# and behaves as tmux 3.8; release archives are built without features.
+# and behaves as tmux 3.8; the tmux-ext-* release archives are built with "ext".
 [features]
 default = []
 # Option defaults that differ from tmux's (mouse on, base-index 1).

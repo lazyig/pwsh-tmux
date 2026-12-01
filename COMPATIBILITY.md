@@ -11,7 +11,8 @@ and edge cases.
 Builds with the optional `ext-*` cargo features ([`EXTENSIONS.md`](EXTENSIONS.md)) are
 outside this baseline: they change option defaults (`base-index 1`), apply a theme and add
 `ai-*` commands on purpose. Everything below describes the default build (no features),
-which is also what the release archives contain; the test suite runs the extension build
+which is also what the `tmux-*` release archives contain (the `tmux-ext-*` archives have
+the extensions); the test suite runs the extension build
 with `PWSH_TMUX_NO_EXT=1` and checks the same tmux behaviour.
 
 How it was checked:

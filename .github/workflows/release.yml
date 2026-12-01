@@ -1,16 +1,18 @@
 name: Release
 
 # Builds the release archives with tools/build_release.py on Windows (MSVC, static
-# runtime) and Linux (GNU) and publishes them on the GitHub release for the tag. Each
-# archive is also published without the version in its name (tmux-<target>.zip,
-# tmux-<target>.tar.gz) so releases/latest/download/<name> always gets the latest.
+# runtime) and Linux (GNU) and publishes them on the GitHub release for the tag: the
+# plain tmux build (tmux-<version>-<target>) and the build with the optional extension
+# features (tmux-ext-<version>-<target>, see EXTENSIONS.md). Each archive is also
+# published without the version in its name (tmux-<target>.zip, tmux-ext-<target>.zip,
+# ...) so releases/latest/download/<name> always gets the latest.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing tag to build and publish (for example v0.2.0)
+        description: Existing tag to build and publish (for example v0.2.0; extension archives from v0.4.0)
         required: true
       links_only:
         description: Do not rebuild; only add the version-less copies of the archives already on the release
@@ -55,6 +57,16 @@ jobs:
       - name: Build release archive
         shell: bash
         run: ${{ matrix.python }} tools/build_release.py --output "$RUNNER_TEMP/dist"
+      - name: Build extension release archive
+        shell: bash
+        run: |
+          # tags before 0.4.0 have no extensions (their build_release.py has no --ext)
+          if grep -q -- "'--ext'" tools/build_release.py; then
+            ${{ matrix.python }} tools/build_release.py --ext --output "$RUNNER_TEMP/dist"
+            ls "$RUNNER_TEMP"/dist/tmux-ext-* > /dev/null
+          else
+            echo "$TAG has no extension build"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -84,7 +96,7 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/* --title "pwsh-tmux ${TAG#v}" --notes "Release archives built from $TAG by tools/build_release.py. Each archive has BUILDINFO.json and SHA256SUMS; the .sha256 files hold the archive checksums. See README.md and COMPATIBILITY.md."
+            gh release create "$TAG" dist/* --title "pwsh-tmux ${TAG#v}" --notes "Release archives built from $TAG by tools/build_release.py. tmux-* archives are the tmux 3.8 compatible build; tmux-ext-* archives add the optional extensions described in EXTENSIONS.md. Each archive has BUILDINFO.json and SHA256SUMS; the .sha256 files hold the archive checksums. See README.md and COMPATIBILITY.md."
           fi
       - name: Publish version-less copies
         env:
@@ -95,19 +107,30 @@ jobs:
           version="${TAG#v}"
           mkdir latest
           cd latest
-          # Copy what is on the release, checked against its .sha256 files.
+          # Copy what is on the release, checked against its .sha256 files. Releases
+          # before 0.4.0 have no tmux-ext-* archives.
           gh release download "$TAG" --pattern "tmux-$version-*"
+          assets=$(gh release view "$TAG" --json assets -q '.assets[].name')
+          if grep -q "^tmux-ext-$version-" <<< "$assets"; then
+            gh release download "$TAG" --pattern "tmux-ext-$version-*"
+          fi
           # Archives built on Windows before 0.3.1 have CRLF .sha256 files.
           sed -i 's/\r$//' ./*.sha256
           sha256sum -c ./*.sha256
           rm ./*.sha256
           count=0
-          for archive in tmux-"$version"-*; do
-            stable="tmux-${archive#tmux-$version-}"
+          ext=0
+          for archive in tmux-"$version"-* tmux-ext-"$version"-*; do
+            test -e "$archive" || continue
+            case "$archive" in
+              tmux-ext-*) stable="tmux-ext-${archive#tmux-ext-$version-}"; ext=$((ext + 1)) ;;
+              *) stable="tmux-${archive#tmux-$version-}"; count=$((count + 1)) ;;
+            esac
             mv "$archive" "$stable"
             sha256sum "$stable" > "$stable.sha256"
-            count=$((count + 1))
           done
           test "$count" -eq 2 || { echo "expected 2 archives on $TAG, found $count"; exit 1; }
+          # none before 0.4.0; from 0.4.0 the build job fails without them
+          test "$ext" -eq 0 -o "$ext" -eq 2 || { echo "expected 0 or 2 extension archives on $TAG, found $ext"; exit 1; }
           ls -l
           gh release upload "$TAG" ./* --clobber

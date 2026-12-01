@@ -1,7 +1,9 @@
 """Build and package a release with remapped paths and verifiable contents.
 
-Usage: python tools/build_release.py [--offline]
-Supports native Windows x86_64 MSVC and Linux x86_64 GNU builds.
+Usage: python tools/build_release.py [--offline] [--ext]
+Supports native Windows x86_64 MSVC and Linux x86_64 GNU builds. --ext builds with the
+optional extension features (Cargo feature "ext", see EXTENSIONS.md) into
+tmux-ext-<version>-<target> archives, in its own Cargo target directory.
 """
 import argparse
 import gzip
@@ -30,7 +32,10 @@ def digest(data):
 
 
 def source_hashes():
-    files = [ROOT / 'Cargo.toml', ROOT / 'Cargo.lock'] + sorted((ROOT / 'src').rglob('*.rs')) + sorted(p for p in (ROOT / 'vendor').rglob('*') if p.is_file())
+    # everything compiled in: Rust sources, files they include_str! (src/**/*.conf and the
+    # extension data in ext/) and vendored crates
+    files = [ROOT / 'Cargo.toml', ROOT / 'Cargo.lock'] + sorted((ROOT / 'src').rglob('*.rs')) + sorted((ROOT / 'src').rglob('*.conf'))
+    files += sorted(p for d in ('ext', 'vendor') for p in (ROOT / d).rglob('*') if p.is_file())
     return dict((p.relative_to(ROOT).as_posix(), digest(p.read_bytes())) for p in files)
 
 
@@ -71,6 +76,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--offline', action='store_true')
     parser.add_argument('--output', default=str(ROOT / 'dist' / 'release'))
+    parser.add_argument('--ext', action='store_true', help='build with the extension features')
     args = parser.parse_args()
     rust = output(['rustc', '-vV'])
     target = re.search(r'^host: (.+)$', rust, re.M).group(1)
@@ -85,16 +91,22 @@ def main():
     if windows:
         flags += ['-C', 'target-feature=+crt-static']
     env['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join(flags)
-    command = ['cargo', 'build', '--release', '--locked', '--target', target]
+    build = Path(env.get('CARGO_TARGET_DIR', str(ROOT / 'target')))
+    if not build.is_absolute():
+        build = ROOT / build
+    features = ['ext'] if args.ext else []
+    if features:
+        # its own target directory, so the two builds do not overwrite each other
+        build = build / 'ext'
+    command = ['cargo', 'build', '--release', '--locked', '--target', target, '--target-dir', str(build)]
+    if features:
+        command += ['--features', ','.join(features)]
     if args.offline:
         command.append('--offline')
     source = source_hashes()
     subprocess.check_call(command, cwd=str(ROOT), env=env)
     if source_hashes() != source:
         raise ValueError('source changed while building; rebuild before packaging')
-    build = Path(env.get('CARGO_TARGET_DIR', str(ROOT / 'target')))
-    if not build.is_absolute():
-        build = ROOT / build
     executable = build / target / 'release' / ('pwsh-tmux.exe' if windows else 'pwsh-tmux')
     data = executable.read_bytes()
     paths = [str(Path.home()), str(ROOT)]
@@ -107,10 +119,10 @@ def main():
     if not windows and (data[:5] != b'\x7fELF\x02' or struct.unpack_from('<H', data, 18)[0] != 62):
         raise ValueError('expected a Linux x86_64 ELF executable')
     version = re.search(r'^version = "([^"]+)"', (ROOT / 'Cargo.toml').read_text(), re.M).group(1)
-    name = 'tmux-' + version + '-' + target
-    files = dict((document, (ROOT / document).read_bytes()) for document in DOCUMENTS)
+    name = ('tmux-ext-' if features else 'tmux-') + version + '-' + target
+    files = dict((document, (ROOT / document).read_bytes()) for document in DOCUMENTS + (['EXTENSIONS.md'] if features else []))
     files['tmux.exe' if windows else 'tmux'] = data
-    manifest = dict(version=version, target=target, rustc=rust.splitlines()[0], cargo=output(['cargo', '-V']),
+    manifest = dict(version=version, target=target, features=features, rustc=rust.splitlines()[0], cargo=output(['cargo', '-V']),
                     git_commit=output(['git', 'rev-parse', 'HEAD']),
                     git_dirty=bool(output(['git', 'status', '--porcelain'])),
                     source_sha256=source,
@@ -139,7 +151,7 @@ def main():
     checksum = digest(archive.read_bytes())
     # bytes, so Windows builds get LF line endings too (sha256sum -c rejects CRLF)
     Path(str(archive) + '.sha256').write_bytes((checksum + '  ' + archive.name + '\n').encode())
-    print(json.dumps(dict(archive=str(archive), sha256=checksum, target=target, windows_imports=imports), indent=2))
+    print(json.dumps(dict(archive=str(archive), sha256=checksum, target=target, features=features, windows_imports=imports), indent=2))
 
 
 if __name__ == '__main__':

@@ -39,7 +39,8 @@ OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 Builds made with the `ext-catppuccin` (or `ext`) cargo feature contain the theme files of
 [catppuccin/tmux](https://github.com/catppuccin/tmux) v2.3.2 (commit
 32d0a8d95d562dd064a62a09d41af136561ae659), vendored unchanged in `ext/catppuccin`. The
-default build and the release archives do not contain them. catppuccin/tmux is
+default build and the `tmux-*` release archives do not contain them; the `tmux-ext-*`
+archives do. catppuccin/tmux is
 distributed under the MIT license:
 
 ```

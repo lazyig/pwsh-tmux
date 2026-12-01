@@ -4,7 +4,9 @@ pwsh-tmux's default build is a tmux 3.8 reimplementation and nothing more. A few
 features that tmux does not have can be compiled in as opt-in modules (cargo features).
 They live in `src/ext/` and reach the tmux code only through a handful of hooks that are
 empty functions in the default build, so a build without features behaves exactly as
-one made before the extensions existed. The release archives are built without them.
+one made before the extensions existed. The release publishes both: `tmux-<version>-<target>`
+archives are the default build, `tmux-ext-<version>-<target>` archives (from 0.4.0, Windows
+and Linux; `python tools/build_release.py --ext`) have every extension.
 
 | Feature | What it does |
 |---|---|
@@ -21,7 +23,7 @@ cargo build --release --features ext-defaults,ext-catppuccin # a selection
 ```
 
 The binary is `target/release/pwsh-tmux` (`pwsh-tmux.exe` on Windows), as for the default
-build. `pwsh-tmux -V` names the extensions compiled in:
+build, so build one of the two at a time or give the other its own `--target-dir`. `pwsh-tmux -V` names the extensions compiled in:
 
 ```
 $ pwsh-tmux -V
