@@ -14,6 +14,11 @@ pub struct Grid {
     scrollback: Option<ScrollbackState>,
     /// Rows added to history, rows dropped from it, and clears/rewraps.
     history_counters: (u64, u64, u64),
+    /// Logical lines (a row that is not wrapped ends one) that have left the top of
+    /// the history: dropped at its limit, cleared, or scrolled off with no history.
+    /// The first history row belongs to line number `lines_dropped`; numbers stay the
+    /// same when the lines are rewrapped.
+    lines_dropped: u64,
     /// The current time (seconds since the epoch, 0 = unknown) given to rows as
     /// they enter the history.
     now: u64,
@@ -57,6 +62,7 @@ impl Grid {
             saved_origin_mode: false,
             scrollback,
             history_counters: (0, 0, 0),
+            lines_dropped: 0,
             now: 0,
         }
     }
@@ -138,6 +144,8 @@ impl Grid {
             self.rows.splice(0..0, pulled);
             self.rows.resize_with(size.rows().into(), new_row);
             scrollback.unbounded_len -= usize::from(num_pulled);
+            // the blank rows stand for lines dropped before: they take those numbers
+            self.lines_dropped = self.lines_dropped.saturating_sub(num_pulled_blank as u64);
             num_pulled
         } else {
             self.rows.resize_with(size.rows().into(), new_row);
@@ -210,8 +218,9 @@ impl Grid {
         let cols = size.cols();
         let mut cursor = (0usize, 0u16);
         let mut saved = (0usize, 0u16);
-        let emit = |row: crate::row::Row, out: &mut VecDeque<crate::row::Row>, produced: &mut usize| {
-            if out.len() == limit { out.pop_front(); }
+        let mut lines_dropped = 0u64;
+        let mut emit = |row: crate::row::Row, out: &mut VecDeque<crate::row::Row>, produced: &mut usize| {
+            if out.len() == limit && out.pop_front().is_some_and(|r| !r.wrapped()) { lines_dropped += 1; }
             out.push_back(row);
             *produced += 1;
         };
@@ -331,6 +340,7 @@ impl Grid {
         while out.len() < usize::from(size.rows()) {
             emit(crate::row::Row::new(size.cols()), &mut out, &mut produced);
         }
+        self.lines_dropped += lines_dropped;
         let discarded = produced - out.len();
         let new_history = out.len() - usize::from(size.rows());
         self.rows = out.drain(new_history..).collect();
@@ -361,6 +371,19 @@ impl Grid {
 
     pub fn set_history_counters(&mut self, counters: (u64, u64, u64)) {
         self.history_counters = counters;
+    }
+
+    pub fn lines_dropped(&self) -> u64 {
+        self.lines_dropped
+    }
+
+    pub fn set_lines_dropped(&mut self, lines: u64) {
+        self.lines_dropped = lines;
+    }
+
+    /// Counts the lines that end in `rows` (rows leaving the top of the history).
+    fn count_dropped<'a>(lines: &mut u64, rows: impl IntoIterator<Item = &'a crate::row::Row>) {
+        *lines += rows.into_iter().filter(|r| !r.wrapped()).count() as u64;
     }
 
     pub fn origin_mode(&self) -> bool {
@@ -508,6 +531,7 @@ impl Grid {
             return;
         }
         let ny = (len - limit).max(1).min(len);
+        Self::count_dropped(&mut self.lines_dropped, s.rows.range(..ny));
         s.rows.drain(..ny);
         self.history_counters.1 += ny as u64;
         s.offset = s.offset.min(s.rows.len());
@@ -899,6 +923,7 @@ impl Grid {
         F: FnMut(&crate::row::Row),
     {
         if let Some(scrollback) = &mut self.scrollback {
+            Self::count_dropped(&mut self.lines_dropped, &scrollback.rows);
             for row in scrollback.rows.drain(..) {
                 on_row(&row);
             }
@@ -1086,6 +1111,7 @@ impl Grid {
                 len += 1;
             }
             let scrollback_overflow = scrollback_overflow.min(scrollback.rows.len());
+            Self::count_dropped(&mut self.lines_dropped, scrollback.rows.range(..scrollback_overflow));
             for row in scrollback.rows.drain(0..scrollback_overflow) {
                 on_row(&row);
             }
@@ -1096,6 +1122,11 @@ impl Grid {
             // the scrollback.
             let num_reset = num_removed - num_pushed;
 
+            // (with history-limit 0 every row scrolled off is a dropped line; rows
+            // reset behind a history that keeps some are a gap the numbers skip)
+            if scrollback.rows.is_empty() {
+                Self::count_dropped(&mut self.lines_dropped, between[..num_reset].iter());
+            }
             for row in &mut between[..num_reset] {
                 on_row(row);
                 row.reset();
@@ -1490,5 +1521,66 @@ mod reflow_tests {
         let s = p.screen();
         assert_eq!(s.contents(), "red\n   z");
         assert!((0..3).all(|c| s.cell(1, c).unwrap() == s.cell(1, 9).unwrap()));
+    }
+
+    /// The logical lines of the screen with their numbers (from
+    /// `history_lines_dropped`), joined while rows wrap.
+    fn numbered_lines(p: &crate::Parser) -> Vec<(u64, String)> {
+        let s = p.screen();
+        let cols = s.size().1.get();
+        let (mut out, mut line, mut n) = (Vec::new(), String::new(), s.history_lines_dropped());
+        for i in 0..s.history_rows_len() {
+            let r = s.history_row(i).unwrap();
+            let mut text = String::new();
+            r.write_plain(&mut text, cols);
+            line.push_str(text.trim_end_matches(' '));
+            if !r.wrapped() {
+                out.push((n, core::mem::take(&mut line)));
+                n += 1;
+            }
+        }
+        out
+    }
+
+    /// A line keeps its number while it scrolls into the history, while the history
+    /// drops lines at its limit, when the screen is rewrapped at another width or
+    /// changes height, after a reset and after the history is cleared.
+    #[test]
+    fn logical_lines_keep_their_numbers() {
+        let check = |p: &crate::Parser, what: &str| {
+            let lines = numbered_lines(p);
+            // (the first line can be the rest of one whose start was dropped)
+            for (i, (n, text)) in lines.iter().filter(|(_, t)| !t.is_empty()).enumerate() {
+                assert!(text.starts_with(&format!("L{n} y")) || (i == 0 && !text.starts_with('L')), "{what}: line {n} is {text:?}");
+            }
+            lines
+        };
+        for hist in [0usize, 7, 50, 1000] {
+            let mut p = crate::Parser::new(NonZeroU16::new(10).unwrap(), NonZeroU16::new(30).unwrap(), hist);
+            let mut next = 0u32;
+            let mut write = |p: &mut crate::Parser, n: u32| {
+                for _ in 0..n {
+                    p.process(format!("L{next} y{}\r\n", "x".repeat((next as usize * 7) % 70)).as_bytes());
+                    next += 1;
+                }
+            };
+            write(&mut p, 40);
+            check(&p, "written");
+            for (rows, cols) in [(10u16, 50u16), (4, 50), (20, 13), (20, 80), (3, 7), (25, 30), (10, 30)] {
+                p.set_size(NonZeroU16::new(rows).unwrap(), NonZeroU16::new(cols).unwrap());
+                check(&p, &format!("{hist} {rows}x{cols}"));
+                write(&mut p, 9);
+                check(&p, &format!("{hist} {rows}x{cols} more"));
+            }
+            p.process(b"\x1b[3J");
+            let lines = check(&p, "cleared");
+            assert!(lines.first().is_some_and(|(n, _)| *n == p.screen().history_lines_dropped()));
+            write(&mut p, 30);
+            check(&p, "cleared and written");
+            // a reset rewrites the screen in place (as ED 2 does) but keeps the count
+            let before = p.screen().history_lines_dropped();
+            p.process(b"\x1bc");
+            assert_eq!(p.screen().history_lines_dropped(), before, "RIS");
+        }
     }
 }

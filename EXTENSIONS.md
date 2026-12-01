@@ -13,6 +13,7 @@ and Linux; `python tools/build_release.py --ext`) have every extension.
 | `ext-defaults` | Option defaults that differ from tmux's: `mouse on`, `base-index 1` |
 | `ext-catppuccin` | The [catppuccin/tmux](https://github.com/catppuccin/tmux) v2.3.2 theme (mocha, rounded windows), built in and applied after your configuration |
 | `ext-ai-sessions` | Remembers which AI agent sessions (Claude Code, Codex, Antigravity) run in which window and brings only those back after the server has gone (reboot, crash, `kill-server`) |
+| `ext-ai-agents` | Commands for an AI agent working in a pane: run a process in a pane of its own and wait for its output or exit, read only what is new, list the panes; `#{ai_state}` and a bell when an agent waits for you (needs `ext-ai-sessions`, which it turns on) |
 | `ext` | All of the above |
 
 ## Building
@@ -27,7 +28,7 @@ build, so build one of the two at a time or give the other its own `--target-dir
 
 ```
 $ pwsh-tmux -V
-pwsh-tmux 0.4.1 (+ext-defaults +ext-catppuccin +ext-ai-sessions)
+pwsh-tmux 0.4.1 (+ext-defaults +ext-catppuccin +ext-ai-sessions +ext-ai-agents)
 ```
 
 `#{version}` stays `3.8`, so configurations that check the tmux version work unchanged.
@@ -43,7 +44,7 @@ CARGO_TARGET_DIR=target-ext cargo test --features ext
 
 With `PWSH_TMUX_NO_EXT=1` in the environment of the command that starts the server, the
 server does none of the extensions' work: no extra defaults, no theme, no `pwsh-tmux-builtin:/`
-files, no AI session snapshot or restore. The `ai-*` commands are compiled into the
+files, no AI session snapshot or restore, no `#{ai_state}` or bell for waiting agents. The `ai-*` commands are compiled into the
 command table, so they are still listed by `list-commands`, but they fail when run. (They
 never take a prefix of a tmux command: `a` is still `attach-session`, as in tmux.) It is read once, when the server starts. The integration tests set it, so the
 whole tmux test suite runs unchanged against an extension build; the `tests/ext_*.rs`
@@ -276,10 +277,186 @@ rest of the text is typed as it is). Set them in your configuration, for example
 `#{pane_ai_agent}` is `claude`, `codex`, `agy` or empty, and `#{pane_ai_session_id}` the
 session id, for example `list-panes -a -F "#{session_name}:#{window_index} #{pane_ai_agent}"`.
 
+## ext-ai-agents
+
+Commands for an AI agent (Claude Code, Codex, ...) that works in a pane and needs other
+panes: to run a dev server, a watcher or a long build next to itself, wait for what it
+prints instead of polling with `sleep` and `capture-pane`, read only what is new, and see
+what runs where. `pwsh-tmux ai-help` prints the reference below; the agent instructions in
+[`ext/ai-agents/`](ext/ai-agents) point to it, so they do not go out of date.
+
+Run the commands from inside a pane: the client sends the pane it runs in
+(`$PWSH_TMUX_PANE`), and that pane is the *caller*. (The release archives install the
+program as `tmux`; the examples say `pwsh-tmux`, use the name it has on your PATH.)
+
+### Commands
+
+| Command | |
+|---|---|
+| `ai-run [-kWw] [-c dir] [-n name] [-T secs] command [arg ...]` | runs the command in a new pane and prints its id (`%N`). The pane is split from the caller's window (from the newest pane the caller made there with `ai-run`, else from the caller's own pane; side by side when that pane is at least 120 columns and wide for its height, else one above the other) without selecting it; with `-W`, or when the window has no room, it gets a window of its own. Its title (and with `-W` the window's name) is `🤖 name` (`-n`, else the command), its program cannot change the title (`allow-set-title off`), and `@ai_owner` is set to the caller. `-c` is the directory (default: the directory `ai-run` was run in; a relative `-c` is taken from there). |
+| `ai-run -w ...` | also waits for the command to exit (the pane gets `remain-on-exit on` so nothing is lost), then prints the pane's text (history and screen, see *Text* below) and a last line `[exit N]`, or `[exit signal S]`, and exits with N (128 + S) when it is not 0. An N outside 0 to 255 (a Windows status such as `0xC000013A`, printed as `-1073741510`) exits with its low byte, or 1 when that is 0, as `new-pane -W` does. The pane is closed after it, unless `-k`. `-T secs`: after that long the command fails with `timeout` (the pane is left running; its id was printed first). |
+| `ai-wait -t pane [-p regex] [-i secs] [-T secs]` | returns when one of these happens and prints which: `match: <line>` when a line matches the regular expression (Rust [fancy-regex](https://docs.rs/fancy-regex) syntax, unanchored), `idle` after `-i` seconds without output, `exited N` (or `exited signal S`) when the pane's command exits. With neither `-p` nor `-i` it waits for the exit. `-T`: fails with `timeout`. |
+| `ai-read -t pane [-s] [-S lines]` | prints the pane's text. `-S N`: only the last N lines. `-s`: only what is new since this caller last read the pane with `-s` |
+| `ai-ls [-j]` | every pane in a window: id, `session:window.pane`, alive or dead (and how it ended), owner, agent, `#{ai_state}`, command and directory, tab separated with a header line. `-j`: a JSON array of objects with always the same keys: `pane`, `target`, `session`, `window`, `index`, `command`, `cwd`, `title`, `alive`, `exit_status`, `exit_signal`, `owner`, `allow`, `agent`, `state` |
+| `ai-send -t pane [-l] key ...` | `send-keys` to the pane, only if the caller may control it (below) |
+| `ai-kill -t pane` | closes the pane, with the same rule |
+| `ai-help` | the command reference |
+
+Without `-t` a command takes the caller's pane. Times are seconds and may have decimals.
+
+**Text.** The commands read a pane's text without colours or other escape sequences, the
+rows of a line that wraps joined into one line (as `capture-pane -J`; the blanks at the
+end of a wrapped row are kept, they are part of the line), and without the empty lines
+at the end of the screen.
+
+**What `ai-wait -p` looks at.** Every line on the screen when the wait starts and each
+time output arrives after, and every line that scrolls off the screen into the history
+while it waits. Lines that were in the history already when it started are not looked
+at. The screen is included so that output that came just before the wait (between
+`ai-run` and `ai-wait`, say) is not missed; the other side of that is that an old line
+still on the screen matches at once, so match something specific to what you wait for.
+The first matching line, oldest first, is printed. `-i` counts from the last output, but
+not from before the wait began. The lines are looked at each time a read of the pane's
+output has been processed: a line that scrolls through the whole history within one
+read (more lines than `history-limit` in one go, rare with the default 2000) is gone by
+then and not seen.
+
+**`ai-read -s`.** The server keeps, for each caller (the pane the reader runs in; all
+readers outside panes share one) and pane read, the number of the next line to read. The
+history's lines are numbered from the start of the pane, wrapped rows joined, so
+resizing the pane (which rewraps the lines) does not move it. It also keeps the lines it
+printed that were on the screen (only those can still change): when one of them is
+different at the next `-s` (the line the cursor was on grew, a progress display went
+back up and redrew its lines, the screen was cleared and written again), it is printed
+again, whole, with the lines after it; lines that stayed as they were are not printed
+twice. When lines that were not read have been dropped from the top of the history
+(`history-limit`, `clear-history`) the first line printed says so:
+`[... N lines dropped]`. A full-screen program on the alternate screen has no lines to
+follow: `-s` prints its screen whole (not the history under it) and keeps the position.
+
+Waits never hold up the server: the client's command waits, and the server checks it
+when the pane has output, when its command exits and once a second (`-i` and `-T` are
+checked then, so they are up to a second late). A pane closed while something waits for
+it counts as ended by SIGHUP (`exited signal 1`, `[exit signal 1]`), as `new-pane -W`
+has it. When the waiting client goes (Ctrl-C), the wait goes with it; an `ai-run -w`
+pane then stays, dead once its command exits (`ai-kill` it). When the server exits
+(`kill-server`) the waits fail with `server exited`. While a command of an attached
+client's key binding or command prompt waits, the client's later keys wait behind it,
+as they do behind `run-shell`.
+
+### Whose panes an agent may type into
+
+`ai-send` and `ai-kill` act only on a pane whose `@ai_owner` is the caller (made by its
+`ai-run`), or on a pane the user handed over with the pane option `@ai_allow`:
+
+```
+set -p -t %3 @ai_allow on        # or bind a key to it:
+bind A set -p @ai_allow on
+```
+
+There is no default key binding for it. `ai-read`, `ai-wait` and `ai-ls` only look, and
+work on any pane. Agents run as the same user as the server, and can run any tmux
+command (`send-keys` included): this rule keeps an agent from typing into your shell
+by mistake, it is **not a security boundary**.
+
+### `#{ai_state}` and the bell
+
+`#{ai_agent}` is the agent found in the pane (`claude`, `codex`, `agy`, as
+`#{pane_ai_agent}`; found by ext-ai-sessions every 5 seconds). `#{ai_state}` is
+
+1. the pane option `@ai_state` when it is set and not empty: the agent's own hooks say
+   what it does (below), and that wins;
+2. else `done` when the pane is dead;
+3. `working` when an agent was found in the pane and it had output in the last 3 seconds
+   (an agent's spinner);
+4. `idle` otherwise.
+
+`waiting` comes only from `@ai_state`. When a pane's `@ai_state` becomes `waiting`
+(checked once a second) its window gets a bell, once, through tmux's alerts:
+`monitor-bell`, `bell-action`, `visual-bell`, the `alert-bell` hook and
+`#{window_bell_flag}` apply, so a status line that styles bell windows (the catppuccin
+theme of ext-catppuccin does) shows the window. It rings again only after the state was
+something else. For example, in a status line:
+`#{?#{==:#{ai_state},waiting},⏳,}`.
+
+### Telling pwsh-tmux what the agent does (hooks)
+
+The agents run hooks: commands on events of their own. A hook that sets `@ai_state`
+gives `#{ai_state}` and the bell. The client sends the pane it runs in, so
+`pwsh-tmux set -p @ai_state ...` run by a hook sets the agent's own pane; the examples
+give `-t "$PWSH_TMUX_PANE"` anyway and do nothing outside pwsh-tmux (without that check a
+hook of an agent started in another terminal would set the option on the current pane of
+a running pwsh-tmux server).
+
+**Claude Code** (`~/.claude/settings.json`, or a project's `.claude/settings.json`). Hooks
+get Claude Code's environment, so `PWSH_TMUX_PANE` is there. Run with `sh -c` on Linux
+and macOS, and with Git Bash on Windows when it is installed:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state working", "timeout": 5}]}],
+    "Notification": [{"matcher": "permission_prompt|idle_prompt|elicitation_dialog", "hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state waiting", "timeout": 5}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state idle", "timeout": 5}]}],
+    "SessionEnd": [{"hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state ''", "timeout": 5}]}]
+  }
+}
+```
+
+On Windows without Git Bash, give each handler `"shell": "powershell"`, write the
+variables as `$env:...` (in PowerShell a bare `$PWSH_TMUX` is an unset variable) and
+quote the option name: a bare `@ai_state` is PowerShell's splatting (of an unset variable
+`$ai_state`: the argument would vanish). The empty value for `SessionEnd` is `''`:
+
+```json
+{"type": "command", "shell": "powershell", "command": "if ($env:PWSH_TMUX) { pwsh-tmux set -p -t $env:PWSH_TMUX_PANE '@ai_state' waiting }", "timeout": 5}
+```
+
+What to expect, from Claude Code's hook documentation: `Notification` comes late and not
+always. A permission prompt notifies after about 6 seconds, `idle_prompt` about 60
+seconds after a reply, and in a terminal only when you seem to be away from it, so
+`waiting` can lag or be missed. `Stop` does not run when you interrupt Claude (Esc), so
+`working` stays until the next prompt or `Stop`. `SessionEnd` clears the option, so
+`#{ai_state}` falls back to what it can see (`idle`, `working`).
+
+**Codex** has lifecycle hooks with the same layout, in `~/.codex/hooks.json` (or
+`[[hooks.<Event>]]` tables in `config.toml`): `UserPromptSubmit`, `PermissionRequest` (runs
+when Codex is about to ask for approval), `Stop` and `SessionEnd` map to `working`,
+`waiting`, `idle` and `""` as above. Codex runs hooks only after you have reviewed and
+trusted them (`/hooks`), again after each change. Its documentation does not say which
+shell runs them or whether they get Codex's environment (`PWSH_TMUX_PANE`); this has not
+been tested here. (Codex's older `notify` program setting runs only when a turn ends.)
+
+**Antigravity** reads hooks from `~/.gemini/config/hooks.json` (or a workspace's
+`.agents/hooks.json`): a named group of events, where `PreInvocation` and `Stop` take a
+list of handlers directly, so `working` and `idle` can be set:
+
+```json
+{"pwsh-tmux": {
+  "PreInvocation": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state working", "timeout": 10}],
+  "Stop": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state idle", "timeout": 10}]
+}}
+```
+
+It has no event for waiting on you, and its documentation does not say which shell runs
+hooks or what environment they get; not tested here.
+
+### Instructions for the agents
+
+[`ext/ai-agents/SKILL.md`](ext/ai-agents/SKILL.md) is a Claude Code skill and
+[`ext/ai-agents/AGENTS.md`](ext/ai-agents/AGENTS.md) the same text for Codex's
+`AGENTS.md`. They tell an agent to use these commands when `PWSH_TMUX` is set: long
+processes in a pane of their own, `ai-wait` instead of sleeping and polling, `ai-read -s`,
+hands off the user's panes, `ai-kill` when done, and `pwsh-tmux ai-help` for the rest.
+Nothing is installed for you: copy `SKILL.md` to `~/.claude/skills/pwsh-tmux/SKILL.md`,
+and append `AGENTS.md` to `~/.codex/AGENTS.md`. The `tmux-ext-*` archives include both.
+
 ## For developers: the hook points
 
 `src/ext/mod.rs` lists every hook and where the core calls it: option defaults before the
 configuration, items queued after it (theme, restore), built-in files for `source-file`,
 extra commands appended to the command table at compile time, a format-variable fallback,
-a once-a-second tick, an event from helper threads and a shutdown hook. Without features
-each one is an empty function or an empty table.
+a once-a-second tick, an event from helper threads and a shutdown hook, and for
+ext-ai-agents a queue that waits (a command's `ext-wait` result hands it to the
+extension, which continues it later), and a look at a pane when it has output or its
+command exits. Without features each one is an empty function or an empty table.

@@ -2349,6 +2349,7 @@ impl Server {
             self.latest_lost(cid);
         }
         self.wait_for_client_lost(cid);
+        crate::ext::client_lost(self, cid);
         self.ev.ctl_queue.remove(&cid);
         if let Some(Overlay::Popup(p)) = c.overlay {
             self.destroy_pane(p.pane);
@@ -2579,6 +2580,7 @@ impl Server {
             p.track.last_output_time = now_secs();
             p.track.output_generation += 1;
             p.track.unseen_changes |= p.mode.is_some();
+            crate::ext::pane_output(self, id);
         }
         let p = self.panes.get_mut(&id).unwrap();
         let sync = p.parser.screen().synchronized_output();
@@ -2671,7 +2673,7 @@ impl Server {
     }
 
     /// alerts_callback: the window is checked, then its flags are cleared.
-    fn alerts_callback(&mut self, wid: WinId) {
+    pub(crate) fn alerts_callback(&mut self, wid: WinId) {
         self.alerts_check_all(wid);
         if let Some(w) = self.windows.get_mut(&wid) {
             w.alerts &= !(ALERT_BELL | ALERT_ACTIVITY | ALERT_SILENCE);
@@ -2746,10 +2748,13 @@ impl Server {
 
     fn pane_exited(&mut self, id: PaneId, status: Option<i32>) {
         log(&format!("pane %{id} exited with {status:?}"));
+        // (before remain-on-exit's message is written or the pane goes)
+        let ext_queues = crate::ext::pane_exited(self, id, status);
         // new-pane -W continues after the pane is handled: tmux's cmdq_continue only wakes
         // the client queue, which runs after the global queue (pane-exited, the layout hooks)
         let waits = self.pane_waits.remove(&id);
         self.pane_exited_now(id, status);
+        self.ev.pending.extend(ext_queues);
         if let Some(q) = waits {
             self.resume_pane_waits(q, Some(status.unwrap_or(129)));
         }
@@ -4209,6 +4214,7 @@ impl Server {
             || self.waits.values().any(|c| c.waiters.iter().chain(&c.lockers).any(own))
             || self.ev.waiters.iter().any(|w| own(&w.queue))
             || self.pane_waits.values().flatten().any(|w| own(&w.1))
+            || crate::ext::holds_queue(self, &own)
     }
 
     /// cmdq_append for an attached client: runs at once unless the client's queue has
@@ -4841,6 +4847,17 @@ impl Server {
                                     self.pane_waits.entry(id).or_default().push((argv, q));
                                 }
                                 _ => self.finish_queue(q, None),
+                            }
+                            return;
+                        }
+                        "ext-wait" => {
+                            // a command of the extensions waits: they keep the queue and
+                            // continue it (none in the default build: an internal error)
+                            q.ctx.hook_saved = hook_saved;
+                            q.ctx.command_error = failed;
+                            q.ctx.hook_error = hook_failed;
+                            if let Some(q) = crate::ext::park_queue(self, &get(2), q) {
+                                self.finish_queue(q, Some("internal error".into()));
                             }
                             return;
                         }

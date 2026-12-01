@@ -120,7 +120,10 @@ def main():
         raise ValueError('expected a Linux x86_64 ELF executable')
     version = re.search(r'^version = "([^"]+)"', (ROOT / 'Cargo.toml').read_text(), re.M).group(1)
     name = ('tmux-ext-' if features else 'tmux-') + version + '-' + target
-    files = dict((document, (ROOT / document).read_bytes()) for document in DOCUMENTS + (['EXTENSIONS.md'] if features else []))
+    # the ext archives also carry the extensions' guide and the agent instructions of
+    # ext-ai-agents (ext/ai-agents/, to copy into an agent's configuration)
+    extras = ['EXTENSIONS.md', 'ext/ai-agents/SKILL.md', 'ext/ai-agents/AGENTS.md'] if features else []
+    files = dict((document, (ROOT / document).read_bytes()) for document in DOCUMENTS + extras)
     files['tmux.exe' if windows else 'tmux'] = data
     manifest = dict(version=version, target=target, features=features, rustc=rust.splitlines()[0], cargo=output(['cargo', '-V']),
                     git_commit=output(['git', 'rev-parse', 'HEAD']),
