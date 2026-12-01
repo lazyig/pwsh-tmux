@@ -27,7 +27,7 @@ build, so build one of the two at a time or give the other its own `--target-dir
 
 ```
 $ pwsh-tmux -V
-pwsh-tmux 0.4.0 (+ext-defaults +ext-catppuccin +ext-ai-sessions)
+pwsh-tmux 0.4.1 (+ext-defaults +ext-catppuccin +ext-ai-sessions)
 ```
 
 `#{version}` stays `3.8`, so configurations that check the tmux version work unchanged.
@@ -89,8 +89,10 @@ The theme is **not** applied when
 
 - the configuration sets `@pwsh_tmux_theme` to `none` (or `off`, `no`, `false`, `0`, in any
   case), globally or as a server option: `set -g @pwsh_tmux_theme none`;
-- the configuration has loaded catppuccin itself (its palette option `@thm_bg` is set),
-  for example from a copy on disk or through TPM;
+- the configuration has a theme of its own: it set any catppuccin palette option
+  (`@thm_*`, such as `@thm_bg` when it loads catppuccin itself from a copy on disk or
+  through TPM, or `@thm_base` set by hand), or changed `window-status-format` or
+  `window-status-current-format` from tmux's default;
 - `PWSH_TMUX_NO_EXT=1`.
 
 ### Built-in files

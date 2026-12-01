@@ -68,21 +68,39 @@ const STATUS_DEFAULTS: &[(&str, &str)] = &[
     ("status-right-length", "100"),
 ];
 
+/// Window options a theme of its own sets: a configuration that changed one from tmux's
+/// default keeps its window tabs, and gets no theme.
+const OWN_THEME_WINDOW_OPTIONS: &[&str] = &["window-status-format", "window-status-current-format"];
+
 /// The commands that apply the theme after the startup configuration, or none when the
-/// configuration turned it off (`@pwsh_tmux_theme none`) or loaded catppuccin itself
-/// (its palette, `@thm_bg`, is set).
+/// configuration turned it off (`@pwsh_tmux_theme none`) or has a theme of its own (see
+/// [`has_own_theme`]).
 pub fn after_config(srv: &Server) -> Vec<Vec<String>> {
     // (`set -s @pwsh_tmux_theme none` counts too)
-    if super::is_off(srv.opts_server.get("@pwsh_tmux_theme")) {
+    if super::is_off(srv.opts_server.get("@pwsh_tmux_theme")) || has_own_theme(&[&srv.opts_server, &srv.opts_session, &srv.opts_window]) {
         return Vec::new();
     }
     theme_commands(&srv.opts_session, cfg!(windows))
 }
 
+/// Whether the configuration has a theme of its own: it set a catppuccin palette option
+/// (`@thm_*`, by loading catppuccin itself or by hand) in any of the global `options`, or
+/// changed the window tab formats from tmux's defaults.
+fn has_own_theme(options: &[&Options]) -> bool {
+    let palette = options.iter().any(|o| o.0.keys().any(|k| k.starts_with("@thm_")));
+    let tabs = options.iter().any(|o| {
+        OWN_THEME_WINDOW_OPTIONS.iter().any(|name| {
+            let default = options::def(name).map(|d| d.default);
+            o.get(name).is_some_and(|v| Some(v) != default)
+        })
+    });
+    palette || tabs
+}
+
 /// [`after_config`] for the global session options (where `set -g` puts user options
 /// and the status line's), with `windows` for the Windows defaults.
 fn theme_commands(global: &Options, windows: bool) -> Vec<Vec<String>> {
-    if super::is_off(global.get("@pwsh_tmux_theme")) || global.get("@thm_bg").is_some() {
+    if super::is_off(global.get("@pwsh_tmux_theme")) {
         return Vec::new();
     }
     let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<String>>();
@@ -156,8 +174,36 @@ mod tests {
         assert!(set(&cmds, "status-right").is_some());
         global.set("@pwsh_tmux_theme", "none".into());
         assert!(theme_commands(&global, false).is_empty());
-        global.unset("@pwsh_tmux_theme");
-        global.set("@thm_bg", "#1e1e2e".into());
-        assert!(theme_commands(&global, false).is_empty());
+    }
+
+    #[test]
+    fn a_theme_of_its_own_is_left_alone() {
+        let server = Options::defaults(options::Scope::Server);
+        let session = Options::defaults(options::Scope::Session);
+        let window = Options::defaults(options::Scope::Window);
+        assert!(!has_own_theme(&[&server, &session, &window]));
+        // catppuccin loaded by the configuration, or a palette set by hand (no @thm_bg)
+        for (name, value) in [("@thm_bg", "#1e1e2e"), ("@thm_mauve", "#cba6f7")] {
+            for i in 0..3 {
+                let mut sets = [server.clone(), session.clone(), window.clone()];
+                sets[i].set(name, value.into());
+                assert!(has_own_theme(&[&sets[0], &sets[1], &sets[2]]), "{name} in {i}");
+            }
+        }
+        // its own window tabs
+        for name in OWN_THEME_WINDOW_OPTIONS {
+            let mut w = window.clone();
+            w.set(name, "#I #W".into());
+            assert!(has_own_theme(&[&server, &session, &w]), "{name}");
+            // set again to tmux's default: no theme of its own
+            w.set(name, options::def(name).unwrap().default.to_string());
+            assert!(!has_own_theme(&[&server, &session, &w]), "{name}");
+        }
+        // other user options and the status line alone are not a theme
+        let mut s = session.clone();
+        s.set("@catppuccin_flavor", "latte".into());
+        s.set("@thmx", "1".into());
+        s.set("status-left", "mine".into());
+        assert!(!has_own_theme(&[&server, &s, &window]));
     }
 }

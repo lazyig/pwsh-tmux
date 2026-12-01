@@ -123,6 +123,32 @@ fn a_configuration_that_loads_catppuccin_itself_is_left_alone() {
 }
 
 #[test]
+fn a_palette_set_by_hand_is_left_alone() {
+    // (a configuration with a theme of its own: catppuccin's colours as @thm_* options,
+    // but no @thm_bg and tmux's window tabs)
+    let ctx = Ctx::with_ext("ctp-palette");
+    let f = config("palette", "set -g @thm_base '#1e1e2e'\nset -g @thm_mauve '#cba6f7'\nset -g status-left 'mine'\n");
+    ctx.ok(&["-f", &f, "new-session", "-d", "-s", "a"]);
+    assert_eq!(show(&ctx, "@thm_mauve"), "#cba6f7");
+    assert_eq!(show(&ctx, "@catppuccin_flavor"), "");
+    assert_eq!(show(&ctx, "window-status-format"), "#I:#W#{?window_flags,#{window_flags}, }");
+    assert_eq!(show(&ctx, "status-right-length"), "40");
+    let _ = std::fs::remove_file(f);
+}
+
+#[test]
+fn own_window_tabs_are_left_alone() {
+    let ctx = Ctx::with_ext("ctp-tabs");
+    let f = config("tabs", "set -wg window-status-current-format '#[bold]#I #W'\n");
+    ctx.ok(&["-f", &f, "new-session", "-d", "-s", "a"]);
+    assert_eq!(show(&ctx, "window-status-current-format"), "#[bold]#I #W");
+    assert_eq!(show(&ctx, "window-status-format"), "#I:#W#{?window_flags,#{window_flags}, }");
+    assert_eq!(show(&ctx, "@thm_bg"), "");
+    assert_eq!(show(&ctx, "status-left"), "[#{session_name}] ");
+    let _ = std::fs::remove_file(f);
+}
+
+#[test]
 fn no_ext_has_no_theme_and_no_builtin_files() {
     let ctx = Ctx::new("ctp-off");
     ctx.ok(&["new-session", "-d", "-s", "a"]);
