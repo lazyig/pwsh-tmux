@@ -391,7 +391,8 @@ fn terminal_closed_under_client() {
 }
 
 /// `sh -c` running the binary under test with SIGHUP ignored, as nohup or some
-/// launchers leave it.
+/// launchers leave it. (Only for a pty client, which is hung up once it is attached: sh
+/// has run the trap by then.)
 #[cfg(unix)]
 fn hup_ignored(args: &[&str]) -> Vec<std::ffi::OsString> {
     let mut argv: Vec<std::ffi::OsString> = vec!["-c".into(), "trap '' HUP; exec \"$0\" \"$@\"".into(), binary()];
@@ -405,6 +406,7 @@ fn hup_ignored(args: &[&str]) -> Vec<std::ffi::OsString> {
 #[cfg(unix)]
 #[test]
 fn sighup_ends_clients_that_inherited_it_ignored() {
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let ctx = Ctx::new("hup-ignored");
     ctx.ok(&["new-session", "-d", "-s", "h"]);
@@ -423,8 +425,16 @@ fn sighup_ends_clients_that_inherited_it_ignored() {
     ctx.ok(&["has-session", "-t", "h"]);
 
     for (args, printed) in [(&["wait-for", "never"][..], ""), (&["-C", "attach", "-t", "h"][..], "%exit\n")] {
-        let mut c = Command::new("sh");
-        isolate(&mut c).env("PWSH_TMUX_SOCKET", &ctx.socket).args(hup_ignored(args));
+        let mut c = Command::new(binary());
+        isolate(&mut c).env("PWSH_TMUX_SOCKET", &ctx.socket).args(args);
+        // ignored from before exec, so no SIGHUP can arrive while it still kills
+        // SAFETY: signal(2) is async-signal-safe
+        unsafe {
+            c.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                Ok(())
+            });
+        }
         let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let pid = child.id().to_string();
         // a SIGHUP before the client has caught it is ignored: send it until it goes
