@@ -144,6 +144,15 @@ looks at what runs under each pane (the pane's process and all its descendants):
 When a session id cannot be found it is recorded as `null` and the agent is resumed with
 its "continue" command instead.
 
+Claude Code writes its session record only once the session is running: a claude still
+asking whether to trust its folder is not found yet, and a conversation with no message
+sent leaves no transcript, so `claude --resume` answers "No conversation found" for it.
+Claude Code also marks the processes it runs as its children (`CLAUDECODE`,
+`CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_SESSION_ID` and others), and a claude that
+inherits those saves nothing. So that a server started from a Claude Code tool still
+finds its agents, it leaves those markers out of its global environment (its other
+`CLAUDE_*` settings, such as `CLAUDE_CODE_USE_BEDROCK`, stay).
+
 The Codex and Antigravity ids are a best guess from their files: a Codex alone in its
 directory takes the newest interactive rollout of that directory changed since it started,
 which can be one written by a codex outside this server in the same directory; a Codex

@@ -83,6 +83,10 @@ pub fn before_startup_config(_srv: &mut Server) {
     if enabled() {
         defaults::apply(_srv);
     }
+    #[cfg(feature = "ext-ai-sessions")]
+    if enabled() {
+        ai_sessions::before_config(_srv);
+    }
 }
 
 /// The queue item that runs [`after_startup_config`] once the startup configuration's

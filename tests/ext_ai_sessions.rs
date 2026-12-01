@@ -171,6 +171,26 @@ fn attach_starts_the_server_and_restores() {
     ai.wait_text("work:2.0", "RESUMED-cccc-3");
 }
 
+/// a server started from a Claude Code tool does not hand that session's markers to its
+/// panes (a claude there would save nothing), but keeps other Claude Code settings
+#[test]
+fn claude_session_markers_are_not_given_to_panes() {
+    let ai = Ai::new("ext-ai-markers");
+    let out = ai.command()
+        .env("CLAUDECODE", "1")
+        .env("CLAUDE_CODE_CHILD_SESSION", "1")
+        .env("CLAUDE_CODE_SESSION_ID", "parent")
+        .env("CLAUDE_CODE_USE_BEDROCK", "1")
+        .args(["-f", &ai.config(""), "new-session", "-d", "-s", "m"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for name in ["CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID"] {
+        assert!(!ai.cmd(&["show-environment", "-g", name]).0, "{name} is still set");
+    }
+    assert_eq!(ai.ok(&["show-environment", "-g", "CLAUDE_CODE_USE_BEDROCK"]).trim_end(), "CLAUDE_CODE_USE_BEDROCK=1");
+}
+
 #[test]
 fn a_taken_index_moves_the_window_and_sessions_are_kept() {
     let ai = Ai::new("ext-ai-taken");

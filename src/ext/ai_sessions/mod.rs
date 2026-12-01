@@ -38,6 +38,35 @@ pub const ARG_COUNTS: [(&str, i32, i32); 3] = [("ai-list", 0, 0), ("ai-restore",
 /// Their usage strings.
 pub const USAGE: [(&str, &str); 3] = [("ai-list", ""), ("ai-restore", "[-n]"), ("ai-save", "")];
 
+/// Variables Claude Code sets for the processes it runs, naming the session that runs
+/// them. A server started from a Claude Code tool would hand them to every pane, and a
+/// claude started there takes itself for that session's child: it saves no transcript
+/// and writes no session record, so it could be neither found nor resumed. They are
+/// left out of the global environment (user settings such as CLAUDE_CODE_USE_BEDROCK
+/// are not among them and stay).
+const CLAUDE_SESSION_MARKERS: [&str; 12] = [
+    "CLAUDECODE",
+    "CLAUDE_CODE_BRIDGE_SESSION_ID",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_EFFORT",
+    "CLAUDE_PID",
+];
+
+/// Before the configuration: the global environment loses [`CLAUDE_SESSION_MARKERS`]
+/// (a configuration can still set them).
+pub fn before_config(srv: &mut Server) {
+    for name in CLAUDE_SESSION_MARKERS {
+        srv.env.remove(name);
+    }
+}
+
 /// The server state of this extension.
 #[derive(Default)]
 pub struct State {
