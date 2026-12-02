@@ -61,15 +61,20 @@ fn prompt_rename_and_status() {
     wait_for("rename via prompt", || ctx.fmt("p", "#W") == "from-prompt");
     t.wait_screen("status shows name", |s| s.contains("0:from-prompt*"));
     // C-b , prompts with the current name pre-filled; C-u clears it
+    // (keys read with the key that opens a prompt wait behind it until it closes, as in
+    // tmux: each is typed once its prompt shows, so a loaded host cannot join them)
     t.prefix(b",");
+    wait_for("rename-window prompt", || t.row(29).starts_with("(rename-window)"));
     t.send(b"\x15renamed\r");
     wait_for("rename via ,", || ctx.fmt("p", "#W") == "renamed");
     // C-b $ renames the session
     t.prefix(b"$");
+    wait_for("rename-session prompt", || t.row(29).starts_with("(rename-session)"));
     t.send(b"\x15sess2\r");
     wait_for("session rename", || ctx.ok(&["ls", "-F", "#S"]).trim() == "sess2");
     // Escape cancels a prompt
     t.prefix(b":");
+    wait_for("prompt to cancel", || t.row(29).starts_with(':'));
     t.send(b"kill-server");
     t.send(b"\x1b");
     std::thread::sleep(Duration::from_millis(200));
@@ -79,8 +84,10 @@ fn prompt_rename_and_status() {
     t.prefix(b"x");
     t.wait_screen("confirm", |s| s.contains("kill-pane 1? (y/n)"));
     t.send(b"n");
+    t.wait_screen("confirm closed", |s| !s.contains("kill-pane 1? (y/n)"));
     assert_eq!(ctx.fmt("sess2", "#{window_panes}"), "2");
     t.prefix(b"x");
+    t.wait_screen("confirm again", |s| s.contains("kill-pane 1? (y/n)"));
     t.send(b"y");
     wait_for("pane killed", || ctx.fmt("sess2", "#{window_panes}") == "1");
     // display-message shows on the status line
@@ -1060,30 +1067,41 @@ fn display_prompt_label_then_input_and_command_mode_base_style() {
     };
     // tmux 3.8 prompt_layout: message-format is the label, the input follows it
     ctx.ok(&["set", "-t", "s", "message-format", "[#{message}]"]);
+    // (keys read with the key that opens a prompt wait behind it until it closes, as in
+    // tmux: the input is typed once the prompt shows, and the next prompt is opened once
+    // the last has closed, so a loaded host cannot join them)
+    let closed = || t.wait("prompt closed", || { let r = t.row(29); !r.contains("[:]") && !r.starts_with(':') });
     t.prefix(b":");
+    t.wait("prompt", || t.row(29).starts_with("[:]"));
     t.send(b"abc");
     t.wait("label then input", || t.row(29).starts_with("[:]abc") && cursor() == (29, 6));
     t.send(b"\x03");
+    closed();
     // aligned in the message-style area, the rest of the area filled
     ctx.ok(&["set", "-t", "s", "message-style", "bg=red,width=30,align=right,fill=blue"]);
     t.prefix(b":");
+    t.wait("right aligned prompt opens", || t.row(29).trim_end().ends_with("[:]"));
     t.send(b"abc");
     // (ConPTY may write the blank under the cursor in the last column as a space)
     t.wait("right aligned prompt", || t.row(29).trim_end().ends_with("[:]abc") && cursor() == (29, 99));
     assert_eq!(t.screen.lock().unwrap().screen().cell(29, 70).unwrap().bgcolor(), vt100::Color::Idx(4));
     assert!(t.row(29).starts_with("[s]"));
     t.send(b"\x03");
+    closed();
     // long input scrolls so the cursor stays in the area
     ctx.ok(&["set", "-u", "-t", "s", "message-style"]);
     ctx.ok(&["set", "-u", "-t", "s", "message-format"]);
     t.prefix(b":");
+    t.wait("unstyled prompt", || t.row(29).starts_with(':'));
     t.send(&[b'x'; 120]);
     t.wait("scrolled input", || cursor() == (29, 99) && t.row(29).starts_with(":xxx"));
     t.send(b"\x03");
+    closed();
     // vi command mode: message-command-style is the base, not message-style
     ctx.ok(&["set", "-t", "s", "status-keys", "vi"]);
     ctx.ok(&["set", "-t", "s", "message-command-style", "bg=green"]);
     t.prefix(b":");
+    t.wait("vi prompt", || t.row(29).starts_with(':'));
     t.send(b"abc");
     std::thread::sleep(Duration::from_millis(100));
     t.send(b"\x1b");
@@ -1211,13 +1229,19 @@ fn display_prompt_flags_completion_and_mouse_like_tmux_3_8() {
         ctx.ok(&a);
         std::thread::sleep(Duration::from_millis(150));
     };
+    // (keys this terminal sends and prompts another client opens are not ordered, nor are
+    // keys read with the key that opens a prompt, which wait behind it as in tmux: each
+    // waits for the last to be seen, so a loaded host cannot reorder or join them)
     // -N: a key that is not a digit runs the command and then goes to the pane
     t.send(b"echo ");
+    wait_for("echo typed", || ctx.capture("s").contains("echo"));
     prompt(&["-N", "-p", "num:", "display \"got [%%]\""]);
     t.send(b"12z");
     wait_for("numeric done", || t.row(29).starts_with("got [12]"));
     wait_for("z typed into the pane", || ctx.capture("s").contains("echo z"));
+    let typed = ctx.fmt("s", "#{cursor_x},#{cursor_y}");
     t.send(b"\x15");
+    wait_for("line cleared", || ctx.fmt("s", "#{cursor_x},#{cursor_y}") != typed);
     // -1 takes control keys and BSpace as one character
     prompt(&["-1", "-p", "one:", "set -g @one '%%'"]);
     t.send(b"\x01");
@@ -1254,12 +1278,14 @@ fn display_prompt_flags_completion_and_mouse_like_tmux_3_8() {
     wait_for("confirm", || t.row(29).starts_with("Confirm 'display-message'? (y/n)"));
     assert_eq!(cursor(), (29, 33));
     t.send(b"n");
+    wait_for("confirm closed", || !t.row(29).starts_with("Confirm"));
     prompt(&["-l", "-p", "a:,b:", "-I", "x,y", "display \"%1\""]);
     wait_for("literal", || t.row(29).starts_with("a:,b:x,y"));
     assert_eq!(cursor(), (29, 8));
     t.send(b"\x03");
     // Tab completes to the common prefix, then lists the matches after the input
     t.prefix(b":");
+    wait_for("command prompt", || t.row(29).trim_end() == ":");
     t.send(b"sel\t");
     wait_for("common prefix", || t.row(29).trim_end() == ":select-");
     t.send(b"\t");
@@ -1279,6 +1305,7 @@ fn display_prompt_flags_completion_and_mouse_like_tmux_3_8() {
     t.send(b"\x03");
     // errors start with a capital and their # are text; a click clears a message
     t.prefix(b":");
+    wait_for("command prompt again", || t.row(29).trim_end() == ":");
     t.send(b"x#[reverse]zz##q\r");
     wait_for("error", || t.row(29).starts_with("Unknown command: x#[reverse]zz##q"));
     t.mouse(0, 10, 5, false);
