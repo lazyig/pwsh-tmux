@@ -645,6 +645,26 @@ fn screen_k_renames_the_window_only_with_allow_rename() {
 }
 
 #[test]
+fn output_flags_what_change_detection_reports() {
+    // the server loop skips change detection after a turn with only pane output unless
+    // the output flagged something it reports: a window named (ESC k) or laid out again
+    let mut f = fixture(); let pane = f.pane;
+    f.panes.get_mut(&pane).unwrap().options.set("allow-rename", "on".into());
+    f.detect_changes(None);
+    assert!(!f.ev.unreported);
+    feed(&mut f, b"text\r\n\x1b]2;title\x07\x07\x1b[?1049h\x1b[?1049l\x1b[?1000h\x1b[?1004h");
+    assert!(!f.ev.unreported);
+    feed(&mut f, b"\x1bkname\x1b\\");
+    assert!(f.ev.unreported);
+    f.detect_changes(None);
+    assert!(!f.ev.unreported);
+    // with pane-scrollbars on, the alternate screen hides the scrollbar
+    f.opts_window.set("pane-scrollbars", "on".into());
+    feed(&mut f, b"\x1b[?1049h");
+    assert!(f.ev.unreported);
+}
+
+#[test]
 fn alternate_screen_modes_match_tmux() {
     let mut f = fixture(); let pane = f.pane;
     let pos = |f: &Fixture| f.panes[&f.pane].screen().cursor_position();

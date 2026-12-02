@@ -286,6 +286,11 @@ pub struct State {
     /// Windows given a name (rename-window, ESC k, break-pane -n) since the last check:
     /// window-renamed fires that many times even when the name is the same.
     pub renamed: HashMap<WinId, usize>,
+    /// Something change detection reports may have changed since the last check
+    /// outside a command (which checks after itself): a window named, a layout applied,
+    /// group windows synchronized or held client input run. The server loop skips the
+    /// check on a turn with only pane output unless this is set (see `server::run`).
+    pub unreported: bool,
     /// session-closed payloads of sessions destroyed since the last check.
     pub closed: Vec<(SessId, Payload)>,
     /// Group members synchronized from a changed session: (changed, others).
@@ -413,6 +418,12 @@ impl Server {
         p.target.wid = Some(wid);
         p.set("session", self.val_session(sid)).set("window", self.val_window(wid)).int("window_index", idx as i64);
         p
+    }
+
+    /// A window was given a name: window-renamed fires at the next check.
+    pub fn window_named(&mut self, wid: WinId) {
+        *self.ev.renamed.entry(wid).or_default() += 1;
+        self.ev.unreported = true;
     }
 
     pub fn fire_client(&mut self, name: &str, cid: ClientId) {
@@ -1641,6 +1652,7 @@ impl Server {
     /// modes, sizes, moves and focus, and session groups. `command` is the command
     /// that ran, if any.
     pub fn detect_changes(&mut self, command: Option<&str>) {
+        self.ev.unreported = false;
         // panes resized as layouts were fixed come first
         let mut panes: Vec<(PaneId, WinId, Option<u32>)> = Vec::new();
         let mut all: Vec<WinId> = self.windows.keys().copied().collect();

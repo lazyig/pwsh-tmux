@@ -2748,7 +2748,7 @@ impl Server {
                 let w = self.windows.get_mut(&wt.wid.unwrap()).unwrap();
                 w.name = clean_name(&name);
                 w.options.set("automatic-rename", "off".into());
-                *self.ev.renamed.entry(w.id).or_default() += 1;
+                self.window_named(wt.wid.unwrap());
                 self.mark_window_dirty(wt.wid.unwrap());
                 Ok(Flow::Next)
             }
@@ -3395,7 +3395,7 @@ impl Server {
                         let w = self.windows.get_mut(&swid).unwrap();
                         w.name = clean_name(&n);
                         w.options.set("automatic-rename", "off".into());
-                        *self.ev.renamed.entry(swid).or_default() += 1;
+                        self.window_named(swid);
                     }
                     if self.sessions[&ssid].links.get(&sidx) == Some(&swid) && (ssid != dsid || sidx != idx) {
                         self.unlink(ssid, sidx);

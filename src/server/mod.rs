@@ -1773,8 +1773,6 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
 
     let started = Instant::now();
     let mut last_detect = Instant::now();
-    // a turn skipped change detection: the loop wakes to run it by DETECT_EVERY
-    let mut detect_skipped = false;
     // the last turn left work for the next one at once (see where it is set)
     let mut again = false;
     loop {
@@ -1788,11 +1786,11 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
         if srv.sessions.is_empty() && !srv.had_session && elapsed <= EXIT_EMPTY_WAIT {
             timeout = timeout.min(EXIT_EMPTY_WAIT - elapsed + Duration::from_millis(1));
         }
-        if detect_skipped {
-            timeout = timeout.min(DETECT_EVERY.saturating_sub(last_detect.elapsed()));
-        }
-        // a turn with only pane output changes nothing change detection looks at (its
-        // events fire where the output is read); others are checked every turn
+        // a turn still going when the wait would have ended runs the timers due, as one
+        // the wait ended does (a timer may be due up to MIN_WAIT before then)
+        let timers_at = Instant::now() + timeout.saturating_sub(MIN_WAIT);
+        // a turn with only pane output changes nothing change detection looks at but
+        // what it flags (ev.unreported); its events fire where the output is read
         let mut output_only = true;
         match rx.recv_timeout(timeout) {
             Ok(ev) => {
@@ -1823,9 +1821,9 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
         srv.sync_groups();
         srv.timers();
         srv.check_window_resizes();
-        detect_skipped = output_only && last_detect.elapsed() < DETECT_EVERY;
-        if !detect_skipped {
-            last_detect = Instant::now();
+        let now = Instant::now();
+        if !output_only || srv.ev.unreported || now >= timers_at || now.duration_since(last_detect) >= DETECT_EVERY {
+            last_detect = now;
             srv.detect_changes(None);
         }
         srv.drain_hooks();
@@ -1860,8 +1858,12 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
     Ok(())
 }
 
-/// Change detection is skipped on turns with only pane output for at most this long.
+/// While turns with only pane output follow one another, change detection still runs
+/// at least this often.
 const DETECT_EVERY: Duration = Duration::from_millis(50);
+
+/// The shortest wait for an event while a timer is due (next_timeout).
+const MIN_WAIT: Duration = Duration::from_millis(5);
 
 /// How long a server that has had no session waits for one before it exits (exit-empty).
 const EXIT_EMPTY_WAIT: Duration = Duration::from_secs(30);
@@ -2781,7 +2783,7 @@ impl Server {
         // automatic-rename's inherited value, or to an empty name when that is off
         if let Some(n) = rename.filter(|_| options::is_on(self.opt_pane_str(id, "allow-rename"))) {
             if let Some(wid) = self.window_of(id) {
-                *self.ev.renamed.entry(wid).or_default() += 1;
+                self.window_named(wid);
                 if n.is_empty() {
                     if let Some(w) = self.windows.get_mut(&wid) { w.options.unset("automatic-rename"); }
                     if !self.opt_window_on(Some(wid), "automatic-rename") {
@@ -3184,7 +3186,7 @@ impl Server {
         for (_, deadline, _) in self.silence_timers() {
             t = t.min(Duration::from_micros(deadline.saturating_sub(now_us)));
         }
-        t.max(Duration::from_millis(5))
+        t.max(MIN_WAIT)
     }
 
     /// The windows with a silence timer (monitor-silence) and when it expires, in
@@ -3509,7 +3511,7 @@ impl Server {
             // _( ), firing window-renamed even when that gives the same name
             let expanded = self.expand_for_pane(active, &fmt);
             if !expanded.is_empty() && self.windows.get(&wid).is_some_and(|w| w.name != expanded) {
-                *self.ev.renamed.entry(wid).or_default() += 1;
+                self.window_named(wid);
                 self.windows.get_mut(&wid).unwrap().name = cmds::clean_untrusted_name(&expanded);
                 self.mark_window_dirty(wid);
                 renamed = true;
@@ -3873,6 +3875,7 @@ impl Server {
             let mut others: Vec<(u64, SessId)> = members.iter().filter(|m| **m != changed).map(|m| (self.sessions[m].created, *m)).collect();
             others.sort_unstable();
             self.ev.synced.push((changed, others.into_iter().map(|o| o.1).collect()));
+            self.ev.unreported = true;
             for m in &members {
                 let s = self.sessions.get_mut(m).unwrap();
                 if s.links == links {
@@ -4209,6 +4212,7 @@ impl Server {
         if !self.windows.contains_key(&wid) {
             return;
         }
+        self.ev.unreported = true;
         let zoomed = self.zoomed_pane(wid);
         for (id, g) in self.windows[&wid].layout.floats() {
             if Some(id) != zoomed {
@@ -4517,6 +4521,8 @@ impl Server {
                     self.client_items.remove(&cid);
                 }
                 ran = true;
+                // (input can change what change detection reports outside a command)
+                self.ev.unreported = true;
                 match item {
                     ClientItem::Key(k, raw) => {
                         let name = keys::key_name(&k);
