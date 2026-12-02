@@ -8,8 +8,17 @@ pub const C_COMMAND: u8 = 1;
 pub const C_INPUT: u8 = 3;
 pub const C_RESIZE: u8 = 4;
 /// Sent first: args [cols, rows, is_tty(0/1), cwd, term, pid, ctx_pane, control(0/1/2),
-/// features (-T), KEY=VALUE...].
+/// features (-T), utf8(0/1), IDENTIFY_CAPS..., KEY=VALUE...].
 pub const C_IDENTIFY: u8 = 5;
+/// C_IDENTIFY: what the client understands that a client of an older release does not,
+/// as an argument after the fixed ones: this prefix, then words separated by commas
+/// (CAP_*). It has no "=", which every server reads as no environment entry and drops,
+/// so a server that does not know it treats the client as an older one; no word may
+/// have a "=" either.
+pub const IDENTIFY_CAPS: &str = "+caps:";
+/// The client reads the exit status after a NUL in S_EXIT; an older client prints the
+/// whole payload as the message.
+pub const CAP_EXIT_STATUS: &str = "exit-status";
 /// Client finished a S_SHELL / S_SUSPEND and is back in raw mode.
 pub const C_RESUMED: u8 = 6;
 /// Control mode: one command line typed by the client (empty = detach).
@@ -22,7 +31,10 @@ pub const C_ACK: u8 = 8;
 
 // server -> client
 pub const S_OUTPUT: u8 = 10;
-/// Detach/exit: payload is the message to print. Ends the client.
+/// Detach/exit: ends the client. The payload is the message to print, then, for a
+/// control client or one that sent CAP_EXIT_STATUS, a NUL and the exit status (decimal;
+/// 0 when it is missing). A control client prints no message: the server writes its
+/// %exit line before.
 pub const S_EXIT: u8 = 11;
 /// Command finished: code byte + text. Ends a non-attached client.
 pub const S_REPLY: u8 = 12;

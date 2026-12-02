@@ -408,7 +408,7 @@ fn input_terminal_features_parse_like_tty_parse_features() {
 #[test]
 fn input_client_utf8_comes_from_the_client_and_draws_underscores() {
     let mut f = fixture(); let pane = f.pane; let generation = f.panes[&pane].generation;
-    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: false, env: vec![] });
+    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: false, env: vec![], exit_status: true });
     f.opts_session.set("status", "off".into());
     f.pane_data(pane, generation, "a\u{e9}b\u{4e2d}c".as_bytes());
     assert_eq!(f.expand(Default::default(), Some(1), "#{client_utf8}"), "0");
@@ -794,7 +794,7 @@ fn terminal_title_extended_keys_and_detach_use_capabilities() {
 #[test]
 fn attach_asks_for_synchronized_output() {
     let mut f = fixture(); let sid = f.sid;
-    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new() });
+    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true });
     f.clients.get_mut(&1).unwrap().attached = false;
     f.clients.get_mut(&1).unwrap().terminal.vt100 = true;
     f.output.try_iter().for_each(drop); f.attach_client(1, sid);
@@ -816,7 +816,7 @@ fn attach_asks_for_primary_device_attributes() {
     // tty_send_requests asks for DA1; tty_keys_device_attributes adds margins, rectfill,
     // sixel and clipboard from a VT420 or later reply, once
     let mut f = fixture(); let sid = f.sid;
-    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new() });
+    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true });
     f.clients.get_mut(&1).unwrap().attached = false;
     f.clients.get_mut(&1).unwrap().terminal.vt100 = true;
     for feat in ["margins", "rectfill", "sixel"] {
@@ -836,7 +836,7 @@ fn attach_asks_for_primary_device_attributes() {
 fn readonly_clients_read_terminal_replies() {
     // the DECRPM 2026 reply is a terminal reply, not input: read-only clients get sync too
     let mut f = fixture(); let sid = f.sid;
-    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new() });
+    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true });
     f.clients.get_mut(&1).unwrap().attached = false;
     f.clients.get_mut(&1).unwrap().terminal.vt100 = true;
     f.attach_client(1, sid);
@@ -1364,7 +1364,7 @@ fn escape_waits_at_least_500ms_while_terminal_replies_are_awaited() {
     // and the key typed straight after it are one Meta key, as in tmux (here a request a
     // later reply shows will not be answered is not waited for: the next test)
     let mut f = fixture(); let sid = f.sid;
-    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new() });
+    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true });
     f.clients.get_mut(&1).unwrap().attached = false;
     f.clients.get_mut(&1).unwrap().terminal.vt100 = true;
     f.attach_client(1, sid);
@@ -1392,7 +1392,7 @@ fn escape_waits_at_least_500ms_while_terminal_replies_are_awaited() {
 /// A VT100-like client attaching: it is sent the requests (tty_send_requests).
 fn attach_vt100() -> Fixture {
     let mut f = fixture(); let sid = f.sid;
-    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new() });
+    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true });
     f.clients.get_mut(&1).unwrap().attached = false;
     f.clients.get_mut(&1).unwrap().terminal.vt100 = true;
     f.attach_client(1, sid);

@@ -976,6 +976,9 @@ pub struct Identity {
     /// CLIENT_UTF8 as decided by the client (-u, locale or $TMUX)
     pub utf8: bool,
     pub env: Vec<(String, String)>,
+    /// The client reads an exit status in S_EXIT (CAP_EXIT_STATUS): one of an older
+    /// release would print it with the message.
+    pub exit_status: bool,
 }
 
 impl Identity {
@@ -1358,7 +1361,19 @@ impl Client {
         // terminal was given, which is nothing for a command client
         let reset = self.tty_stop_sequence();
         if !reset.is_empty() { self.send(S_OUTPUT, reset.as_bytes()); }
-        self.send(S_EXIT, format!("{msg}\0{status}").as_bytes());
+        self.send(S_EXIT, &self.exit_payload(msg, status));
+    }
+
+    /// The S_EXIT payload of a client that is not a control client: the message, and the
+    /// status after a NUL for a client that reads it (CAP_EXIT_STATUS). A client of an
+    /// older release would print the NUL and the status with the message; it leaves with
+    /// 0 whatever the status.
+    pub fn exit_payload(&self, msg: &str, status: i32) -> Vec<u8> {
+        if self.ident.as_ref().is_some_and(|i| i.exit_status) {
+            format!("{msg}\0{status}").into_bytes()
+        } else {
+            msg.as_bytes().to_vec()
+        }
     }
 
     /// Sends a control client's deferred exit.
@@ -2585,6 +2600,8 @@ impl Server {
                 a.pop();
                 let get = |i: usize| a.get(i).copied().unwrap_or_default();
                 let env: Vec<(String, String)> = a.iter().skip(10).filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect();
+                // what the client understands, from the argument with no "=" that names it
+                let caps: Vec<&str> = a.iter().skip(10).filter(|kv| !kv.contains('=')).filter_map(|kv| kv.strip_prefix(IDENTIFY_CAPS)).flat_map(|c| c.split(',')).collect();
                 let ident = Identity {
                     cols: get(0).parse::<u16>().unwrap_or(80).min(MAX_SIZE),
                     rows: get(1).parse::<u16>().unwrap_or(24).min(MAX_SIZE),
@@ -2596,6 +2613,7 @@ impl Server {
                     ctx_pane: get(6).strip_prefix('%').and_then(|s| s.parse().ok()),
                     utf8: get(9) != "0",
                     env,
+                    exit_status: caps.contains(&CAP_EXIT_STATUS),
                 };
                 let control = get(7).parse().unwrap_or(0);
                 let colorterm = ident.env.iter().find(|(k, _)| k == "COLORTERM").map(|(_, v)| v.as_str()).unwrap_or("");

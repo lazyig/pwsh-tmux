@@ -114,3 +114,54 @@ fn a_connection_over_the_limit_is_refused_with_a_message() {
     wait_for("a place to come free", || ctx.cmd(&["list-sessions", "-F", "#{session_name}"]) == (true, "s\n".into()));
     assert_eq!(ctx.fmt("s", "#{pid}"), pid);
 }
+
+/// S_EXIT to an attached client carries the exit status after a NUL only when the client
+/// says it reads it (`+caps:exit-status` in its identify arguments): a client of an
+/// older release would print the NUL and the status after its message. Such a client
+/// gets the message alone; one that reads the status gets kill-server's 1.
+#[cfg(target_os = "linux")]
+#[test]
+fn exit_status_goes_only_to_clients_that_read_it() {
+    use common::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    fn frame(kind: u8, args: &[&str]) -> Vec<u8> {
+        let payload: Vec<u8> = args.iter().flat_map(|a| a.bytes().chain([0])).collect();
+        let mut f = vec![kind];
+        f.extend((payload.len() as u32).to_le_bytes());
+        f.extend(payload);
+        f
+    }
+    let ctx = Ctx::new("exit-caps");
+    ctx.ok(&["-f", "/dev/null", "new-session", "-d", "-s", "s", "sleep 100"]);
+    let path = ctx.fmt("s", "#{socket_path}");
+    // attaches a terminal client, and reads what it is sent until S_EXIT: its payload
+    let attach = |caps: Option<&str>| {
+        let mut args = vec!["80", "24", "1", "/", "xterm", "1", "", "0", "", "1"];
+        args.extend(caps);
+        args.push("TERM=xterm");
+        let mut s = UnixStream::connect(&path).unwrap();
+        s.write_all(&frame(5, &args)).unwrap();
+        s.write_all(&frame(1, &["attach-session", "-t", "s"])).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        std::thread::spawn(move || loop {
+            let mut header = [0u8; 5];
+            s.read_exact(&mut header).unwrap();
+            let mut body = vec![0u8; u32::from_le_bytes(header[1..].try_into().unwrap()) as usize];
+            s.read_exact(&mut body).unwrap();
+            if header[0] == 11 {
+                return body;
+            }
+        })
+    };
+    let new = attach(Some("+caps:exit-status"));
+    let old = attach(None);
+    wait_for("both clients to attach", || ctx.ok(&["list-clients"]).lines().count() == 2);
+    // the word is not taken for an environment entry
+    assert!(!ctx.ok(&["show-environment"]).contains("caps"));
+    ctx.ok(&["kill-server"]);
+    assert_eq!(String::from_utf8_lossy(&new.join().unwrap()), "[server exited]\u{0}1");
+    assert_eq!(String::from_utf8_lossy(&old.join().unwrap()), "[server exited]");
+}

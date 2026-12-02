@@ -159,7 +159,7 @@ fn history_formats_report_the_normal_screen_on_the_alternate_screen() {
 #[test]
 fn client_termtype_and_terminal_capabilities() {
     let mut f = fixture();
-    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new() });
+    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true });
     f.clients.get_mut(&1).unwrap().terminal.vt100 = true;
     let t = Target { pane: Some(pane(&f, 0)), ..f.target_for_pane(pane(&f, 0)) };
     assert_eq!(f.expand(t, Some(1), "[#{client_termtype}]"), "[]");

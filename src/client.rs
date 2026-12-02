@@ -405,6 +405,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
         g.control.to_string(),
         g.features.clone(),
         if client_utf8(g.utf8) { "1".into() } else { "0".into() },
+        format!("{IDENTIFY_CAPS}{CAP_EXIT_STATUS}"),
     ];
     ident.extend(std::env::vars().map(|(k, v)| format!("{k}={v}")));
     let stream = Arc::new(stream);
