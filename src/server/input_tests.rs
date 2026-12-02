@@ -1179,6 +1179,9 @@ fn a_window_name_timer_that_has_fired_is_dropped() {
     // name_time_callback is a one-shot timer: with automatic-rename off (or nothing to
     // check) a timer that has fired does not keep the loop waking
     let mut f = fixture();
+    // (no status-interval redraw, which may be due within 5 ms)
+    run(&mut f, &["set-option", "-g", "status-interval", "0"]);
+    assert!(f.status_deadline().is_none());
     let pane = f.pane;
     let wid = f.window_of(pane).unwrap();
     f.automatic_rename();
