@@ -2670,9 +2670,14 @@ mod frame_reuse_tests {
     }
 
     /// Composes client 1 with Frame::new and Frame::set, then into a used frame (`spare`)
-    /// and into a dirty one with Frame::set_parts: all three must be the same. Returns the
-    /// frame to reuse next.
+    /// and into a dirty one with Frame::set_parts: all three must be the same (with the
+    /// clock held, so a status line's time is the same in each). Returns the frame to
+    /// reuse next.
     fn check(srv: &Server, spare: Option<Frame>, what: &str, seed: u64) -> Frame {
+        format::with_clock_held(|| check_held(srv, spare, what, seed))
+    }
+
+    fn check_held(srv: &Server, spare: Option<Frame>, what: &str, seed: u64) -> Frame {
         OLD_PATH.set(true);
         let old = srv.compose(1).unwrap();
         OLD_PATH.set(false);
