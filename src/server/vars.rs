@@ -164,8 +164,8 @@ impl Vars for VarCtx<'_> {
         // without a client a theme name stays unresolved (COLOUR_FLAG_THEME): a style is
         // drawn in the palette of the client it is drawn for (tty_map_theme_colour), as
         // the modes' styles are, not in the terminal's own colours
-        self.client?;
-        self.resolve_theme_colour(name)
+        let client = self.client?;
+        self.theme_colour_for(client, name)
     }
 
     fn colour_escape(&self, name: &str, background: bool) -> Option<String> {

@@ -298,6 +298,18 @@ impl VarCtx<'_> {
         std::array::from_fn(|i| self.resolve_theme_colour(format::theme_name(i)).unwrap_or(Color::Default))
     }
 
+    /// resolve_theme_colour for `client`, from its palette while its frame is drawn.
+    pub(super) fn theme_colour_for(&self, client: ClientId, name: &str) -> Option<Color> {
+        let Some(colour) = palette_colour(client, name) else { return self.resolve_theme_colour(name) };
+        if super::render::check_render() {
+            let resolved = self.resolve_theme_colour(name);
+            if resolved != Some(colour) {
+                super::render::render_check_failed(client, &format!("{name}: {colour:?} from the palette against {resolved:?} resolved"));
+            }
+        }
+        Some(colour)
+    }
+
     pub(super) fn resolve_theme_colour(&self, name: &str) -> Option<Color> {
         let value = self.theme_value(name)?;
         Some(if value.to_ascii_lowercase().starts_with("theme") { Color::Default }
@@ -327,6 +339,32 @@ impl VarCtx<'_> {
             _ => client.terminal.detected().unwrap_or(Theme::Dark),
         }
     }
+}
+
+thread_local! {
+    /// The client whose frame is being drawn and its palette (see [`with_client_palette`]).
+    static CLIENT_PALETTE: std::cell::Cell<Option<(ClientId, [Color; 10])>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` (drawing client `cid`'s frame) with theme colours resolved for that client
+/// taken from `palette`, its palette worked out for the frame (Server::client_palette),
+/// instead of from the theme options each time.
+pub(super) fn with_client_palette<R>(cid: ClientId, palette: [Color; 10], f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(ClientId, [Color; 10])>);
+    impl Drop for Restore {
+        fn drop(&mut self) { CLIENT_PALETTE.with(|p| p.set(self.0)); }
+    }
+    let _restore = Restore(CLIENT_PALETTE.with(|p| p.replace(Some((cid, palette)))));
+    f()
+}
+
+/// A theme colour of the client whose frame is being drawn, from its palette: what
+/// VarCtx::resolve_theme_colour gives a theme colour name (each one resolves to its
+/// palette entry; other names to nothing).
+fn palette_colour(cid: ClientId, name: &str) -> Option<Color> {
+    theme_suffix(name)?;
+    let (drawn, palette) = CLIENT_PALETTE.with(|p| p.get())?;
+    (drawn == cid).then(|| palette[format::theme_index(name).unwrap_or(0)])
 }
 
 /// The option suffix of a theme colour name (themelightgrey: light-grey).

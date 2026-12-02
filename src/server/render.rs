@@ -1126,9 +1126,12 @@ impl Server {
         let ids: Vec<ClientId> = self.clients.iter_mut().filter(|(_, c)| c.dirty && c.attached && !c.suspended && c.control == 0 && c.session.is_some())
             .filter_map(|(id, c)| (!c.block_maybe()).then_some(*id)).collect();
         for id in ids {
-            // theme colours parsed without a client are drawn in this client's palette
-            let palette = self.client_palette(id);
-            format::with_draw_palette(palette, || self.render(id));
+            // one time for the palette and the frame, which resolves theme colours with it
+            format::with_clock_held(|| {
+                let palette = self.client_palette(id);
+                // theme colours parsed without a client are drawn in this client's palette
+                super::theme::with_client_palette(id, palette, || format::with_draw_palette(palette, || self.render(id)));
+            });
         }
     }
 
@@ -1311,15 +1314,18 @@ impl Server {
     fn pane_look(&self, cid: ClientId, wid: WinId, id: PaneId) -> Option<(Style, u8)> {
         let p = self.panes.get(&id)?;
         let is_active = self.windows.get(&wid).is_some_and(|w| w.active == id);
-        let pane_target = self.target_for_pane(id);
-        let pst = |name: &str| self.style_option(&self.opt_pane(id, name), Style::default(), pane_target, Some(cid)).unwrap_or_default();
+        // each option parsed once, for its style and its dim
+        let ctx = vars::VarCtx { srv: self, t: self.target_for_pane(id), client: Some(cid), extra: HashMap::new() };
+        let parsed = |name: &str| format::parse_style_with(&self.opt_pane(id, name), Style::default(), Some(&ctx)).ok();
+        let window = parsed("window-style");
+        let active = is_active.then(|| parsed("window-active-style"));
         // Active: active style > pane palette > window style. Inactive: window style > palette.
-        let mut wstyle = pst("window-style");
+        let mut wstyle = window.as_ref().map(|p| p.style).unwrap_or_default();
         let own = &p.parser.callbacks().colours;
-        if is_active {
+        if let Some(active) = &active {
             if let Some(c) = own.fg { wstyle.fg = c; }
             if let Some(c) = own.bg { wstyle.bg = c; }
-            let active = pst("window-active-style");
+            let active = active.as_ref().map(|p| p.style).unwrap_or_default();
             if active.fg != Color::Default { wstyle.fg = active.fg; }
             if active.bg != Color::Default { wstyle.bg = active.bg; }
         }
@@ -1328,12 +1334,10 @@ impl Server {
         let (default_fg, default_bg) = self.pane_style_colours(id);
         if default_fg == super::theme::StyleColour::Terminal { wstyle.fg = Color::Default; }
         if default_bg == super::theme::StyleColour::Terminal { wstyle.bg = Color::Default; }
-        let dim_ctx = vars::VarCtx { srv: self, t: pane_target, client: Some(cid), extra: HashMap::new() };
-        let mut dim = format::parse_style_with(&self.opt_pane(id, "window-style"), Style::default(), Some(&dim_ctx)).map(|p| p.dim).unwrap_or(0);
-        if is_active {
-            let active_dim = format::parse_style_with(&self.opt_pane(id, "window-active-style"), Style::default(), Some(&dim_ctx)).map(|p| p.dim).unwrap_or(0);
-            dim = active_dim;
-        }
+        let dim = match &active {
+            Some(active) => active.as_ref().map_or(0, |p| p.dim),
+            None => window.as_ref().map_or(0, |p| p.dim),
+        };
         Some((wstyle, dim))
     }
 
@@ -3393,6 +3397,9 @@ mod drawn_over_tests {
             (&["set", "-p", "-t", "s:0.1", "window-style", "bg=red"], false),
             (&["set", "-g", "window-style", "#{?#{==:#{FOO},1},bg=yellow,}"], false),
             (&["set-environment", "-g", "FOO", "1"], true),
+            // and a border style that is one changes the layout
+            (&["set", "-g", "pane-active-border-style", "#{?#{==:#{BAR},1},fg=red,fg=themeblue}"], false),
+            (&["set-environment", "-g", "BAR", "1"], false),
             (&["copy-mode", "-t", "s:0.3"], true),
             (&["clock-mode", "-t", "s:0.1"], true),
             (&["resize-pane", "-Z", "-t", "s:0.2"], false),
