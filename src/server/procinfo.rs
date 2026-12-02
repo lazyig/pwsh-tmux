@@ -408,21 +408,26 @@ pub fn pane_program(pid: Option<u32>, fg_pgrp: Option<i32>) -> Option<String> {
 }
 
 /// The working directory of what one pane runs (osdep_get_cwd), read as a format
-/// uses it on Unix.
+/// uses it on Unix. Where the foreground group's cannot be read (a setuid program such
+/// as sudo, a zombie leader), that of the pane's own process, its session leader, as
+/// osdep-linux.c falls back to (TIOCGSID).
 #[cfg(unix)]
 pub fn pane_path(pid: Option<u32>, fg_pgrp: Option<i32>) -> Option<String> {
     let p = fg_pgrp.map(|p| p as u32).or(pid)?;
     if exec_pending(p) {
         return None;
     }
-    #[cfg(target_os = "macos")]
-    {
-        darwin::cwd(p)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        proc_cwd(p)
-    }
+    let cwd = |p: u32| {
+        #[cfg(target_os = "macos")]
+        {
+            darwin::cwd(p)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            proc_cwd(p)
+        }
+    };
+    cwd(p).or_else(|| pid.filter(|&sid| sid != p && !exec_pending(sid)).and_then(cwd))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -1182,5 +1187,25 @@ mod shell_tests {
         assert_eq!(win::code_page_text(b"\xc7\xd1\xb1\xdb", 949).as_deref(), Some("\u{d55c}\u{ae00}"));
         assert_eq!(win::code_page_text(b"\x82", 437).as_deref(), Some("\u{e9}"));
         assert_eq!(win::code_page_text(b"", 949).as_deref(), Some(""));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    #[test]
+    fn a_pane_path_the_foreground_group_hides_is_its_session_leaders() {
+        // a group whose directory cannot be read (here: one that does not exist) gives
+        // that of the pane's own process, as osdep_get_cwd falls back to (TIOCGSID)
+        let mut child = std::process::Command::new("sleep").arg("30").current_dir("/").spawn().unwrap();
+        let pid = child.id();
+        // (its exec may not have finished as spawn returns: see exec_pending)
+        let start = std::time::Instant::now();
+        while super::pane_path(Some(pid), None).is_none() && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let found = (super::pane_path(Some(pid), None), super::pane_path(Some(pid), Some(i32::MAX)), super::pane_path(None, Some(i32::MAX)));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(found, (Some("/".into()), Some("/".into()), None));
     }
 }
