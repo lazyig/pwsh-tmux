@@ -410,11 +410,13 @@ pub fn pane_program(pid: Option<u32>, fg_pgrp: Option<i32>) -> Option<String> {
 /// The working directory of what one pane runs (osdep_get_cwd), read as a format
 /// uses it on Unix. Where the foreground group's cannot be read (a setuid program such
 /// as sudo, a zombie leader), that of the pane's own process, its session leader, as
-/// osdep-linux.c falls back to (TIOCGSID).
+/// osdep-linux.c falls back to (TIOCGSID). None for a process still running the
+/// server's image (see exec_pending): it may not be in its directory yet. One that is
+/// in exec, or a zombie, is read as it is (a zombie's cannot be: its leader's is used).
 #[cfg(unix)]
 pub fn pane_path(pid: Option<u32>, fg_pgrp: Option<i32>) -> Option<String> {
     let p = fg_pgrp.map(|p| p as u32).or(pid)?;
-    if exec_pending(p) {
+    if runs_server_image(p) {
         return None;
     }
     let cwd = |p: u32| {
@@ -427,7 +429,7 @@ pub fn pane_path(pid: Option<u32>, fg_pgrp: Option<i32>) -> Option<String> {
             proc_cwd(p)
         }
     };
-    cwd(p).or_else(|| pid.filter(|&sid| sid != p && !exec_pending(sid)).and_then(cwd))
+    cwd(p).or_else(|| pid.filter(|&sid| sid != p && !runs_server_image(sid)).and_then(cwd))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -466,16 +468,32 @@ fn unix_program(p: u32, with_cwd: bool) -> (Option<String>, Option<String>) {
 /// Checked before the name is read.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn exec_pending(pid: u32) -> bool {
+    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
+    cmdline.is_empty() || forked_server(pid, &cmdline)
+}
+
+/// A process between fork and exec, still running the server's image (exec_pending
+/// without the arguments-not-yet-set case): what it reads as its directory may still be
+/// the server's.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn runs_server_image(pid: u32) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| !c.is_empty() && forked_server(pid, &c))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn forked_server(pid: u32, cmdline: &[u8]) -> bool {
     use std::sync::OnceLock;
     static SERVER: OnceLock<Option<(std::path::PathBuf, Vec<u8>)>> = OnceLock::new();
-    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
-    if cmdline.is_empty() {
-        return true;
-    }
     let Some((exe, own)) = SERVER.get_or_init(|| Some((std::fs::read_link("/proc/self/exe").ok()?, std::fs::read("/proc/self/cmdline").ok()?))) else {
         return false;
     };
-    cmdline == *own && std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|e| e == *exe)
+    cmdline == own.as_slice() && std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|e| e == *exe)
+}
+
+/// On macOS exec replaces the image, arguments and name at once.
+#[cfg(target_os = "macos")]
+fn runs_server_image(pid: u32) -> bool {
+    exec_pending(pid)
 }
 
 /// On macOS a process between fork and exec runs the server's executable with the
@@ -1207,5 +1225,25 @@ mod unix_tests {
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(found, (Some("/".into()), Some("/".into()), None));
+    }
+
+    #[test]
+    fn a_zombie_foreground_leaders_pane_path_is_its_session_leaders() {
+        // a zombie's command line is empty, as during exec: its directory cannot be read,
+        // so that of the session leader is (osdep_get_cwd's TIOCGSID fallback). Until it
+        // has exited the group's own directory (the test's) is found.
+        let mut leader = std::process::Command::new("sleep").arg("30").current_dir("/").spawn().unwrap();
+        let mut zombie = std::process::Command::new("true").current_dir(env!("CARGO_MANIFEST_DIR")).spawn().unwrap();
+        let (sid, pgrp) = (leader.id(), zombie.id() as i32);
+        let start = std::time::Instant::now();
+        let mut found = None;
+        while found.as_deref() != Some("/") && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            found = super::pane_path(Some(sid), Some(pgrp));
+        }
+        let _ = leader.kill();
+        let _ = leader.wait();
+        let _ = zombie.wait();
+        assert_eq!(found, Some("/".into()));
     }
 }

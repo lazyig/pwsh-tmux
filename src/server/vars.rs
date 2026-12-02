@@ -473,9 +473,10 @@ impl Vars for VarCtx<'_> {
             }),
             "pane_id" => t.pane.map(|p| format!("%{p}")),
             "pane_title" => pane.map(|p| p.title.clone()),
-            // format_cb_current_path: osdep_get_cwd as the format is expanded on Unix
-            // (else, and where it cannot be read, what was last found or reported)
-            "pane_current_path" => pane.map(|p| p.current_dir()),
+            // format_cb_current_path: osdep_get_cwd as the format is expanded on Unix,
+            // empty for a dead pane (else, and where it cannot be read, what was last
+            // found or reported)
+            "pane_current_path" => pane.map(|p| p.current_path_format()),
             // format_cb_current_command: osdep_get_name as the format is expanded (read now
             // on Unix, where it is quick; else what the background lookup last found),
             // through parse_window_name on Unix (Windows finds program names already, and

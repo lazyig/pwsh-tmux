@@ -651,7 +651,9 @@ pub struct Pane {
     pub last_output: Instant,
     pub created: u64,
     pub current_cmd: String,
-    pub current_path: String,
+    /// The directory last found (on Unix where the pane's program was last read, so a
+    /// read that fails gives the last one found), reported (OSC 7) or started in.
+    pub current_path: std::cell::RefCell<String>,
     /// Counts working-directory reports from the pane (OSC 7).
     pub cwd_seq: u64,
     /// The conhost.exe hosting this pane's pseudoconsole (Windows).
@@ -751,17 +753,31 @@ impl Pane {
         self.current_cmd.clone()
     }
 
-    /// The directory the pane's program works in (osdep_get_cwd): on Unix read now, as
-    /// tmux does; on Windows, and where it cannot be read, the one last reported (OSC 7)
-    /// or the one it started in.
+    /// The directory the pane's program works in (osdep_get_cwd), for a new pane's or a
+    /// job's directory: on Unix read now, as tmux does; on Windows, and where it cannot
+    /// be read (a dead pane, a fork not yet in its directory), the one last read, reported
+    /// (OSC 7) or started in.
     pub fn current_dir(&self) -> String {
         #[cfg(unix)]
         if self.dead.is_none() {
             if let Some(path) = procinfo::pane_path(self.pid, self.fg_pgrp()) {
+                let mut last = self.current_path.borrow_mut();
+                if *last != path {
+                    last.clone_from(&path);
+                }
                 return path;
             }
         }
-        self.current_path.clone()
+        self.current_path.borrow().clone()
+    }
+
+    /// #{pane_current_path} (format_cb_current_path): as current_dir, but empty for a
+    /// dead pane on Unix, as tmux has no pty to ask (osdep_get_cwd of fd -1).
+    pub fn current_path_format(&self) -> String {
+        if cfg!(unix) && self.dead.is_some() {
+            return String::new();
+        }
+        self.current_dir()
     }
 }
 
@@ -2716,7 +2732,7 @@ impl Server {
         let passthrough = std::mem::take(&mut cb.passthrough);
         let osc_events = std::mem::take(&mut cb.events);
         if let Some(cwd) = cb.cwd.take() {
-            p.current_path = cwd;
+            *p.current_path.get_mut() = cwd;
             p.cwd_seq += 1;
         }
         p.send(replies);
@@ -3342,8 +3358,8 @@ impl Server {
                 changed |= !cfg!(unix);
             }
             // a directory the pane reported meanwhile is newer than this lookup
-            if let Some(path) = r.path.filter(|path| p.cwd_seq == r.cwd_seq && *path != p.current_path) {
-                p.current_path = path;
+            if let Some(path) = r.path.filter(|path| p.cwd_seq == r.cwd_seq && path != p.current_path.get_mut()) {
+                *p.current_path.get_mut() = path;
                 changed = true;
             }
             if changed {
@@ -3647,7 +3663,7 @@ impl Server {
                 created: now,
                 current_cmd: prog,
                 // the process's directory (osdep_get_cwd): "sub/.." or "/." resolved
-                current_path: if cfg!(unix) { std::fs::canonicalize(&dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or(dir) } else { dir },
+                current_path: std::cell::RefCell::new(if cfg!(unix) { std::fs::canonicalize(&dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or(dir) } else { dir }),
                 cwd_seq: 0,
                 host_pid,
                 track: PaneTrack { argv: start_argv, ..Default::default() },

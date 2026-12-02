@@ -268,6 +268,32 @@ fn input_option_remain_on_exit_key_and_failed_key() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn input_a_dead_panes_current_path_is_empty_and_its_last_directory_is_kept() {
+    let mut f = fixture(); let pane = f.pane;
+    f.panes.get_mut(&pane).unwrap().options.set("remain-on-exit", "on".into());
+    // (its exec may not have finished yet: see procinfo::exec_pending)
+    let start = std::time::Instant::now();
+    let read = loop {
+        let p = &f.panes[&pane];
+        if let Some(path) = procinfo::pane_path(p.pid, p.fg_pgrp()) { break path; }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    // a successful read is kept for when the pane cannot be read
+    *f.panes[&pane].current_path.borrow_mut() = "/not-read".into();
+    assert_eq!(f.panes[&pane].current_dir(), read);
+    assert_eq!(*f.panes[&pane].current_path.borrow(), read);
+    f.pane_exited(pane, Some(0));
+    assert!(f.panes[&pane].dead.is_some());
+    // format_cb_current_path: osdep_get_cwd(-1) of a dead pane finds nothing; a new pane
+    // or a job still starts where it last was
+    run(&mut f, &["set", "-gF", "@path", "[#{pane_current_path}]"]);
+    assert_eq!(f.opts_session.get("@path"), Some("[]"));
+    assert_eq!(f.panes[&pane].current_dir(), read);
+}
+
 fn frames(f: &Fixture, kind: u8) -> Vec<u8> {
     f.output.try_iter().filter(|frame| frame[0] == kind).flat_map(|frame| frame[5..].to_vec()).collect()
 }
