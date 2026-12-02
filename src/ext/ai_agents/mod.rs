@@ -195,12 +195,19 @@ fn state(srv: &Server, pane: PaneId) -> Option<String> {
     }
     Some(if p.dead.is_some() {
         "done"
-    } else if super::ai_sessions::pane_agent(srv, pane).is_some() && p.last_output.elapsed() < WORKING {
+    } else if super::ai_sessions::pane_agent(srv, pane).is_some() && recent(p.last_output) {
         "working"
     } else {
         "idle"
     }
     .into())
+}
+
+/// Whether output at `at` is less than WORKING old, by the clock the formats are expanded
+/// at: held while a frame is composed (format::with_clock_held), so a status line kept
+/// from the frame before and one composed again agree.
+fn recent(at: Instant) -> bool {
+    crate::format::instant_now().saturating_duration_since(at) < WORKING
 }
 
 /// `#{ai_agent}` (as `#{pane_ai_agent}`) and `#{ai_state}`.
@@ -886,6 +893,21 @@ mod tests {
         let mut names: Vec<&str> = COMMANDS.iter().map(|c| c.0).collect();
         names.sort_unstable();
         assert_eq!(names, COMMANDS.iter().map(|c| c.0).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn working_is_judged_at_the_held_clock() {
+        crate::format::with_clock_held(|| {
+            let held = crate::format::instant_now();
+            let last = held.checked_sub(WORKING - Duration::from_millis(100)).unwrap();
+            assert!(recent(last));
+            // however long the frame takes to compose
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(recent(last));
+            // output that came after the clock was held
+            assert!(recent(Instant::now()));
+            assert!(!recent(held.checked_sub(WORKING).unwrap()));
+        });
     }
 
     #[test]
