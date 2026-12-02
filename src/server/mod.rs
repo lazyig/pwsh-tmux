@@ -1389,11 +1389,21 @@ impl Client {
         let line = if reason.is_empty() { "%exit\n".to_string() } else { format!("%exit {reason}\n") };
         self.send(S_OUTPUT, line.as_bytes());
         if self.ctl.wait_exit {
-            // wait-exit: the client leaves after its next line
+            // wait-exit: the client leaves after an empty line or the end of its input
             self.ctl.exiting.set(true);
             return;
         }
         self.send(S_EXIT, &self.control_exit_payload(&msg));
+    }
+
+    /// A control client that waits for its next line after %exit (wait-exit), where the
+    /// server will not read it (it is exiting): S_EXIT tells the client to wait for it
+    /// by itself, as tmux's client does after its server has let it go
+    /// (control_wait_exit). A client of an older release leaves at once.
+    pub fn leave_waiting(&self) {
+        if self.ctl.exiting.get() {
+            self.send(S_EXIT, &self.control_exit_payload(CONTROL_WAIT_EXIT));
+        }
     }
 
     /// A control client's S_EXIT: the message, then NUL and its exit status (c->retval).
@@ -3568,9 +3578,12 @@ impl Server {
                 c.ctl.retval.set(0);
                 c.send_exit_status("[server exited]", 1);
                 c.finish_exit();
-            } else {
+            } else if !c.ctl.exiting.get() {
                 c.send(S_REPLY, &encode_reply(0, ""));
             }
+            // a control client waiting for its line after %exit (wait-exit, also one
+            // that did before) waits for it by itself, as tmux's does
+            c.leave_waiting();
         }
         // server_send_exit, then server_loop waits for the clients to go. Here the exit
         // messages only have to be in the connections: what was written stays readable

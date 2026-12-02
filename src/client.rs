@@ -220,6 +220,23 @@ fn split_exit(p: &[u8]) -> (&[u8], i32) {
     }
 }
 
+/// control_wait_exit: waits for an empty line or the end of the input. `ends` hears of
+/// them from the thread that reads the input; without one the input is read here. An
+/// empty line read before this was called went to the server, as tmux's server reads
+/// a control client's input until it exits.
+fn control_wait_exit(ends: Option<std::sync::mpsc::Receiver<()>>) {
+    match ends {
+        Some(ends) => {
+            while ends.try_recv().is_ok() {}
+            let _ = ends.recv();
+        }
+        None => {
+            use std::io::BufRead;
+            let _ = std::io::stdin().lock().lines().find(|l| l.as_ref().is_ok_and(String::is_empty) || l.is_err());
+        }
+    }
+}
+
 fn is_tty() -> bool {
     use std::io::IsTerminal;
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
@@ -444,6 +461,8 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
     let mut attached = false;
     let mut server_exiting = false;
     let mut control_started = false;
+    // what the control client's input thread says: an empty line or the end of input
+    let mut input_ends: Option<std::sync::mpsc::Receiver<()>> = None;
     let mut alternate = true;
     // Set while a lock command or a suspended shell owns the terminal.
     let paused = Arc::new(term::Pause::new());
@@ -522,15 +541,20 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                         let _ = out.flush();
                     }
                     let line_post = post.clone();
+                    let (ends, ended) = std::sync::mpsc::channel();
+                    input_ends = Some(ended);
                     thread::spawn(move || {
                         use std::io::BufRead;
                         for line in std::io::stdin().lock().lines() {
                             let Ok(line) = line else { break };
-                            if !line_post(C_CONTROL_LINE, line.as_bytes()) {
-                                return;
+                            if line.is_empty() {
+                                let _ = ends.send(());
                             }
+                            // (read on once the server has gone: the client may be
+                            // waiting for an empty line to leave)
+                            line_post(C_CONTROL_LINE, line.as_bytes());
                         }
-                        // EOF on stdin detaches, like an empty line
+                        // EOF on stdin detaches, like an empty line (and drops `ends`)
                         line_post(C_CONTROL_LINE, b"");
                     });
                 }
@@ -605,11 +629,17 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 }
             }
             Ok((S_EXIT, p)) if g.control > 0 => {
+                let (msg, code) = split_exit(&p);
+                if msg == CONTROL_WAIT_EXIT.as_bytes() {
+                    // client_main: after %exit, control_wait_exit (the server is going)
+                    let _ = out.flush();
+                    control_wait_exit(input_ends.take());
+                }
                 if g.control == 2 {
                     let _ = out.write_all(b"\x1b\\");
                 }
                 let _ = out.flush();
-                std::process::exit(split_exit(&p).1);
+                std::process::exit(code);
             }
             Ok((S_EXEC, p)) => {
                 // detach-client -E: the shell command replaces the client

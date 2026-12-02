@@ -34,8 +34,13 @@ pub const S_OUTPUT: u8 = 10;
 /// Detach/exit: ends the client. The payload is the message to print, then, for a
 /// control client or one that sent CAP_EXIT_STATUS, a NUL and the exit status (decimal;
 /// 0 when it is missing). A control client prints no message: the server writes its
-/// %exit line before.
+/// %exit line before (the message may be CONTROL_WAIT_EXIT).
 pub const S_EXIT: u8 = 11;
+/// The S_EXIT message that tells a control client to wait for an empty line or the end
+/// of its input before it leaves (wait-exit, tmux's control_wait_exit), where the server
+/// cannot wait for that line itself: it is exiting. A control client of an older
+/// release leaves at once.
+pub const CONTROL_WAIT_EXIT: &str = "\x01wait-exit";
 /// Command finished: code byte + text. Ends a non-attached client.
 pub const S_REPLY: u8 = 12;
 /// The client is now attached: enter raw mode and the alternate screen.

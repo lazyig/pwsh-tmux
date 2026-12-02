@@ -4192,6 +4192,69 @@ fn last_session_destroyed_then_a_new_server() {
     }
 }
 
+/// refresh-client -f wait-exit (client.c, control_wait_exit): after %exit the client
+/// leaves on an empty line or the end of its input, and drops other lines. When the
+/// server exits (kill-server) the client prints that one %exit, nothing about the
+/// server, and waits by itself; it leaves with 0 either way.
+#[test]
+fn control_wait_exit_waits_for_an_empty_line_also_when_the_server_exits() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::sync::{Arc, Mutex};
+    let ctx = Ctx::new("ctl-wait-exit");
+    ctx.ok(&["new-session", "-d", "-s", "c"]);
+    for kill in [false, true] {
+        let mut child = ctx.command().args(["-C", "attach", "-t", "c"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let out = Arc::new(Mutex::new(String::new()));
+        let reader = {
+            let out = out.clone();
+            let stdout = child.stdout.take().unwrap();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    out.lock().unwrap().push_str(&(line + "\n"));
+                }
+            })
+        };
+        let mut stdin = child.stdin.take().unwrap();
+        let mut send = |l: &str| {
+            stdin.write_all(format!("{l}\n").as_bytes()).unwrap();
+            stdin.flush().unwrap();
+        };
+        let text = || out.lock().unwrap().clone();
+        let ends = || text().lines().filter(|l| l.starts_with("%end ")).count();
+        wait_for("attach reply", || ends() == 1);
+        send("refresh-client -f wait-exit");
+        wait_for("refresh-client reply", || ends() == 2);
+        if kill {
+            ctx.ok(&["kill-server"]);
+        } else {
+            send("");
+        }
+        wait_for("%exit", || text().contains("%exit\n"));
+        // a line that is not empty does not end the wait
+        send("display-message -p still");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(child.try_wait().unwrap().is_none(), "kill {kill}: {}", text());
+        send("");
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "kill {kill}: the client did not leave on an empty line");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        reader.join().unwrap();
+        let mut stderr = String::new();
+        child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+        assert_eq!(status.code(), Some(0), "kill {kill}");
+        assert!(text().ends_with("%exit\n"), "kill {kill}: {}", text());
+        assert_eq!(text().matches("%exit").count(), 1, "kill {kill}: {}", text());
+        assert!(!text().contains("still"), "kill {kill}: {}", text());
+        assert_eq!(stderr, "", "kill {kill}");
+    }
+}
+
 #[test]
 fn control_client_errors_set_its_exit_status_and_run_shell_c_reports_after_the_block() {
     // cmdq_error for a control client: control_write and c->retval = 1. run-shell -C

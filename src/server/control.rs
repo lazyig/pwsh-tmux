@@ -81,9 +81,11 @@ impl Server {
     /// A line typed by a control client: an empty line detaches, anything else is a command.
     pub fn control_line(&mut self, cid: ClientId, line: &str) {
         let line = line.trim_end_matches(['\r', '\n']);
-        // wait-exit: after %exit the client is let go by its next line
+        // wait-exit: after %exit the client is let go by an empty line, or the end of
+        // its input (its client sends an empty line then); other lines are dropped
+        // (control_wait_exit)
         if self.clients.get(&cid).is_some_and(|c| c.ctl.exiting.get()) {
-            if let Some(c) = self.clients.get(&cid) {
+            if let Some(c) = self.clients.get(&cid).filter(|_| line.is_empty()) {
                 c.send(S_EXIT, &c.control_exit_payload(""));
             }
             return;
