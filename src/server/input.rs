@@ -541,7 +541,7 @@ impl Server {
 
     pub(crate) fn width_context(&self) -> crate::width::Guard {
         let entries = self.opts_server.array_items("codepoint-widths").into_iter().map(|(_, v)| v).collect::<Vec<_>>();
-        crate::width::enter(features::codepoint_widths(&entries), options::is_on(&self.opt_server("variation-selector-always-wide")))
+        crate::width::enter(features::codepoint_widths(&entries), options::is_on(self.opt_server_str("variation-selector-always-wide")))
     }
 
     pub(crate) fn input_timers(&mut self) {
@@ -676,7 +676,7 @@ impl Server {
             })).map(|c| c.id).collect()
         };
         // input_osc_52_parse: only with set-clipboard on; the selector keeps its allowed characters.
-        if self.opt_server("set-clipboard") == "on" {
+        if self.opt_server_str("set-clipboard") == "on" {
             for (i, (selector, data)) in sets.into_iter().enumerate() {
                 if data.is_empty() { continue; }
                 let Ok(decoded) = decode_osc52(&data) else { continue };
@@ -687,7 +687,7 @@ impl Server {
             }
             for (selector, bel) in queries {
                 let clip = clipboard_selector(&selector).bytes().next();
-                match self.opt_server("get-clipboard").as_str() {
+                match self.opt_server_str("get-clipboard") {
                     "buffer" => {
                         // paste_get_top: the newest automatic buffer only
                         if let Some(buffer) = self.buffers.iter().find(|b| b.automatic) {
@@ -824,7 +824,7 @@ impl Server {
                 if m.kind == keys::MouseKind::Move && self.clients.get(&cid).is_some_and(|c| c.prompt.is_none() && c.overlay.is_none()) {
                     if let Some(sid) = self.client_session(cid).filter(|s| self.opt_session_on(Some(*s), "focus-follows-mouse")) {
                         let wid = self.sessions[&sid].active_window();
-                        let top = self.opt_session(Some(sid), "status-position") == "top";
+                        let top = self.opt_session_str(Some(sid), "status-position") == "top";
                         let offset = if top { self.status_lines(Some(sid)) } else { 0 };
                         if let Some(y) = m.y.checked_sub(offset) {
                             if let Some((pane, _)) = self.rects(wid).0.iter().find(|(_, r)| {
@@ -1082,14 +1082,14 @@ impl Server {
     /// (input_key_pane: its own cursor, keypad and extended key modes).
     pub(crate) fn sync_peers(&self, pane: PaneId) -> Vec<PaneId> {
         let Some(wid) = self.window_of(pane) else { return Vec::new() };
-        if self.opt_pane(pane, "synchronize-panes") != "on" {
+        if self.opt_pane_str(pane, "synchronize-panes") != "on" {
             return Vec::new();
         }
         self.windows[&wid].panes().into_iter().filter(|q| {
             *q != pane
                 && self.panes.get(q).is_some_and(|pp| pp.mode.is_none() && pp.dead.is_none() && pp.options.get("@input-disabled") != Some("on"))
                 && self.pane_visible(wid, *q)
-                && self.opt_pane(*q, "synchronize-panes") == "on"
+                && self.opt_pane_str(*q, "synchronize-panes") == "on"
         }).collect()
     }
 
@@ -1119,7 +1119,7 @@ impl Server {
         // the pane's extended key mode (MODE_KEYS_EXTENDED, _2): set when the application asked
         // (or by extended-keys always at a reset), not read from the option for each key
         let mode = p.parser.callbacks().ext_keys;
-        let csi_u = self.opt_server("extended-keys-format") == "csi-u";
+        let csi_u = self.opt_server_str("extended-keys-format") == "csi-u";
         let char_code = |code: &KeyCode| -> Option<u32> {
             Some(match code {
                 KeyCode::Char(c) => *c as u32,
@@ -1611,7 +1611,7 @@ impl Server {
     /// The rows above the window on a client (status lines at the top).
     pub fn client_window_top(&self, cid: ClientId) -> u16 {
         let Some(c) = self.clients.get(&cid) else { return 0 };
-        if c.session.is_none() || self.opt_session(c.session, "status-position") != "top" {
+        if c.session.is_none() || self.opt_session_str(c.session, "status-position") != "top" {
             return 0;
         }
         self.status_lines(c.session).min(c.size.1.saturating_sub(1))
@@ -1793,7 +1793,7 @@ impl Server {
         // (new-pane's -x/-y count the border, -X/-Y place the border)
         let (pw, ph) = (((wsx as u32 * 9 / 10) as i64).max(1), ((wsy as u32 * 9 / 10) as i64).max(1));
         let (xoff, yoff) = (wsx as i64 / 2 - pw / 2, wsy as i64 / 2 - ph / 2);
-        let b = i64::from(self.opt_window(Some(wid), "pane-border-lines") != "none");
+        let b = i64::from(self.opt_window_str(Some(wid), "pane-border-lines") != "none");
         let args: Vec<String> = [
             "-O".to_string(), "-x".into(), (pw + 2 * b).to_string(), "-y".into(), (ph + 2 * b).to_string(),
             "-X".into(), (xoff - b).to_string(), "-Y".into(), (yoff - b).to_string(),
@@ -1903,7 +1903,7 @@ impl Server {
         }
         let Some(sid) = self.client_session(cid) else { return false };
         let cw = self.clients[&cid].size.0.max(1);
-        let style_text = self.expand_time(self.current(&Ctx { client: Some(cid), ..Ctx::default() }), Some(cid), &self.opt_session(Some(sid), "message-style"));
+        let style_text = self.expand_time(self.current(&Ctx { client: Some(cid), ..Ctx::default() }), Some(cid), self.opt_session_str(Some(sid), "message-style"));
         let (ax, aw) = super::render::message_area(cw, &style_text);
         let Some(mut pr) = self.clients.get_mut(&cid).and_then(|c| c.prompt.take()) else { return false };
         let used = self.prompt_mouse_at(cid, &mut pr, m.x as usize, ax, aw);
@@ -2042,7 +2042,7 @@ impl Server {
             pr.quote_next = false;
             return self.prompt_append(cid, pr, ch);
         }
-        let vi = self.opt_session(self.client_session(cid), "status-keys") == "vi";
+        let vi = self.opt_session_str(self.client_session(cid), "status-keys") == "vi";
         let op = if vi { prompt_vi_op(pr, k) } else { prompt_emacs_op(k) };
         // prompt_check_move: cursor keys end an incremental prompt
         if pr.incremental && matches!(op, PromptOp::Up | PromptOp::Down | PromptOp::Page | PromptOp::Left | PromptOp::Right) {
@@ -2271,7 +2271,7 @@ impl Server {
         let Some((_, r)) = self.rects(wid).0.into_iter().find(|(p, _)| *p == pane) else { return };
         let r = self.content_rect(wid, r);
         let sid = self.client_session(cid);
-        let oy = if self.opt_session(sid, "status-position") == "top" { self.status_lines(sid) } else { 0 };
+        let oy = if self.opt_session_str(sid, "status-position") == "top" { self.status_lines(sid) } else { 0 };
         let row = oy + if oy > 0 { r.y } else { r.bottom().saturating_sub(1) };
         if m.kind != keys::MouseKind::Down || m.button != 1 || m.y != row || m.x < r.x || m.x >= r.right() {
             return;

@@ -2089,43 +2089,55 @@ impl Server {
 
     // ---- options -----------------------------------------------------------
 
+    // The *_str lookups borrow the value; the others copy it (or parse it, which needs no
+    // copy).
+    pub fn opt_server_str(&self, name: &str) -> &str {
+        self.opts_server.get(name).unwrap_or("")
+    }
     pub fn opt_server(&self, name: &str) -> String {
-        self.opts_server.get(name).unwrap_or("").to_string()
+        self.opt_server_str(name).to_string()
     }
     pub fn opt_server_num(&self, name: &str) -> i64 {
         self.opts_server.get(name).and_then(|v| v.parse().ok()).unwrap_or(0)
     }
-    pub fn opt_session(&self, sid: Option<SessId>, name: &str) -> String {
+    pub fn opt_session_str(&self, sid: Option<SessId>, name: &str) -> &str {
         sid.and_then(|s| self.sessions.get(&s))
             .and_then(|s| s.options.lookup(name))
             .or_else(|| self.opts_session.get(name))
             .unwrap_or("")
-            .to_string()
+    }
+    pub fn opt_session(&self, sid: Option<SessId>, name: &str) -> String {
+        self.opt_session_str(sid, name).to_string()
     }
     pub fn opt_session_num(&self, sid: Option<SessId>, name: &str) -> i64 {
-        self.opt_session(sid, name).parse().unwrap_or(0)
+        self.opt_session_str(sid, name).parse().unwrap_or(0)
     }
     pub fn opt_session_on(&self, sid: Option<SessId>, name: &str) -> bool {
-        options::is_on(&self.opt_session(sid, name))
+        options::is_on(self.opt_session_str(sid, name))
     }
-    pub fn opt_window(&self, wid: Option<WinId>, name: &str) -> String {
+    pub fn opt_window_str(&self, wid: Option<WinId>, name: &str) -> &str {
         wid.and_then(|w| self.windows.get(&w))
             .and_then(|w| w.options.lookup(name))
             .or_else(|| self.opts_window.get(name))
             .unwrap_or("")
-            .to_string()
+    }
+    pub fn opt_window(&self, wid: Option<WinId>, name: &str) -> String {
+        self.opt_window_str(wid, name).to_string()
     }
     pub fn opt_window_num(&self, wid: Option<WinId>, name: &str) -> i64 {
-        self.opt_window(wid, name).parse().unwrap_or(0)
+        self.opt_window_str(wid, name).parse().unwrap_or(0)
     }
     pub fn opt_window_on(&self, wid: Option<WinId>, name: &str) -> bool {
-        options::is_on(&self.opt_window(wid, name))
+        options::is_on(self.opt_window_str(wid, name))
+    }
+    pub fn opt_pane_str(&self, pid: PaneId, name: &str) -> &str {
+        if let Some(v) = self.panes.get(&pid).and_then(|p| p.options.lookup(name)) {
+            return v;
+        }
+        self.opt_window_str(self.window_of(pid), name)
     }
     pub fn opt_pane(&self, pid: PaneId, name: &str) -> String {
-        if let Some(v) = self.panes.get(&pid).and_then(|p| p.options.lookup(name)) {
-            return v.to_string();
-        }
-        self.opt_window(self.window_of(pid), name)
+        self.opt_pane_str(pid, name).to_string()
     }
 
     // ---- lookup helpers --------------------------------------------------------
@@ -2590,7 +2602,7 @@ impl Server {
                     return;
                 }
                 let cmds = if argv.is_empty() {
-                    match self.parse_string(&self.opt_server("default-client-command")) {
+                    match self.parse_string(self.opt_server_str("default-client-command")) {
                         Ok(cmds) => cmds,
                         Err(e) => { if let Some(c) = self.clients.get(&cid) { c.send(S_REPLY, &encode_reply(1, &e)); } return; }
                     }
@@ -2682,17 +2694,18 @@ impl Server {
             self.echo.output(id);
         }
         self.control_output(id, data);
-        let scroll_on_clear = options::is_on(&self.opt_pane(id, "scroll-on-clear"));
-        let alternate = options::is_on(&self.opt_pane(id, "alternate-screen"));
+        let scroll_on_clear = options::is_on(self.opt_pane_str(id, "scroll-on-clear"));
+        let alternate = options::is_on(self.opt_pane_str(id, "alternate-screen"));
         let widths = features::codepoint_widths(&self.opts_server.array_items("codepoint-widths").into_iter().map(|(_, v)| v).collect::<Vec<_>>());
-        let variation_wide = options::is_on(&self.opt_server("variation-selector-always-wide"));
+        let variation_wide = options::is_on(self.opt_server_str("variation-selector-always-wide"));
         let input_limit = self.opt_server_num("input-buffer-size") as usize;
-        let ext_option = ext_keys_option(&self.opt_server("extended-keys"));
+        let ext_option = ext_keys_option(self.opt_server_str("extended-keys"));
         let colours = self.pane_colours(id);
-        let allow_title = options::is_on(&self.opt_pane(id, "allow-set-title"));
+        let allow_title = options::is_on(self.opt_pane_str(id, "allow-set-title"));
         // the DECSCUSR number of the cursor-style choice
+        let cursor_option = self.opt_pane_str(id, "cursor-style");
         let cursor_style = ["default", "blinking-block", "block", "blinking-underline", "underline", "blinking-bar", "bar"]
-            .iter().position(|v| *v == self.opt_pane(id, "cursor-style")).unwrap_or(0) as u16;
+            .iter().position(|v| *v == cursor_option).unwrap_or(0) as u16;
         let p = self.panes.get_mut(&id).unwrap();
         p.parser.callbacks_mut().ext_option = ext_option;
         p.parser.callbacks_mut().cursor_style_opt = cursor_style;
@@ -2744,12 +2757,12 @@ impl Server {
         }
         p.send(replies);
         let clip_set = self.pane_input_requests(id, queries, sets, passthrough);
-        if let Some(t) = title.filter(|_| options::is_on(&self.opt_pane(id, "allow-set-title"))) {
+        if let Some(t) = title.filter(|_| options::is_on(self.opt_pane_str(id, "allow-set-title"))) {
             self.panes.get_mut(&id).unwrap().title = t;
         }
         // allow-rename covers only ESC k (input_exit_rename); an empty name goes back to
         // automatic-rename's inherited value, or to an empty name when that is off
-        if let Some(n) = rename.filter(|_| options::is_on(&self.opt_pane(id, "allow-rename"))) {
+        if let Some(n) = rename.filter(|_| options::is_on(self.opt_pane_str(id, "allow-rename"))) {
             if let Some(wid) = self.window_of(id) {
                 *self.ev.renamed.entry(wid).or_default() += 1;
                 if n.is_empty() {
@@ -2772,7 +2785,7 @@ impl Server {
             }
             return;
         };
-        if was_alternate != self.panes[&id].screen().alternate_screen() && self.opt_window(Some(wid), "pane-scrollbars") == "on" {
+        if was_alternate != self.panes[&id].screen().alternate_screen() && self.opt_window_str(Some(wid), "pane-scrollbars") == "on" {
             self.apply_layout(wid);
         }
         if let Some(w) = self.windows.get_mut(&wid) {
@@ -2845,7 +2858,7 @@ impl Server {
                 *s.alerts.entry(idx).or_insert(0) |= flag;
                 self.mark_session_dirty(sid);
             }
-            let applies = match self.opt_session(Some(sid), opt).as_str() {
+            let applies = match self.opt_session_str(Some(sid), opt) {
                 "any" => true,
                 "current" => current,
                 "other" => !current,
@@ -3066,7 +3079,7 @@ impl Server {
         while lines.len() < h as usize {
             lines.push(Line { cells: vec![crate::cells::Cell::default(); w as usize], wrapped: false, ..Default::default() });
         }
-        let vi = self.opt_window(self.window_of(pane), "mode-keys") == "vi";
+        let vi = self.opt_window_str(self.window_of(pane), "mode-keys") == "vi";
         let mut cm = CopyMode::new(lines, w, h, (0, 0), vi);
         cm.set_view_mode();
         // Start at the top of the output.
@@ -3649,7 +3662,7 @@ impl Server {
                 output,
                 parser: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), history, {
                     // screen_reinit: a new screen starts in mode 1 with extended-keys always
-                    let ext_option = ext_keys_option(&self.opt_server("extended-keys"));
+                    let ext_option = ext_keys_option(self.opt_server_str("extended-keys"));
                     PaneCb { ext_option, ext_keys: (ext_option == 2) as u8, ..PaneCb::default() }
                 }),
                 input: itx,
@@ -3970,7 +3983,7 @@ impl Server {
                 continue;
             }
             let count = group.map(|g| self.sessions.values().filter(|s| s.group == Some(g)).count());
-            let destroy = match self.opt_session(Some(sid), "destroy-unattached").as_str() {
+            let destroy = match self.opt_session_str(Some(sid), "destroy-unattached") {
                 "on" => true,
                 "keep-last" => count.is_some_and(|n| n > 1),
                 "keep-group" => count != Some(1),
@@ -3989,7 +4002,7 @@ impl Server {
     /// attach_client; `update_env` false (attach-session/switch-client -E) skips
     /// update-environment.
     pub fn attach_client_env(&mut self, cid: ClientId, sid: SessId, update_env: bool) {
-        let clear = options::is_on(&self.opt_server("clear-on-attach"));
+        let clear = options::is_on(self.opt_server_str("clear-on-attach"));
         // server_client_set_key_table(c, NULL): the session's key-table
         let default_table = self.default_key_table(sid);
         let Some(c) = self.clients.get_mut(&cid) else { return };
@@ -4113,7 +4126,7 @@ impl Server {
 
     /// Status lines a session shows.
     pub fn status_lines(&self, sid: Option<SessId>) -> u16 {
-        match self.opt_session(sid, "status").as_str() {
+        match self.opt_session_str(sid, "status") {
             "off" => 0,
             "on" => 1,
             n => n.parse().unwrap_or(1),
@@ -4151,11 +4164,11 @@ impl Server {
     /// scrollbar.
     pub fn pane_content_rect(&self, wid: WinId, id: PaneId, r: Rect) -> Rect {
         let mut cr = self.scrollbar_area(wid, r);
-        if self.opt_window(Some(wid), "pane-scrollbars") == "on" {
+        if self.opt_window_str(Some(wid), "pane-scrollbars") == "on" {
             if let Some(sb) = self.scrollbar(wid, id, cr) {
                 let width = sb.width.saturating_add(sb.pad).min(cr.w.saturating_sub(1));
                 cr.w -= width;
-                if self.opt_window(Some(wid), "pane-scrollbars-position") == "left" { cr.x += width; }
+                if self.opt_window_str(Some(wid), "pane-scrollbars-position") == "left" { cr.x += width; }
             }
         }
         cr
@@ -4311,7 +4324,7 @@ impl Server {
     fn recalculate_window_size(&mut self, wid: WinId, clients: &[(ClientId, SessId, (u16, u16))], now: bool) {
         let Some(size) = self.window_client_size(wid, clients) else { return };
         let size = (size.0.clamp(1, MAX_SIZE), size.1.clamp(1, MAX_SIZE));
-        let manual = self.opt_window(Some(wid), "window-size") == "manual";
+        let manual = self.opt_window_str(Some(wid), "window-size") == "manual";
         let shown = self.window_shown(wid);
         let Some(w) = self.windows.get_mut(&wid) else { return };
         // unchanged: the size it waits for, else its own

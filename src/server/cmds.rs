@@ -1596,7 +1596,7 @@ impl Server {
     /// name without its directory and extension.
     fn window_name_for(&self, cmd: &[String], sid: Option<SessId>) -> String {
         if cfg!(unix) {
-            return default_window_name(cmd, &self.opt_session(sid, "default-command"), &self.shell_of(sid));
+            return default_window_name(cmd, self.opt_session_str(sid, "default-command"), &self.shell_of(sid));
         }
         match cmd.first() {
             Some(c) if cmd.len() == 1 => procinfo::program_name(c.split_whitespace().next().unwrap_or(c)),
@@ -1853,15 +1853,15 @@ impl Server {
         let lines = src.snapshot();
         let (cy, cx) = src.screen().cursor_position();
         let wid = self.window_of(pane);
-        let vi = self.opt_window(wid, "mode-keys") == "vi";
+        let vi = self.opt_window_str(wid, "mode-keys") == "vi";
         let sid = self.session_of_pane(pane).map(|x| x.0);
         // window_copy_clone_screen: trimmed and rewrapped for another pane
         let mut cm = CopyMode::clone_from(lines, src.size, (cy, cx), size, vi, source != pane);
         cm.set_wrap_search(self.opt_window_on(wid, "wrap-search"));
-        cm.set_word_separators(&self.opt_session(sid, "word-separators"));
+        cm.set_word_separators(self.opt_session_str(sid, "word-separators"));
         cm.from_other = source != pane;
         cm.set_pane_search(&p.track.search);
-        cm.set_line_number_option(crate::copymode::LineNumbers::parse(&self.opt_window(wid, "copy-mode-line-numbers")));
+        cm.set_line_number_option(crate::copymode::LineNumbers::parse(self.opt_window_str(wid, "copy-mode-line-numbers")));
         if let Some(p) = self.panes.get_mut(&pane) {
             p.track.unseen_changes = false;
         }
@@ -3112,7 +3112,7 @@ impl Server {
                     self.mark_window_dirty(wid);
                 }
                 if o.has('g') {
-                    ctx.out.push_str(&self.opt_pane(pane, "window-style"));
+                    ctx.out.push_str(self.opt_pane_str(pane, "window-style"));
                     ctx.out.push('\n');
                     return Ok(Flow::Next);
                 }
@@ -3427,7 +3427,7 @@ impl Server {
                 let wname = name.clone().unwrap_or_else(|| match self.panes.get(&pane).map(|p| &p.track.argv) {
                     Some(argv) if argv.iter().any(|a| !a.is_empty()) => self.window_name_for(argv, Some(ssid)),
                     Some(_) if cfg!(unix) => parse_window_name(&self.shell_of(Some(ssid))),
-                    Some(_) => procinfo::program_name(&self.opt_session(Some(ssid), "default-shell")),
+                    Some(_) => procinfo::program_name(self.opt_session_str(Some(ssid), "default-shell")),
                     None => String::new(),
                 });
                 let nwid = self.new_window_obj(wname, pane, sx, sy);

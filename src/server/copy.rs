@@ -59,14 +59,14 @@ impl Server {
 
     /// The copy-mode-line-numbers option for a pane's window.
     fn copy_line_numbers_option(&self, pane: PaneId) -> LineNumbers {
-        LineNumbers::parse(&self.opt_window(self.window_of(pane), "copy-mode-line-numbers"))
+        LineNumbers::parse(self.opt_window_str(self.window_of(pane), "copy-mode-line-numbers"))
     }
 
     /// Options copy mode reads as it runs (tmux looks them up each time).
     pub(super) fn copy_sync_options(&mut self, pane: PaneId) {
         let ln = self.copy_line_numbers_option(pane);
-        let wrap = self.opt_window(self.window_of(pane), "wrap-search") == "on";
-        let vi = self.opt_window(self.window_of(pane), "mode-keys") == "vi";
+        let wrap = self.opt_window_str(self.window_of(pane), "wrap-search") == "on";
+        let vi = self.opt_window_str(self.window_of(pane), "mode-keys") == "vi";
         let sid = self.session_of_pane(pane).map(|s| s.0);
         let separators = self.opt_session(sid, "word-separators");
         if let Some(PaneMode::Copy(cm)) = self.panes.get_mut(&pane).and_then(|p| p.mode.as_mut()) {
@@ -92,7 +92,7 @@ impl Server {
         let canonical = keys::parse_key_name(name).map(|k| keys::key_name(&k));
         let name = canonical.as_deref().unwrap_or(name);
         self.copy_sync_options(pane);
-        let vi = self.opt_window(self.window_of(pane), "mode-keys") == "vi";
+        let vi = self.opt_window_str(self.window_of(pane), "mode-keys") == "vi";
         let table = if vi { "copy-mode-vi" } else { "copy-mode" };
         // the numeric prompt takes digits; any other key closes it and is looked up in the
         // table with the count as the prefix (PROMPT_NUMERIC returns PROMPT_KEY_NOT_HANDLED)
@@ -309,7 +309,7 @@ impl Server {
     /// on the pane with no selection parameter (OSC 52 ;;), so the terminals of the attached clients showing its window get the
     /// OSC 52 (Ms), whichever client (or command) did the copy.
     fn copy_to_clipboard(&mut self, pane: PaneId, text: &str) {
-        if text.is_empty() || self.opt_server("set-clipboard") == "off" {
+        if text.is_empty() || self.opt_server_str("set-clipboard") == "off" {
             return;
         }
         let Some(wid) = self.window_of(pane) else { return };
@@ -408,13 +408,13 @@ impl Server {
         let wid = self.window_of(pane);
         let style = |name: &str| {
             let ctx = vars::VarCtx { srv: self, t, client: cid, extra: HashMap::new() };
-            format::parse_style_with(&self.opt_window(wid, name), Style::default(), Some(&ctx)).map(|p| p.style).unwrap_or_default()
+            format::parse_style_with(self.opt_window_str(wid, name), Style::default(), Some(&ctx)).map(|p| p.style).unwrap_or_default()
         };
-        let current_line = (self.opt_window(wid, "copy-mode-current-line-style") != "default").then(|| style("copy-mode-current-line-style"));
+        let current_line = (self.opt_window_str(wid, "copy-mode-current-line-style") != "default").then(|| style("copy-mode-current-line-style"));
         let show = matches!(self.panes.get(&pane).and_then(|p| p.mode.as_ref()), Some(PaneMode::Copy(cm)) if cm.position_shown());
-        let position_text = if show { Some(self.expand(t, cid, &self.opt_pane(pane, "copy-mode-position-format"))) } else { None };
+        let position_text = if show { Some(self.expand(t, cid, self.opt_pane_str(pane, "copy-mode-position-format"))) } else { None };
         // noattr is not kept in a Style: look for it in the expanded option
-        let noattr = self.expand(t, cid, &self.opt_window(wid, "copy-mode-selection-style")).split([',', ' ']).any(|a| a.trim() == "noattr");
+        let noattr = self.expand(t, cid, self.opt_window_str(wid, "copy-mode-selection-style")).split([',', ' ']).any(|a| a.trim() == "noattr");
         RenderStyle {
             selection: style("copy-mode-selection-style"),
             selection_noattr: noattr,

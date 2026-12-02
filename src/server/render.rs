@@ -1087,7 +1087,7 @@ impl Server {
     /// border line in `width` cells; None cells keep the border. The ranges are what a click
     /// on the line hits (window_pane_status_get_range).
     pub fn pane_status_line(&self, id: PaneId, width: usize, base: Style, cid: Option<ClientId>) -> (Vec<Option<Cell>>, Vec<Option<format::Range>>) {
-        let text = self.expand_for_pane(id, &self.opt_pane(id, "pane-border-format"));
+        let text = self.expand_for_pane(id, self.opt_pane_str(id, "pane-border-format"));
         let ctx = vars::VarCtx { srv: self, t: self.target_for_pane(id), client: cid, extra: HashMap::new() };
         format::draw_line(&format::spans_with(&text, base, Some(&ctx)), width, base)
     }
@@ -1175,11 +1175,11 @@ impl Server {
 
     fn status_style(&self, sid: SessId, cid: ClientId) -> Style {
         let cur = self.session_target(sid);
-        let mut base = self.style_option(&self.opt_session(Some(sid), "status-style"), Style::default(), cur, Some(cid)).unwrap_or_default();
-        if let Some(c) = format::parse_color(&self.opt_session(Some(sid), "status-fg")).filter(|c| *c != Color::Default) {
+        let mut base = self.style_option(self.opt_session_str(Some(sid), "status-style"), Style::default(), cur, Some(cid)).unwrap_or_default();
+        if let Some(c) = format::parse_color(self.opt_session_str(Some(sid), "status-fg")).filter(|c| *c != Color::Default) {
             base.fg = c;
         }
-        if let Some(c) = format::parse_color(&self.opt_session(Some(sid), "status-bg")).filter(|c| *c != Color::Default) {
+        if let Some(c) = format::parse_color(self.opt_session_str(Some(sid), "status-bg")).filter(|c| *c != Color::Default) {
             base.bg = c;
         }
         base
@@ -1263,7 +1263,7 @@ impl Server {
         if matches!(p.mode, Some(PaneMode::Clock)) && (w as usize * h as usize) <= 1 << 20 {
             // style_apply of clock-mode-colour: a format, theme colours from the client
             let colour = self.style_option(&format!("fg={}", self.opt_window(Some(wid), "clock-mode-colour")), Style::default(), pane_target, Some(cid)).map_or(Color::Idx(4), |s| s.fg);
-            let text = clock_text(&self.opt_window(Some(wid), "clock-mode-style"), format::now().time());
+            let text = clock_text(self.opt_window_str(Some(wid), "clock-mode-style"), format::now().time());
             let mut pf = Frame::new(w, h);
             let marker = Style { attrs: 0x80, ..Style::default() };
             pf.cells.iter_mut().for_each(|c| c.style = marker);
@@ -1307,7 +1307,7 @@ impl Server {
                     let scr = p.screen();
                     modes.app_cursor = scr.application_cursor();
                     modes.bracketed_paste = scr.bracketed_paste();
-                    modes.cursor_style = merged_cursor_style(scr.cursor_style() as u8, scr.cursor_blinking(), features::cursor_style(&self.opt_pane(id, "cursor-style")));
+                    modes.cursor_style = merged_cursor_style(scr.cursor_style() as u8, scr.cursor_blinking(), features::cursor_style(self.opt_pane_str(id, "cursor-style")));
                     let colour = p.parser.callbacks().osc.cursor_colour.clone().unwrap_or_else(|| self.opt_pane(id, "cursor-colour"));
                     // a colour option, not a format (OPTIONS_TABLE_IS_COLOUR)
                     modes.cursor_colour = format::parse_color(&colour).filter(|c| *c != vt100::Color::Default);
@@ -1329,7 +1329,7 @@ impl Server {
         let is_active = self.windows.get(&wid).is_some_and(|w| w.active == id);
         // each option parsed once, for its style and its dim
         let ctx = vars::VarCtx { srv: self, t: self.target_for_pane(id), client: Some(cid), extra: HashMap::new() };
-        let parsed = |name: &str| format::parse_style_with(&self.opt_pane(id, name), Style::default(), Some(&ctx)).ok();
+        let parsed = |name: &str| format::parse_style_with(self.opt_pane_str(id, name), Style::default(), Some(&ctx)).ok();
         let window = parsed("window-style");
         let active = is_active.then(|| parsed("window-active-style"));
         // Active: active style > pane palette > window style. Inactive: window style > palette.
@@ -1363,7 +1363,7 @@ impl Server {
         if w == 0 || h == 0 {
             return;
         }
-        let top = self.opt_session(Some(sid), "status-position") == "top" && self.status_lines(Some(sid)) > 0;
+        let top = self.opt_session_str(Some(sid), "status-position") == "top" && self.status_lines(Some(sid)) > 0;
         let row = y0 + if top { 0 } else { h as i32 - 1 };
         if row < 0 || row >= clip.1 as i32 {
             return;
@@ -1409,7 +1409,7 @@ impl Server {
         }
         let panes = win.panes();
         let base_index = self.opt_window_num(Some(wid), "pane-base-index").max(0) as usize;
-        let arrows = matches!(self.opt_window(Some(wid), "pane-border-indicators").as_str(), "arrows" | "both");
+        let arrows = matches!(self.opt_window_str(Some(wid), "pane-border-indicators"), "arrows" | "both");
         for &(id, g) in &floats {
             if win.is_floating(win.active) && id == win.active {
                 *cursor = None;
@@ -1417,8 +1417,8 @@ impl Server {
             let t = self.target_for_pane(id);
             let lines = self.pane_lines(wid, id);
             let active = id == win.active;
-            let base = self.style_option(&self.opt_pane(id, "pane-border-style"), Style::default(), t, Some(cid)).unwrap_or_default();
-            let st = if active { self.style_option(&self.opt_pane(id, "pane-active-border-style"), base, t, Some(cid)).unwrap_or(base) } else { base };
+            let base = self.style_option(self.opt_pane_str(id, "pane-border-style"), Style::default(), t, Some(cid)).unwrap_or_default();
+            let st = if active { self.style_option(self.opt_pane_str(id, "pane-active-border-style"), base, t, Some(cid)).unwrap_or(base) } else { base };
             let st = if self.marked == Some(id) { Style { attrs: st.attrs | INVERSE, ..st } } else { st };
             let put = |f: &mut Frame, x: i32, y: i32, text: &str| {
                 let (x, y) = (x - pxi, y - pyi);
@@ -1536,7 +1536,7 @@ impl Server {
         let wid = s.active_window();
         let win = &self.windows[&wid];
         let nstatus = self.status_lines(Some(sid)).min(ch.saturating_sub(1));
-        let top = self.opt_session(Some(sid), "status-position") == "top";
+        let top = self.opt_session_str(Some(sid), "status-position") == "top";
         let oy = if top { nstatus } else { 0 };
         let (rects, _) = self.rects(wid);
         let mut cursor = None;
@@ -1545,7 +1545,7 @@ impl Server {
         let view = self.view_offset(cid);
         let (px, py) = (view.ox, view.oy);
         let (pxi, pyi) = (px as i32, py as i32);
-        let mut modes = Modes { mouse: self.outer_mouse_mode(cid), focus: options::is_on(&self.opt_server("focus-events")), ..Modes::default() };
+        let mut modes = Modes { mouse: self.outer_mouse_mode(cid), focus: options::is_on(self.opt_server_str("focus-events")), ..Modes::default() };
         let area_h = ch.saturating_sub(nstatus);
         // window position to client position, when it is on the client
         let to_client = |x: i32, y: i32| -> Option<(u16, u16)> {
@@ -1555,13 +1555,13 @@ impl Server {
         // the window columns and rows shown, in window coordinates
         let wclip = ((px as u32 + cw as u32).min(win.sx as u32) as u16, (py as u32 + area_h as u32).min(win.sy as u32) as u16);
         // top-floating and bottom-floating show status lines on floating panes only
-        let border_status = match self.opt_window(Some(wid), "pane-border-status").as_str() {
+        let border_status = match self.opt_window_str(Some(wid), "pane-border-status") {
             s @ ("top" | "bottom") => s.to_string(),
             _ => "off".to_string(),
         };
         let active_target = self.target_for_pane(win.active);
-        let active_border = self.style_option(&self.opt_window(Some(wid), "pane-active-border-style"), Style::default(), active_target, Some(cid)).unwrap_or_default();
-        let inactive_border = self.style_option(&self.opt_window(Some(wid), "pane-border-style"), Style::default(), active_target, Some(cid)).unwrap_or_default();
+        let active_border = self.style_option(self.opt_window_str(Some(wid), "pane-active-border-style"), Style::default(), active_target, Some(cid)).unwrap_or_default();
+        let inactive_border = self.style_option(self.opt_window_str(Some(wid), "pane-border-style"), Style::default(), active_target, Some(cid)).unwrap_or_default();
         let indicators = self.opt_window(Some(wid), "pane-border-indicators");
         let lines_kind = self.opt_window(Some(wid), "pane-border-lines");
         let bset = BORDER_SETS.iter().find(|(n, _)| *n == lines_kind).map(|(_, s)| *s).unwrap_or(BORDER_SETS[0].1);
@@ -1872,7 +1872,7 @@ impl Server {
 
         // the window menu, above the panes (redraw_mark_menu)
         if let Some(m) = self.menus.get(&wid).filter(|_| c.overlay.is_none()) {
-            let ost = |name: &str, base: Style| self.style_option(&self.opt_window(Some(wid), name), base, active_target, Some(cid)).unwrap_or(base);
+            let ost = |name: &str, base: Style| self.style_option(self.opt_window_str(Some(wid), name), base, active_target, Some(cid)).unwrap_or(base);
             // menu_reapply_styles: each from the default cell (style_apply)
             let st = ost("menu-style", Style::default());
             let bst = ost("menu-border-style", Style::default());
@@ -1930,20 +1930,20 @@ impl Server {
         let my = if nstatus > 0 { (if top { 0 } else { ch - nstatus }) + message_line.min(nstatus - 1) } else if top { 0 } else { ch - 1 };
         // a message is drawn over a prompt (screen_redraw_screen)
         if let Some(pr) = c.prompt.as_ref().filter(|_| c.message.is_none()) {
-            let style_text = self.expand_time(active_target, Some(cid), &self.opt_session(Some(sid), "message-style"));
+            let style_text = self.expand_time(active_target, Some(cid), self.opt_session_str(Some(sid), "message-style"));
             let (ax, aw) = message_area(cw, &style_text);
             let x = self.draw_prompt(&mut f, cid, pr, ax, aw, my);
             cursor = Some((x.min(cw - 1), my));
             self.prompt_cursor(&mut modes, sid, pr);
         } else if let Some((msg, _)) = &c.message {
-            let style_text = self.expand_time(active_target, Some(cid), &self.opt_session(Some(sid), "message-style"));
+            let style_text = self.expand_time(active_target, Some(cid), self.opt_session_str(Some(sid), "message-style"));
             let (ax, aw) = message_area(cw, &style_text);
             // status_message_escape: a text message's # are drawn as they are
             let msg = if c.message_ignore_styles { msg.replace('#', "##") } else { msg.clone() };
             let extra = HashMap::from([("message".to_string(), msg), ("command_prompt".to_string(), "0".to_string())]);
             let vars = super::vars::VarCtx { srv: self, t: active_target, client: Some(cid), extra };
             let st = self.style_option(&style_text, Style::default(), active_target, Some(cid)).unwrap_or_default();
-            let expanded = format::expand_time(&self.opt_session(Some(sid), "message-format"), &vars);
+            let expanded = format::expand_time(self.opt_session_str(Some(sid), "message-format"), &vars);
             let mut area = Frame::new(aw, 1);
             area.put_cells(0, 0, &f.cells[(my as usize * cw as usize + ax as usize)..(my as usize * cw as usize + ax as usize + aw as usize)]);
             message_cells(&mut area, 0, &expanded, st);
@@ -1955,8 +1955,8 @@ impl Server {
         if let Some(ov) = c.overlay.as_ref() {
             match ov {
                 Overlay::Popup(pp) => {
-                    let st = self.style_option(&self.opt_window(Some(wid), "popup-style"), Style::default(), active_target, Some(cid)).unwrap_or_default();
-                    let bst = self.style_option(&self.opt_window(Some(wid), "popup-border-style"), Style::default(), active_target, Some(cid)).unwrap_or_default();
+                    let st = self.style_option(self.opt_window_str(Some(wid), "popup-style"), Style::default(), active_target, Some(cid)).unwrap_or_default();
+                    let bst = self.style_option(self.opt_window_str(Some(wid), "popup-border-style"), Style::default(), active_target, Some(cid)).unwrap_or_default();
                     // display-popup -s -S -b; popup_reapply_styles drops the attributes
                     let given = |v: &Option<String>, base: Style| Style { attrs: 0, ..self.flag_style(v.as_deref(), base, active_target, cid) };
                     let (st, bst) = (given(&pp.look.style, st), given(&pp.look.border_style, bst));
@@ -2074,8 +2074,8 @@ impl Server {
     /// prompt-cursor-colour (the prompt-command-* ones in vi command mode).
     fn prompt_cursor(&self, modes: &mut Modes, sid: SessId, pr: &Prompt) {
         let prefix = if pr.vi_command { "prompt-command-cursor" } else { "prompt-cursor" };
-        modes.cursor_style = features::cursor_style(&self.opt_session(Some(sid), &format!("{prefix}-style")));
-        modes.cursor_colour = format::parse_color(&self.opt_session(Some(sid), &format!("{prefix}-colour"))).filter(|c| *c != vt100::Color::Default);
+        modes.cursor_style = features::cursor_style(self.opt_session_str(Some(sid), &format!("{prefix}-style")));
+        modes.cursor_colour = format::parse_color(self.opt_session_str(Some(sid), &format!("{prefix}-colour"))).filter(|c| *c != vt100::Color::Default);
     }
 
     /// The status line row of the client's prompt and messages
@@ -2085,7 +2085,7 @@ impl Server {
         let sid = c.session?;
         let ch = c.size.1.max(1);
         let nstatus = self.status_lines(Some(sid)).min(ch.saturating_sub(1));
-        let top = self.opt_session(Some(sid), "status-position") == "top";
+        let top = self.opt_session_str(Some(sid), "status-position") == "top";
         let line = self.opt_session_num(Some(sid), "message-line").max(0) as u16;
         Some(if nstatus > 0 { (if top { 0 } else { ch - nstatus }) + line.min(nstatus - 1) } else if top { 0 } else { ch - 1 })
     }
@@ -2113,10 +2113,10 @@ impl Server {
         let mut vars = super::vars::VarCtx { srv: self, t, client: Some(cid), extra };
         let label = format::expand_time(&pr.label, &vars);
         vars.extra.insert("message".to_string(), label);
-        let effective = format::expand_time(&self.opt_session(sid, if pr.vi_command { "message-command-style" } else { "message-style" }), &vars);
+        let effective = format::expand_time(self.opt_session_str(sid, if pr.vi_command { "message-command-style" } else { "message-style" }), &vars);
         let style = self.style_option(&effective, Style::default(), t, Some(cid)).unwrap_or_default();
         let (fill, align) = style_fill_align(&effective);
-        let expanded = format::expand_time(&self.opt_session(sid, "message-format"), &vars);
+        let expanded = format::expand_time(self.opt_session_str(sid, "message-format"), &vars);
         let spans = format::spans(&expanded, style);
         let mut l = PromptLayout { spans, style, fill, ..PromptLayout::default() };
         if aw == 0 {
@@ -2213,7 +2213,7 @@ impl Server {
                 let s = &self.sessions[&sid];
                 let wid = s.active_window();
                 let t = Target { sid: Some(sid), idx: Some(s.active), wid: Some(wid), pane: Some(self.windows[&wid].active) };
-                let title = self.expand_time(t, Some(cid), &self.opt_session(Some(sid), "set-titles-string"));
+                let title = self.expand_time(t, Some(cid), self.opt_session_str(Some(sid), "set-titles-string"));
                 if self.clients[&cid].title != title {
                     title_update = Some(title);
                 }

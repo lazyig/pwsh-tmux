@@ -634,14 +634,14 @@ impl Server {
     /// parsed without a client so theme colours stay unresolved.
     pub(super) fn pane_style_colours(&self, pane: PaneId) -> (StyleColour, StyleColour) {
         let ctx = VarCtx { srv: self, t: self.target_for_pane(pane), client: None, extra: HashMap::new() };
-        let (mut fg, mut bg) = style_colours(&self.opt_pane(pane, "window-style"), &ctx);
+        let (mut fg, mut bg) = style_colours(self.opt_pane_str(pane, "window-style"), &ctx);
         if self.window_of(pane).is_some_and(|w| self.windows[&w].active == pane) {
             if let Some(p) = self.panes.get(&pane) {
                 let own = &p.parser.callbacks().colours;
                 if let Some(c) = own.fg { fg = StyleColour::Colour(c); }
                 if let Some(c) = own.bg { bg = StyleColour::Colour(c); }
             }
-            let (afg, abg) = style_colours(&self.opt_pane(pane, "window-active-style"), &ctx);
+            let (afg, abg) = style_colours(self.opt_pane_str(pane, "window-active-style"), &ctx);
             if afg != StyleColour::Default { fg = afg; }
             if abg != StyleColour::Default { bg = abg; }
         }
@@ -667,9 +667,9 @@ impl Server {
         };
         if self.panes.contains_key(&pane) {
             let ctx = VarCtx { srv: self, t: self.target_for_pane(pane), client: None, extra: HashMap::new() };
-            (terminal.style_fg, terminal.style_bg) = style_colours(&self.opt_pane(pane, "window-style"), &ctx);
+            (terminal.style_fg, terminal.style_bg) = style_colours(self.opt_pane_str(pane, "window-style"), &ctx);
             if self.window_of(pane).is_some_and(|w| self.windows[&w].active == pane) {
-                terminal.active_style = Some(style_colours(&self.opt_pane(pane, "window-active-style"), &ctx));
+                terminal.active_style = Some(style_colours(self.opt_pane_str(pane, "window-active-style"), &ctx));
             }
         }
         if let Some(p) = self.panes.get(&pane) {

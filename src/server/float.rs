@@ -226,7 +226,7 @@ impl Server {
         if self.panes.get(&pane).is_none_or(|p| p.dead.is_none()) {
             return false;
         }
-        if !matches!(self.opt_pane(pane, "remain-on-exit").as_str(), "key" | "failed-key") {
+        if !matches!(self.opt_pane_str(pane, "remain-on-exit"), "key" | "failed-key") {
             return false;
         }
         if let Some(p) = self.panes.get_mut(&pane) {
@@ -867,7 +867,7 @@ impl Server {
             return err("can't float a pane while window is zoomed");
         }
         let base = w.float_saved.get(&pane).copied();
-        let lines_none = self.opt_window(Some(wid), "pane-border-lines") == "none";
+        let lines_none = self.opt_window_str(Some(wid), "pane-border-lines") == "none";
         let g = self.float_geometry(wid, o, lines_none, base, t).map_err(|e| format!("failed to float pane: {e}"))?;
         let area = self.window_area(wid);
         let w = self.windows.get_mut(&wid).unwrap();
@@ -1043,7 +1043,7 @@ impl Server {
             // tmux counts a window pane status line next to the pane (window_get_pane_status:
             // only top and bottom, not the -floating values)
             let g = self.windows[&wid].layout.geom(pane).unwrap_or_default();
-            match self.opt_window(Some(wid), "pane-border-status").as_str() {
+            match self.opt_window_str(Some(wid), "pane-border-status") {
                 "top" if g.y == 1 => y += 1,
                 "bottom" if g.y + g.h as i32 == wsy as i32 - 1 => y += 1,
                 _ => {}

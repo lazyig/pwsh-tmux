@@ -1489,7 +1489,7 @@ impl Server {
         p.set("old_window", self.val_window(old.1)).int("old_window_index", old.0 as i64);
         // session_set_current updates the old and new windows' focus first, if
         // focus-events is on
-        if options::is_on(&self.opt_server("focus-events")) {
+        if options::is_on(self.opt_server_str("focus-events")) {
             self.update_window_focus(old.1);
             self.update_window_focus(now.1);
         }
@@ -1763,7 +1763,7 @@ impl Server {
         }
         // window_set_active_pane updates the old and new panes' focus before
         // window-pane-changed, if focus-events is on
-        let focus_events = options::is_on(&self.opt_server("focus-events"));
+        let focus_events = options::is_on(self.opt_server_str("focus-events"));
         for (wid, old, now) in &changed {
             if old.active != now.active && self.windows.get(wid).is_some_and(|w| w.active == now.active) {
                 if focus_events {
@@ -1981,7 +1981,7 @@ impl Server {
         if let Some(seen) = self.ev.seen.windows.get_mut(&wid) {
             seen.active = active;
         }
-        if options::is_on(&self.opt_server("focus-events")) {
+        if options::is_on(self.opt_server_str("focus-events")) {
             self.update_pane_focus(&[old, active]);
         }
         let mut p = Payload { target: self.target_for_pane(active), ..Payload::default() };
@@ -2116,7 +2116,7 @@ impl Server {
         let Some((_, wid)) = self.client_session(cid).and_then(|s| self.session_window(s)) else { return };
         if self.ev.latest.insert(wid, cid) != Some(cid) {
             // server_client_update_latest: a latest-sized window follows its new latest client
-            if self.opt_window(Some(wid), "window-size") == "latest" {
+            if self.opt_window_str(Some(wid), "window-size") == "latest" {
                 let clients = self.sizing_clients();
                 self.recalculate_window_size(wid, &clients, false);
             }

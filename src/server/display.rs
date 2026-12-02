@@ -30,7 +30,7 @@ impl Server {
     /// The rows beside which a pane's scrollbar is drawn: its layout cell less a
     /// pane status line.
     pub fn scrollbar_area(&self, wid: WinId, r: Rect) -> Rect {
-        match self.opt_window(Some(wid), "pane-border-status").as_str() {
+        match self.opt_window_str(Some(wid), "pane-border-status") {
             "top" if r.y == 0 && r.h > 1 => Rect { y: r.y + 1, h: r.h - 1, ..r },
             "bottom" if self.windows.get(&wid).is_some_and(|w| r.bottom() == w.sy) && r.h > 1 => Rect { h: r.h - 1, ..r },
             _ => r,
@@ -55,7 +55,7 @@ impl Server {
     /// The content of a floating pane with geometry `g`: less a reserved scrollbar
     /// (window_pane_scrollbar_reserve), as for a tiled pane.
     pub fn float_content(&self, wid: WinId, pane: PaneId, mut g: crate::layout::FGeom) -> crate::layout::FGeom {
-        if self.opt_window(Some(wid), "pane-scrollbars") == "on" {
+        if self.opt_window_str(Some(wid), "pane-scrollbars") == "on" {
             if let Some(sb) = self.float_scrollbar(wid, pane, g) {
                 let width = sb.width.saturating_add(sb.pad).min(g.w.saturating_sub(1));
                 g.w -= width;
@@ -83,11 +83,11 @@ impl Server {
         if option == "off" || (option == "modal" && !copying) || p.screen().alternate_screen() || r.w < 2 || r.h == 0 {
             return None;
         }
-        let text = self.expand_for_pane(pane, &scrollbar_style_text(&self.opt_pane(pane, "pane-scrollbars-style")));
+        let text = self.expand_for_pane(pane, &scrollbar_style_text(self.opt_pane_str(pane, "pane-scrollbars-style")));
         let number = |name: &str, default: u16| text.split(',').filter_map(|s| s.trim().strip_prefix(name).and_then(|v| v.parse::<u16>().ok())).last().unwrap_or(default);
         let width = number("width=", 1).max(1).min(r.w.saturating_sub(1));
         let pad = number("pad=", 0).min(r.w.saturating_sub(1) - width);
-        let left = self.opt_window(Some(wid), "pane-scrollbars-position") == "left";
+        let left = self.opt_window_str(Some(wid), "pane-scrollbars-position") == "left";
         let x = rx + if left { 0 } else { r.right().saturating_sub(width) as i32 };
         let (history, offset) = match &p.mode {
             Some(PaneMode::Copy(cm)) => (cm.hsize_lines(), cm.scroll_offset()),
@@ -99,7 +99,7 @@ impl Server {
         let slider_h = ((r.h as usize * r.h as usize / total.max(1)) as u16).max(1);
         let slider_y = (((r.h as usize + 1) * history.saturating_sub(offset) / total.max(1)) as u16).min(r.h.saturating_sub(slider_h));
         let style = self.style_option(&text, Style::default(), self.target_for_pane(pane), None).unwrap_or_default();
-        let pst = |name: &str| self.style_option(&self.opt_pane(pane, name), Style::default(), self.target_for_pane(pane), None).unwrap_or_default();
+        let pst = |name: &str| self.style_option(self.opt_pane_str(pane, name), Style::default(), self.target_for_pane(pane), None).unwrap_or_default();
         let active = self.windows.get(&wid).is_some_and(|w| w.active == pane);
         let pad_style = if active && pst("window-active-style") != Style::default() { pst("window-active-style") } else { pst("window-style") };
         Some(Scrollbar { x, y: ry, width, pad, left, height: r.h, slider_y, slider_h, style, pad_style,

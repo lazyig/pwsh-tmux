@@ -130,7 +130,7 @@ impl Server {
         }
         if let Some(sid) = self.client_session(cid) {
             let wid = self.sessions[&sid].active_window();
-            let oy = if self.opt_session(Some(sid), "status-position") == "top" { self.status_lines(Some(sid)) } else { 0 };
+            let oy = if self.opt_session_str(Some(sid), "status-position") == "top" { self.status_lines(Some(sid)) } else { 0 };
             // the position in the window (a bigger window is shown from an offset)
             let view = self.view_offset(cid);
             let (mx, my) = (m.x as u32 + view.ox as u32, m.y as u32 + view.oy as u32);
@@ -338,7 +338,7 @@ impl Server {
         let c = &self.clients[&cid];
         let (_, ch) = c.size;
         let nstatus = self.status_lines(Some(sid)).min(ch.saturating_sub(1));
-        let top = self.opt_session(Some(sid), "status-position") == "top";
+        let top = self.opt_session_str(Some(sid), "status-position") == "top";
         let statusat = (nstatus > 0).then_some(if top { 0 } else { ch - nstatus });
         let mut ctx = MouseCtx { sid: Some(sid), idx: Some(s.active), wid: Some(s.active_window()), statusat, statuslines: nstatus, ..Default::default() };
         if let Some(at) = statusat.filter(|at| y >= *at && y < at + nstatus) {
@@ -428,7 +428,7 @@ impl Server {
         }
         let rects: Vec<(PaneId, Rect)> = self.rects(wid).0.into_iter().map(|(p, r)| (p, self.content_rect(wid, r))).collect();
         // a pane's top status line goes before the bottom border of the pane above it
-        if self.opt_window(Some(wid), "pane-border-status") == "top" {
+        if self.opt_window_str(Some(wid), "pane-border-status") == "top" {
             if let Some((pane, r)) = rects.iter().find(|(_, r)| r.y > 0 && py == r.y - 1 && x >= r.x && x <= r.right()) {
                 ctx.pane = Some(*pane);
                 let wh = self.status_control(clip, wid, *pane, x as i32, py as i32, (r.x as i32, r.y as i32, r.w, r.h)).map_or(Where::Border, Where::Control);
@@ -552,7 +552,7 @@ impl Server {
     pub fn mode_key_table(&self, pane: PaneId) -> Option<String> {
         match self.panes.get(&pane)?.mode {
             Some(PaneMode::Copy(_)) => {
-                let vi = self.opt_window(self.window_of(pane), "mode-keys") == "vi";
+                let vi = self.opt_window_str(self.window_of(pane), "mode-keys") == "vi";
                 Some(if vi { "copy-mode-vi" } else { "copy-mode" }.to_string())
             }
             _ => None,
@@ -597,7 +597,7 @@ impl Server {
         // line, and drops events past the window first
         let ch = self.clients[&cid].size.1;
         let nstatus = self.status_lines(Some(sid)).min(ch.saturating_sub(1));
-        let top = self.opt_session(Some(sid), "status-position") == "top";
+        let top = self.opt_session_str(Some(sid), "status-position") == "top";
         let py = match (nstatus, top) {
             (0, _) => y,
             (n, true) => y.checked_sub(n)?,
@@ -830,7 +830,7 @@ impl Server {
         let (max_x, max_y) = ((wsx - w).max(0), (wsy - h).max(0));
         let sid = c.session;
         let lines = self.status_lines(sid).min(c.size.1.saturating_sub(1)) as i64;
-        let at_top = self.opt_session(sid, "status-position") == "top";
+        let at_top = self.opt_session_str(sid, "status-position") == "top";
         let mut v: HashMap<String, String> = HashMap::new();
         let mut set = |k: &str, n: i64| {
             v.insert(k.to_string(), n.to_string());
@@ -905,7 +905,7 @@ impl Server {
         let lines = self.status_lines(sid).min((sy as u16).saturating_sub(1)) as i64;
         let mut top = 0;
         if lines > 0 {
-            let at_top = self.opt_session(sid, "status-position") == "top";
+            let at_top = self.opt_session_str(sid, "status-position") == "top";
             top = if at_top { lines } else { 0 };
             let found = c.status_ranges.iter().enumerate().find_map(|(line, tags)| {
                 tags.iter().position(|r| matches!(r, Some(Range::Window(i)) if Some(*i) == t.idx)).map(|x| (line as i64, x as i64))
@@ -979,7 +979,7 @@ impl Server {
                 mode = if self.windows[&wid].panes().iter().any(|p| pane_mode(*p) == 1003) { 1003 } else { 0 };
             }
             // focus-follows-mouse and modal/auto-hide scrollbars need movement, overlay or not
-            if self.opt_session_on(Some(sid), "focus-follows-mouse") || matches!(self.opt_window(Some(wid), "pane-scrollbars").as_str(), "auto-hide" | "modal") { mode = 1003; }
+            if self.opt_session_on(Some(sid), "focus-follows-mouse") || matches!(self.opt_window_str(Some(wid), "pane-scrollbars"), "auto-hide" | "modal") { mode = 1003; }
             if mode != 1003 {
                 mode = 1002;
             }
