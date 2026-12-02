@@ -127,6 +127,26 @@ fn readonly_format_never_starts_shell_or_exposes_cached_output() {
 }
 
 #[test]
+fn shell_format_runs_again_after_the_clock_steps_back() {
+    let (srv, events) = fixture();
+    let cmd = "echo CLOCK";
+    let now = super::now_secs();
+    // started within the status-interval: not run again
+    srv.shell_cache.borrow_mut().insert(cmd.into(), ("old".into(), now, false));
+    assert_eq!(srv.expand(Target::default(), None, "#(echo CLOCK)"), "old");
+    assert!(!srv.shell_cache.borrow()[cmd].2);
+    // started "after now" (the clock has gone back since): run again, as tmux runs a
+    // job whose second differs
+    srv.shell_cache.borrow_mut().insert(cmd.into(), ("old".into(), now + 3600, false));
+    assert_eq!(srv.expand(Target::default(), None, "#(echo CLOCK)"), "old");
+    assert!(srv.shell_cache.borrow()[cmd].2);
+    match events.recv_timeout(Duration::from_secs(15)).expect("job output") {
+        Event::FormatShell(_, output) => assert_eq!(output.trim(), "CLOCK"),
+        _ => panic!("unexpected event"),
+    }
+}
+
+#[test]
 fn readonly_cannot_clear_flags_even_if_input_flag_was_lost() {
     let (mut srv, _) = fixture();
     srv.clients.get_mut(&1).unwrap().attached = true;

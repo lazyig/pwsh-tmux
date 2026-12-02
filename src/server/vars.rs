@@ -247,7 +247,9 @@ impl Vars for VarCtx<'_> {
         let interval = srv.opt_session_num(self.t.sid, "status-interval").max(1) as u64;
         let mut cache = srv.shell_cache.borrow_mut();
         let now = super::now_secs();
-        let stale = cache.get(command).is_none_or(|e| !e.2 && now.saturating_sub(e.1) >= interval);
+        // (a clock stepped back makes it stale too, as format_job_get runs it again
+        // whenever the second differs)
+        let stale = cache.get(command).is_none_or(|e| !e.2 && (now < e.1 || now - e.1 >= interval));
         if stale {
             let prev = cache.get(command).map(|e| e.0.clone()).unwrap_or_default();
             cache.insert(command.to_string(), (prev, now, true));
