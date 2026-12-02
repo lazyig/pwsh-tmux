@@ -393,17 +393,11 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
     // client_signal: SIGHUP ends the client, however it came ignored (set up after the
     // server is started, which keeps what it inherited). Shutting the connection ends
     // the read below, which then leaves as tmux does; the server detaches the client
-    // as it goes (tmux: MSG_EXITING).
+    // as it goes (tmux: MSG_EXITING). Declared after `stream`, so dropped before it.
     #[cfg(unix)]
-    let hung_up = {
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (set, stream) = (flag.clone(), stream.clone());
-        term::on_hangup(move || {
-            set.store(true, std::sync::atomic::Ordering::SeqCst);
-            let Stream::UdSocket(socket) = &*stream;
-            let _ = socket.inner().shutdown(std::net::Shutdown::Both);
-        });
-        flag
+    let hangup = {
+        let Stream::UdSocket(socket) = &*stream;
+        term::on_hangup(socket.inner())
     };
     let write_lock = Arc::new(Mutex::new(()));
     let post = {
@@ -664,7 +658,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
             }
             Ok(_) => {}
             #[cfg(unix)]
-            Err(_) if hung_up.load(std::sync::atomic::Ordering::SeqCst) => {
+            Err(_) if hangup.happened() => {
                 // client_signal, then client_main: an attached client leaves with
                 // "[lost tty]" and 1; any other just ends (a control client with its
                 // %exit), with 0
