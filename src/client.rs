@@ -181,8 +181,10 @@ fn connect(autostart: bool, config: Option<&str>) -> Result<Stream, String> {
         Err(_) => {}
     }
     spawn_server(config).map_err(|e| format!("failed to start server: {e}"))?;
-    // Try at once, then back off (1, 2, 4 ... 50 ms) while the server loads its config.
-    // By time: a connect attempt can wait for a busy Windows pipe.
+    // Try at once, then every 1-2 ms while the server loads its config: it listens a
+    // few ms after it starts, and a longer wait (this used to back off to 50 ms) is
+    // added to every command that starts a server. A failed attempt costs a socket and
+    // a connect. By time: a connect attempt can wait for a busy Windows pipe.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut delay = Duration::from_millis(1);
     loop {
@@ -193,7 +195,7 @@ fn connect(autostart: bool, config: Option<&str>) -> Result<Stream, String> {
             return Err("server did not start".into());
         }
         thread::sleep(delay);
-        delay = (delay * 2).min(Duration::from_millis(50));
+        delay = (delay * 2).min(Duration::from_millis(2));
     }
 }
 
