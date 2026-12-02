@@ -211,6 +211,15 @@ fn wait_closed(stream: &Arc<Stream>) {
     let _ = rx.recv_timeout(Duration::from_secs(10));
 }
 
+/// An S_EXIT payload: the message, then (after a NUL) the exit status, which is 0
+/// when it is missing (client_dispatch_exit_message).
+fn split_exit(p: &[u8]) -> (&[u8], i32) {
+    match p.iter().rposition(|b| *b == 0) {
+        Some(i) => (&p[..i], std::str::from_utf8(&p[i + 1..]).ok().and_then(|c| c.parse().ok()).unwrap_or(0)),
+        None => (p, 0),
+    }
+}
+
 fn is_tty() -> bool {
     use std::io::IsTerminal;
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
@@ -318,6 +327,15 @@ mod tests {
     }
 
     #[test]
+    fn exit_payload_carries_the_status_after_the_message() {
+        assert_eq!(split_exit(b"[server exited]\x001"), (&b"[server exited]"[..], 1));
+        assert_eq!(split_exit(b"[exited]\x000"), (&b"[exited]"[..], 0));
+        assert_eq!(split_exit(b"\x003"), (&b""[..], 3));
+        // from a server that sends the message alone
+        assert_eq!(split_exit(b"[detached]"), (&b"[detached]"[..], 0));
+    }
+
+    #[test]
     fn native_windows_console_does_not_inherit_dumb_color_capabilities() {
         assert_eq!(terminal_name("dumb".into(), true), "");
         assert_eq!(terminal_name("xterm-256color".into(), true), "xterm-256color");
@@ -390,10 +408,11 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
     ];
     ident.extend(std::env::vars().map(|(k, v)| format!("{k}={v}")));
     let stream = Arc::new(stream);
-    // client_signal: SIGHUP ends the client, however it came ignored (set up after the
-    // server is started, which keeps what it inherited). Shutting the connection ends
-    // the read below, which then leaves as tmux does; the server detaches the client
-    // as it goes (tmux: MSG_EXITING). Declared after `stream`, so dropped before it.
+    // client_signal: SIGHUP and SIGTERM end the client, however they came ignored (set
+    // up after the server is started, which keeps what it inherited). Shutting the
+    // connection ends the read below, which then leaves as tmux does; the server
+    // detaches the client as it goes (tmux: MSG_EXITING). Declared after `stream`, so
+    // dropped before it.
     #[cfg(unix)]
     let hangup = {
         let Stream::UdSocket(socket) = &*stream;
@@ -583,9 +602,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                     let _ = out.write_all(b"\x1b\\");
                 }
                 let _ = out.flush();
-                // the exit status after the message's NUL (c->retval)
-                let code = p.iter().rposition(|b| *b == 0).and_then(|i| std::str::from_utf8(&p[i + 1..]).ok()?.parse().ok()).unwrap_or(0);
-                std::process::exit(code);
+                std::process::exit(split_exit(&p).1);
             }
             Ok((S_EXEC, p)) => {
                 // detach-client -E: the shell command replaces the client
@@ -609,9 +626,10 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
             Ok((S_EXIT, p)) => {
                 drop(raw.take());
                 restore(&mut out, alternate);
-                println!("{}", String::from_utf8_lossy(&p));
+                let (msg, code) = split_exit(&p);
+                println!("{}", String::from_utf8_lossy(msg));
                 // The input thread is blocked in a terminal read; exit without joining it.
-                std::process::exit(0);
+                std::process::exit(code);
             }
             Ok((S_SUSPEND, _)) => {
                 paused.set(true);
@@ -619,7 +637,9 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 restore(&mut out, alternate);
                 #[cfg(unix)]
                 unsafe {
+                    hangup.set_suspended(true);
                     libc::raise(libc::SIGTSTP);
+                    hangup.set_suspended(false);
                 }
                 raw = term::RawMode::enter().ok();
                 if alternate { let _ = out.write_all(b"\x1b[?1049h"); }
@@ -658,14 +678,19 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
             }
             Ok(_) => {}
             #[cfg(unix)]
-            Err(_) if hangup.happened() => {
+            Err(_) if hangup.ending().is_some() => {
                 // client_signal, then client_main: an attached client leaves with
-                // "[lost tty]" and 1; any other just ends (a control client with its
-                // %exit), with 0
+                // "[lost tty]" (SIGHUP) or "[terminated]" (SIGTERM, with no reason while
+                // it is suspended), and 1; any other just ends (a control client with
+                // its %exit), with 0
                 if attached {
                     drop(raw.take());
                     restore(&mut out, alternate);
-                    let _ = writeln!(out, "[lost tty]");
+                    match hangup.ending() {
+                        Some(term::Ending::LostTty) => { let _ = writeln!(out, "[lost tty]"); }
+                        Some(term::Ending::Terminated) => { let _ = writeln!(out, "[terminated]"); }
+                        _ => {}
+                    }
                     let _ = out.flush();
                     std::process::exit(1);
                 }
@@ -679,13 +704,20 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 std::process::exit(0);
             }
             Err(_) => {
+                // CLIENT_EXIT_LOST_SERVER: the connection ended with no exit message
                 let was_attached = raw.is_some();
                 drop(raw.take());
                 if was_attached {
                     restore(&mut out, alternate);
-                    println!("[lost server]");
+                    println!("[server exited unexpectedly]");
+                } else if g.control > 0 {
+                    let _ = out.write_all(b"%exit server exited unexpectedly\n");
+                    if g.control == 2 {
+                        let _ = out.write_all(b"\x1b\\");
+                    }
+                    let _ = out.flush();
                 } else {
-                    eprintln!("lost server");
+                    eprintln!("server exited unexpectedly");
                 }
                 std::process::exit(1);
             }

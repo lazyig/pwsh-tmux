@@ -357,7 +357,9 @@ fn detach_attach_and_nesting() {
     let ctx = Ctx::new("detach");
     let mut t = start(&ctx, "d");
     t.prefix(b"d");
-    t.wait_exit();
+    // a detached client exits 0 (MSG_DETACH leaves client_exitval alone)
+    let status = t.wait_exit_status();
+    assert_eq!((status.exit_code(), status.signal()), (0, None));
     assert!(t.raw_text().contains("[detached (from session d)]"));
     assert!(!ctx.ok(&["ls"]).contains("attached"));
     // attach again, then a second client with -d detaches the first
@@ -366,19 +368,118 @@ fn detach_attach_and_nesting() {
     assert!(ctx.ok(&["ls"]).contains("(attached)"));
     let b = Term::attach(&ctx, &["attach", "-d", "-t", "d"], 80, 24);
     b.wait_screen("second attached", |s| s.contains("[d]"));
-    a.wait_exit();
+    assert_eq!(a.wait_exit_status().exit_code(), 0);
     assert_eq!(ctx.ok(&["list-clients"]).lines().count(), 1);
     // attaching from inside a pane of this server ($PWSH_TMUX names its pid) is refused
     let label = format!("x,{},0", ctx.fmt("d", "#{pid}"));
     let inner = ctx.command().args(["attach", "-t", "d"]).env("PWSH_TMUX", label).env("PWSH_TMUX_PANE", "%0").output().unwrap();
     assert!(!inner.status.success());
     assert!(String::from_utf8_lossy(&inner.stderr).contains("nested"));
-    // kill-server ends the client
+    // kill-server ends the client: "[server exited]" and 1 (MSG_SHUTDOWN)
     drop(b);
-    let c = Term::attach(&ctx, &["attach"], 80, 24);
+    let mut c = Term::attach(&ctx, &["attach"], 80, 24);
     c.wait_screen("attached", |s| s.contains("[d]"));
     ctx.ok(&["kill-server"]);
-    c.wait_screen("server exited", |_| c.raw_text().contains("[server exited]") || c.raw_text().contains("[exited]"));
+    let status = c.wait_exit_status();
+    c.wait("server exited", || c.raw_text().contains("[server exited]"));
+    assert_eq!((status.exit_code(), status.signal()), (1, None));
+}
+
+/// The client's exit status follows its exit reason as tmux 3.8's does (client.c): a
+/// session that goes ends its clients with "[exited]" and the client's retval, 0 here.
+#[test]
+fn exited_session_ends_the_client_with_0() {
+    let ctx = Ctx::new("exited");
+    let mut t = start(&ctx, "e");
+    ctx.ok(&["kill-session", "-t", "e"]);
+    let status = t.wait_exit_status();
+    t.wait("exited", || t.raw_text().contains("[exited]"));
+    assert_eq!((status.exit_code(), status.signal()), (0, None));
+}
+
+/// SIGTERM (client_signal): an attached client leaves with "[terminated]" and 1 and is
+/// detached; a command client waiting on the server just ends, with 0, and a control
+/// client prints %exit. tmux catches it whatever the client inherited.
+#[cfg(unix)]
+#[test]
+fn sigterm_ends_clients_like_tmux() {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let ctx = Ctx::new("sigterm");
+    ctx.ok(&["new-session", "-d", "-s", "s"]);
+    let mut t = Term::attach(&ctx, &["attach", "-t", "s"], 80, 24);
+    t.wait_screen("attached", |s| s.contains("[s]"));
+    let pid = t.child.process_id().unwrap().to_string();
+    Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    let status = t.wait_exit_status();
+    assert_eq!((status.exit_code(), status.signal()), (1, None));
+    t.wait("terminated", || t.raw_text().contains("[terminated]"));
+    wait_for("detached", || ctx.ok(&["list-clients"]).is_empty());
+    ctx.ok(&["has-session", "-t", "s"]);
+
+    for (args, printed) in [(&["wait-for", "never"][..], ""), (&["-C", "attach", "-t", "s"][..], "%exit\n")] {
+        let mut c = Command::new(binary());
+        isolate(&mut c).env("PWSH_TMUX_SOCKET", &ctx.socket).args(args);
+        // ignored from before exec, so no SIGTERM can arrive while it still kills
+        // SAFETY: signal(2) is async-signal-safe
+        unsafe {
+            c.pre_exec(|| {
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let pid = child.id().to_string();
+        // a SIGTERM before the client has caught it is ignored: send it until it goes
+        // (once caught, a second one kills it, so wait between them)
+        let start = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(20), "{args:?} did not exit on SIGTERM");
+            Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+            for _ in 0..100 {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(if printed.is_empty() { stdout.is_empty() } else { stdout.ends_with(printed) }, "{args:?} printed {stdout:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{args:?}");
+    }
+}
+
+/// A server that dies without telling its clients (CLIENT_EXIT_LOST_SERVER): each
+/// leaves with 1 and "server exited unexpectedly", in brackets when attached, after
+/// %exit for a control client and on stderr for a command client.
+#[cfg(unix)]
+#[test]
+fn server_gone_without_a_word_ends_clients_with_1() {
+    use std::process::{Command, Stdio};
+    let ctx = Ctx::new("lost-server");
+    ctx.ok(&["new-session", "-d", "-s", "l"]);
+    let server = ctx.fmt("l", "#{pid}");
+    let mut t = Term::attach(&ctx, &["attach", "-t", "l"], 80, 24);
+    t.wait_screen("attached", |s| s.contains("[l]"));
+    let control = ctx.command().args(["-C", "attach", "-t", "l"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    wait_for("control client", || ctx.ok(&["list-clients"]).lines().count() == 2);
+    // once @ready is set the client is waiting on the server
+    let waiting = ctx.command().args(["set", "-g", "@ready", "1", ";", "wait-for", "never"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    wait_for("waiting client", || ctx.cmd(&["show", "-gv", "@ready"]).1.trim() == "1");
+    Command::new("kill").args(["-KILL", &server]).status().unwrap();
+
+    let status = t.wait_exit_status();
+    assert_eq!((status.exit_code(), status.signal()), (1, None));
+    t.wait("server exited unexpectedly", || t.raw_text().contains("[server exited unexpectedly]"));
+    let out = waiting.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "server exited unexpectedly\n");
+    let out = control.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.ends_with("%exit server exited unexpectedly\n"), "{stdout:?}");
 }
 
 #[test]

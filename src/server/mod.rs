@@ -1339,9 +1339,17 @@ impl Client {
         Duration::from_millis(now_ms().saturating_sub(self.backlog_since.load(Ordering::SeqCst)))
     }
 
-    /// Ends an attached client; control clients get %exit first, after the reply
-    /// of the command that is running (server_client_check_exit).
+    /// Ends an attached client, which leaves with exit status 0; control clients get
+    /// %exit first, after the reply of the command that is running
+    /// (server_client_check_exit).
     pub fn send_exit(&self, msg: &str) {
+        self.send_exit_status(msg, 0);
+    }
+
+    /// send_exit, with the exit status the attached client leaves with (tmux's client
+    /// decides it from the message it gets: 1 for MSG_SHUTDOWN, c->retval for MSG_EXIT,
+    /// 0 for MSG_DETACH). A control client's comes from its retval.
+    pub fn send_exit_status(&self, msg: &str, status: i32) {
         if self.control > 0 {
             self.ctl.deferred_exit.borrow_mut().get_or_insert_with(|| msg.to_string());
             return;
@@ -1350,7 +1358,7 @@ impl Client {
         // terminal was given, which is nothing for a command client
         let reset = self.tty_stop_sequence();
         if !reset.is_empty() { self.send(S_OUTPUT, reset.as_bytes()); }
-        self.send(S_EXIT, msg.as_bytes());
+        self.send(S_EXIT, format!("{msg}\0{status}").as_bytes());
     }
 
     /// Sends a control client's deferred exit.
@@ -3530,7 +3538,10 @@ impl Server {
         }
         for c in self.clients.values() {
             if c.attached {
-                c.send_exit("[server exited]");
+                // MSG_SHUTDOWN: the client sets its exit status to 1, but a control
+                // client gets it while it waits (client_dispatch_wait) and keeps its 0
+                c.ctl.retval.set(0);
+                c.send_exit_status("[server exited]", 1);
                 c.finish_exit();
             } else {
                 c.send(S_REPLY, &encode_reply(0, ""));

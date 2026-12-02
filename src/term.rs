@@ -243,42 +243,75 @@ extern "C" fn on_winch(_: libc::c_int) {
     }
 }
 
+/// The signal that ends the client (`Ending`'s values; 0 until one comes).
 #[cfg(unix)]
-static HUNG_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The connection SIGHUP shuts down, while a `Hangup` holds it (else -1).
+static ENDED_BY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// Set while the client is stopped for suspend-client (client_suspended).
+#[cfg(unix)]
+static SUSPENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The connection the signals shut down, while a `Hangup` holds it (else -1).
 #[cfg(unix)]
 static HUP_SOCKET: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
+/// Why a signal ends the client (tmux client_signal): the exit reason it prints, if any.
 #[cfg(unix)]
-extern "C" fn on_hup(_: libc::c_int) {
-    HUNG_UP.store(true, std::sync::atomic::Ordering::SeqCst);
-    let fd = HUP_SOCKET.load(std::sync::atomic::Ordering::SeqCst);
-    if fd >= 0 {
-        keeping_errno(|| unsafe {
-            libc::shutdown(fd, libc::SHUT_RDWR);
-        });
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ending {
+    /// SIGHUP: "lost tty".
+    LostTty = 1,
+    /// SIGTERM: "terminated".
+    Terminated = 2,
+    /// SIGTERM while suspended: no reason, though the exit status is 1 all the same.
+    TerminatedSuspended = 3,
 }
 
-/// Catches SIGHUP, whatever the client inherited for it (ignored under nohup or by some
-/// launchers): tmux's client always sets its own handler (proc_set_signals) and leaves
-/// when the signal comes (client_signal). The handler notes it and shuts the connection
-/// `socket` down (shutdown is async-signal-safe), which ends a read of it: a read it
-/// interrupts is restarted (SA_RESTART) and finds the end. It needs no thread or pipe,
-/// whose setup would cost every command client time. The handler is reset by exec, so
-/// commands the client runs get SIGHUP's default as tmux's do. The returned `Hangup`
-/// must be dropped before `socket` closes; after that a SIGHUP is only noted.
+#[cfg(unix)]
+extern "C" fn on_end(sig: libc::c_int) {
+    use std::sync::atomic::Ordering;
+    let ending = if sig == libc::SIGHUP {
+        Ending::LostTty
+    } else if SUSPENDED.load(Ordering::SeqCst) {
+        Ending::TerminatedSuspended
+    } else {
+        Ending::Terminated
+    };
+    let before = ENDED_BY.swap(ending as i32, Ordering::SeqCst);
+    let fd = HUP_SOCKET.load(Ordering::SeqCst);
+    keeping_errno(|| unsafe {
+        // a second SIGTERM kills as SIGTERM used to: the client may be blocked writing
+        // to a terminal that has stopped reading, where the shut connection goes unseen
+        if sig == libc::SIGTERM && before != 0 && before != Ending::LostTty as i32 {
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::raise(libc::SIGTERM);
+            return;
+        }
+        if fd >= 0 {
+            libc::shutdown(fd, libc::SHUT_RDWR);
+        }
+    });
+}
+
+/// Catches SIGHUP and SIGTERM, whatever the client inherited for them (SIGHUP is
+/// ignored under nohup or by some launchers): tmux's client always sets its own
+/// handlers (proc_set_signals) and leaves when either comes (client_signal). The handler
+/// notes the signal and shuts the connection `socket` down (shutdown is
+/// async-signal-safe), which ends a read of it: a read it interrupts is restarted
+/// (SA_RESTART) and finds the end. It needs no thread or pipe, whose setup would cost
+/// every command client time. The handlers are reset by exec, so commands the client
+/// runs get the signals' defaults as tmux's do. The returned `Hangup` must be dropped
+/// before `socket` closes; after that a signal is only noted.
 #[cfg(unix)]
 pub fn on_hangup(socket: &impl std::os::unix::io::AsRawFd) -> Hangup {
     HUP_SOCKET.store(socket.as_raw_fd(), std::sync::atomic::Ordering::SeqCst);
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_hup as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        sa.sa_sigaction = on_end as extern "C" fn(libc::c_int) as libc::sighandler_t;
         sa.sa_flags = libc::SA_RESTART;
         libc::sigemptyset(&mut sa.sa_mask);
         if libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut()) != 0 {
             HUP_SOCKET.store(-1, std::sync::atomic::Ordering::SeqCst);
         }
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
     }
     Hangup(())
 }
@@ -289,9 +322,19 @@ pub struct Hangup(());
 
 #[cfg(unix)]
 impl Hangup {
-    /// Whether SIGHUP has come (and shut the connection down).
-    pub fn happened(&self) -> bool {
-        HUNG_UP.load(std::sync::atomic::Ordering::SeqCst)
+    /// The signal that has come (and shut the connection down), if one has.
+    pub fn ending(&self) -> Option<Ending> {
+        match ENDED_BY.load(std::sync::atomic::Ordering::SeqCst) {
+            1 => Some(Ending::LostTty),
+            2 => Some(Ending::Terminated),
+            3 => Some(Ending::TerminatedSuspended),
+            _ => None,
+        }
+    }
+
+    /// Marks the client stopped for suspend-client, or running again.
+    pub fn set_suspended(&self, suspended: bool) {
+        SUSPENDED.store(suspended, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
