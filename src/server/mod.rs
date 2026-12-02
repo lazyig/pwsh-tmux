@@ -1525,6 +1525,9 @@ pub struct NameState {
     pub auto: bool,
 }
 
+/// How long the loop waits for an event when no timer is due.
+const IDLE_WAIT: Duration = Duration::from_secs(24 * 3600);
+
 /// NAME_INTERVAL: a window's name is checked at most this often.
 pub const NAME_INTERVAL: Duration = Duration::from_millis(500);
 /// How long a name check waits for a new pane's program to be readable (Unix), and how
@@ -1649,10 +1652,13 @@ pub struct Server {
     pub quit: bool,
     pub had_session: bool,
     pub last_tick: Instant,
+    /// The second (since the epoch) status-interval redraws were last looked at.
+    pub status_sec: u64,
     /// One-shot deadlines armed by status animation formats.
     pub animation_deadlines: std::cell::RefCell<HashMap<ClientId, Instant>>,
-    /// `#(command)` results: last output, when it last started, whether it is running.
-    pub shell_cache: std::cell::RefCell<HashMap<String, (String, Instant, bool)>>,
+    /// `#(command)` results: last output, when it last started (seconds since the epoch),
+    /// whether it is running.
+    pub shell_cache: std::cell::RefCell<HashMap<String, (String, u64, bool)>>,
     /// Restriction of the current request, independent of format/command targets.
     pub readonly_context: std::cell::Cell<bool>,
     /// Last synced window list of each session group.
@@ -1733,8 +1739,19 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
 
     let started = Instant::now();
     let mut last_detect = Instant::now();
+    // a turn skipped change detection: the loop wakes to run it by DETECT_EVERY
+    let mut detect_skipped = false;
     loop {
-        let timeout = srv.next_timeout();
+        // a status-interval second that has begun since the last turn is drawn in a turn
+        // now: next_timeout waits for the next one
+        let mut timeout = if srv.status_timers() { Duration::ZERO } else { srv.next_timeout() };
+        // a server that never had a session goes after EXIT_EMPTY_WAIT (would_exit)
+        if srv.sessions.is_empty() && !srv.had_session && started.elapsed() <= EXIT_EMPTY_WAIT {
+            timeout = timeout.min(EXIT_EMPTY_WAIT - started.elapsed() + Duration::from_millis(1));
+        }
+        if detect_skipped {
+            timeout = timeout.min(DETECT_EVERY.saturating_sub(last_detect.elapsed()));
+        }
         // a turn with only pane output changes nothing change detection looks at (its
         // events fire where the output is read); others are checked every turn
         let mut output_only = true;
@@ -1767,7 +1784,8 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
         srv.sync_groups();
         srv.timers();
         srv.check_window_resizes();
-        if !output_only || last_detect.elapsed() >= Duration::from_millis(50) {
+        detect_skipped = output_only && last_detect.elapsed() < DETECT_EVERY;
+        if !detect_skipped {
             last_detect = Instant::now();
             srv.detect_changes(None);
         }
@@ -1780,7 +1798,7 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
         srv.echo.rendered(|| srv.clients.values().any(|c| c.block.deferred));
         // server_loop: the server goes only once every client has gone (here: has its
         // reply), so a command that connected as the last session went is still served
-        if srv.quit || srv.would_exit(None, started.elapsed() > Duration::from_secs(30)) {
+        if srv.quit || srv.would_exit(None, started.elapsed() > EXIT_EMPTY_WAIT) {
             match rx.try_recv() {
                 Ok(ev) if !srv.quit => srv.handle(ev),
                 _ => break,
@@ -1796,6 +1814,12 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
     log("server exiting");
     Ok(())
 }
+
+/// Change detection is skipped on turns with only pane output for at most this long.
+const DETECT_EVERY: Duration = Duration::from_millis(50);
+
+/// How long a server that has had no session waits for one before it exits (exit-empty).
+const EXIT_EMPTY_WAIT: Duration = Duration::from_secs(30);
 
 /// The next event of a burst being coalesced. A pane reader holding output it has read
 /// (waiting for its chunks before to be handled) or about to read it is sending it next:
@@ -1896,6 +1920,7 @@ impl Server {
             quit: false,
             had_session: false,
             last_tick: Instant::now(),
+            status_sec: now_secs(),
             animation_deadlines: Default::default(),
             shell_cache: Default::default(),
             readonly_context: Default::default(),
@@ -3042,9 +3067,24 @@ impl Server {
         (0..=last).map(|i| crate::cells::line_at(screen, i)).collect()
     }
 
+    /// How long the loop may wait for an event: until the next timer, or (with none) as
+    /// long as there is no event.
     pub fn next_timeout(&self) -> Duration {
-        let mut t = Duration::from_millis(1000);
+        let mut t = IDLE_WAIT;
         let now = Instant::now();
+        if self.tick_wanted() {
+            t = t.min((self.last_tick + Duration::from_secs(1)).saturating_duration_since(now));
+        }
+        if let Some(d) = self.status_deadline() {
+            t = t.min(d);
+        }
+        for d in [self.cfg_jobs_until, self.input_deadline(), crate::ext::deadline(self)].into_iter().flatten() {
+            t = t.min(d.saturating_duration_since(now));
+        }
+        if let Some(secs) = self.lock_deadline() {
+            let wall = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+            t = t.min(Duration::from_secs(secs).saturating_sub(wall));
+        }
         for d in self.panes.values().filter_map(|p| p.scrollbar_until) { t = t.min(d.saturating_duration_since(now)); }
         for d in self.copy_drag_timers.values().chain(self.delayed.iter().map(|(d, _)| d)) {
             t = t.min(d.saturating_duration_since(now));
@@ -3180,29 +3220,66 @@ impl Server {
             }
             false
         });
-        // once a second: status refresh, automatic-rename, silence
+        self.status_timers();
+        crate::ext::tick(self);
+        // once a second, while something needs it (tick_wanted)
         if self.last_tick.elapsed() >= Duration::from_secs(1) {
             self.last_tick = Instant::now();
             self.tick_second();
         }
     }
 
+    /// status_timer_callback: each session's clients are redrawn at every multiple of its
+    /// status-interval (in seconds since the epoch) that has passed since the last look.
+    /// True when one has.
+    fn status_timers(&mut self) -> bool {
+        let now = now_secs();
+        if now == self.status_sec {
+            return false;
+        }
+        let last = std::mem::replace(&mut self.status_sec, now);
+        let mut due = false;
+        let sids: Vec<SessId> = self.sessions.keys().copied().collect();
+        for sid in sids {
+            let iv = self.opt_session_num(Some(sid), "status-interval");
+            if iv > 0 && now / iv as u64 > last / iv as u64 {
+                self.mark_session_dirty(sid);
+                due = true;
+            }
+        }
+        due
+    }
+
+    /// How long until the next status-interval redraw: the next multiple of the
+    /// status-interval of a session with clients after this second (one that has begun
+    /// is redrawn at the top of the loop, see `run`).
+    fn status_deadline(&self) -> Option<Duration> {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        let next = self.sessions.keys()
+            .filter(|sid| self.clients.values().any(|c| c.session == Some(**sid)))
+            .map(|sid| self.opt_session_num(Some(*sid), "status-interval"))
+            .filter(|iv| *iv > 0)
+            .map(|iv| (now.as_secs() / iv as u64 + 1) * iv as u64)
+            .min()?;
+        Some(Duration::from_secs(next).saturating_sub(now))
+    }
+
+    /// Whether anything needs tick_second's work: set-hook -B monitors and control
+    /// subscriptions (checked once a second, as tmux's timers do), clock mode, and the
+    /// Windows lookup of what the panes run.
+    fn tick_wanted(&self) -> bool {
+        !self.ev.monitors.is_empty()
+            || self.clients.values().any(|c| c.control > 0 && c.attached && !c.ctl.subs.is_empty())
+            || self.panes.values().any(|p| matches!(p.mode, Some(PaneMode::Clock)))
+            || (cfg!(windows) && self.panes.values().any(|p| p.dead.is_none()))
+    }
+
     fn tick_second(&mut self) {
-        crate::ext::tick(self);
         self.control_subscriptions();
         self.check_monitors();
         // on Unix what a pane runs is read as it is needed (Pane::current_command)
         if cfg!(windows) {
             self.request_pane_info();
-        }
-        // status-interval redraws (clock, status-right time)
-        let now = now_secs();
-        let sids: Vec<SessId> = self.sessions.keys().copied().collect();
-        for sid in sids {
-            let iv = self.opt_session_num(Some(sid), "status-interval");
-            if iv > 0 && now % iv as u64 == 0 {
-                self.mark_session_dirty(sid);
-            }
         }
         // clock mode panes refresh every second
         let clock: Vec<WinId> = self.panes.values().filter(|p| matches!(p.mode, Some(PaneMode::Clock))).filter_map(|p| self.window_of(p.id)).collect();

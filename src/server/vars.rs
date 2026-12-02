@@ -242,12 +242,15 @@ impl Vars for VarCtx<'_> {
         if srv.readonly_context.get() || srv.client_is_readonly(self.client) {
             return None;
         }
-        let interval = Duration::from_secs(srv.opt_session_num(self.t.sid, "status-interval").max(1) as u64);
+        // (in whole seconds, as the status-interval redraws come: one that runs a job a
+        // little later than the last one did still finds it stale)
+        let interval = srv.opt_session_num(self.t.sid, "status-interval").max(1) as u64;
         let mut cache = srv.shell_cache.borrow_mut();
-        let stale = cache.get(command).is_none_or(|e| !e.2 && e.1.elapsed() >= interval);
+        let now = super::now_secs();
+        let stale = cache.get(command).is_none_or(|e| !e.2 && now.saturating_sub(e.1) >= interval);
         if stale {
             let prev = cache.get(command).map(|e| e.0.clone()).unwrap_or_default();
-            cache.insert(command.to_string(), (prev, Instant::now(), true));
+            cache.insert(command.to_string(), (prev, now, true));
             let tx = srv.tx.clone();
             let cmd = command.to_string();
             let cwd = self.t.pane.and_then(|p| srv.panes.get(&p)).map(|p| p.current_dir());

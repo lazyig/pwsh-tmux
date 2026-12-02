@@ -27,9 +27,10 @@ use snapshot::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-/// The panes are looked at every this many seconds (ticks).
-const SCAN_EVERY: u32 = 5;
+/// The panes are looked at every this many seconds.
+const SCAN_EVERY: u64 = 5;
 
 /// The commands of this extension: (name, alias, flags without value, flags with value).
 pub const COMMANDS: [(&str, &str, &str, &str); 3] = [("ai-list", "", "", ""), ("ai-restore", "", "n", ""), ("ai-save", "", "", "")];
@@ -75,7 +76,8 @@ pub struct State {
     detector: Option<Arc<Mutex<detect::Detector>>>,
     /// A look is running on the helper thread.
     busy: bool,
-    ticks: u32,
+    /// When the next look is due (set a second after the first tick).
+    next_scan: Option<Instant>,
     /// The entries this server last wrote (None before its first write: an older
     /// snapshot is not replaced by an empty one).
     written: Option<Vec<Entry>>,
@@ -119,16 +121,19 @@ fn pane_requests(srv: &Server) -> Vec<detect::PaneReq> {
         .collect()
 }
 
-/// Once a second: every [`SCAN_EVERY`] seconds a look on the helper thread.
+/// Every [`SCAN_EVERY`] seconds a look on the helper thread (the first a second after
+/// the server loop starts; the next at least SCAN_EVERY - 1 seconds after a slow look
+/// ended).
 pub fn tick(srv: &mut Server) {
     let st = &mut srv.ext.ai;
     if st.exiting || st.busy {
         return;
     }
-    st.ticks = st.ticks.wrapping_add(1);
-    if st.ticks % SCAN_EVERY != 1 {
+    let now = Instant::now();
+    if now < *st.next_scan.get_or_insert(now + Duration::from_secs(1)) {
         return;
     }
+    st.next_scan = Some(now + Duration::from_secs(SCAN_EVERY));
     let req = pane_requests(srv);
     let det = detector(srv);
     let tx = srv.tx.clone();
@@ -140,10 +145,18 @@ pub fn tick(srv: &mut Server) {
     srv.ext.ai.busy = spawned.is_ok();
 }
 
+/// When [`tick`] next looks (None while a look runs or the server is going).
+pub fn deadline(srv: &Server) -> Option<Instant> {
+    let st = &srv.ext.ai;
+    if st.exiting || st.busy { None } else { st.next_scan }
+}
+
 pub fn handle(srv: &mut Server, ev: Event) {
     match ev {
         Event::Found(found) => {
             srv.ext.ai.busy = false;
+            let after = Instant::now() + Duration::from_secs(SCAN_EVERY - 1);
+            srv.ext.ai.next_scan = srv.ext.ai.next_scan.map(|t| t.max(after));
             if srv.ext.ai.exiting {
                 return;
             }

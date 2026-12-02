@@ -15,7 +15,7 @@
 //! | [`builtin_file`] | `source-file` in `server/cmds.rs` | embedded read-only files |
 //! | [`COMMANDS`], [`ARG_COUNTS`], [`USAGE`], [`command`] | the command table and dispatcher in `server/cmds.rs` | `ai-*` commands |
 //! | [`format_var`] | `VarCtx::get` in `server/vars.rs` | extra format variables |
-//! | [`tick`] | `Server::tick_second` | periodic work (once a second) |
+//! | [`tick`], [`deadline`] | `Server::timers`, `Server::next_timeout` | periodic work, when it is due |
 //! | [`Event`], [`handle_event`] | `server::Event::Ext`, `Server::handle` | results of helper threads |
 //! | [`State`] | the `Server::ext` field | the extensions' server state |
 //! | [`server_exiting`] | `server::run`, before the panes are killed | shutdown |
@@ -272,13 +272,24 @@ pub fn format_var(_srv: &Server, _name: &str, _client: Option<ClientId>, _sid: O
     None
 }
 
-/// Once a second on the server loop (tick_second). Must not block: slow work goes to a
-/// helper thread that answers with an [`Event`].
+/// Each time round the server loop (Server::timers), for work that is due by now (see
+/// [`deadline`]). Must not block: slow work goes to a helper thread that answers with an
+/// [`Event`].
 pub fn tick(_srv: &mut Server) {
     #[cfg(feature = "ext-ai-sessions")]
     if enabled() {
         ai_sessions::tick(_srv);
     }
+}
+
+/// When [`tick`] next has work to do, so the server loop wakes for it (None: nothing
+/// is scheduled).
+pub fn deadline(_srv: &Server) -> Option<std::time::Instant> {
+    #[cfg(feature = "ext-ai-sessions")]
+    if enabled() {
+        return ai_sessions::deadline(_srv);
+    }
+    None
 }
 
 /// What the extensions' helper threads send back to the server loop

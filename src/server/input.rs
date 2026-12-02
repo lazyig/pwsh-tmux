@@ -564,6 +564,32 @@ impl Server {
         }
     }
 
+    /// When input_timers next has something to do: assume-paste's guess, a paste that
+    /// has not ended and a clipboard request are each given up after five seconds.
+    pub(crate) fn input_deadline(&self) -> Option<Instant> {
+        let five = Duration::from_secs(5);
+        self.clients.values()
+            .flat_map(|c| {
+                let st = &c.input_state;
+                [st.guess_at, st.paste_at].into_iter().flatten().chain(st.clipboard.iter().map(|(_, t, _)| *t))
+            })
+            .min()
+            .map(|t| t + five)
+    }
+
+    /// When lock-after-time next locks a session's clients (seconds since the epoch):
+    /// the soonest of the sessions with a client lock_input_client would lock.
+    pub(crate) fn lock_deadline(&self) -> Option<u64> {
+        self.sessions.values().filter_map(|s| {
+            let seconds = self.opt_session_num(Some(s.id), "lock-after-time");
+            if seconds <= 0 {
+                return None;
+            }
+            let lockable = self.clients.values().any(|c| c.session == Some(s.id) && c.attached && !c.suspended && c.control == 0);
+            (lockable && !self.opt_session(Some(s.id), "lock-command").is_empty()).then(|| s.activity.saturating_add(seconds as u64))
+        }).min()
+    }
+
     pub(crate) fn lock_input_client(&mut self, cid: ClientId) {
         let Some(c) = self.clients.get(&cid) else { return };
         if !c.attached || c.suspended || c.control != 0 { return; }
