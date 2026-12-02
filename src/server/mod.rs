@@ -84,6 +84,17 @@ pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// The wall clock, since the epoch.
+fn wall_now() -> Duration {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default()
+}
+
+/// How long from `now` (since the epoch) until the next multiple of `secs` seconds; a
+/// whole second from one that is exactly on it (window_clock_start_timer's delay).
+fn until_multiple(now: Duration, secs: u64) -> Duration {
+    Duration::from_secs((now.as_secs() / secs + 1) * secs).saturating_sub(now)
+}
+
 /// A counter ordering session activity updates made within the same second (tmux
 /// compares the timevals, so the session used last is the current one).
 pub fn activity_seq() -> u64 {
@@ -1674,7 +1685,8 @@ pub struct Server {
     pub quit: bool,
     pub had_session: bool,
     pub last_tick: Instant,
-    /// The second (since the epoch) status-interval redraws were last looked at.
+    /// The second (since the epoch) status-interval and clock mode redraws were last
+    /// looked at.
     pub status_sec: u64,
     /// One-shot deadlines armed by status animation formats.
     pub animation_deadlines: std::cell::RefCell<HashMap<ClientId, Instant>>,
@@ -1766,9 +1778,9 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
     // the last turn left work for the next one at once (see where it is set)
     let mut again = false;
     loop {
-        // a status-interval second that has begun since the last turn is drawn in a turn
-        // now: next_timeout waits for the next one
-        let due = srv.status_timers() | std::mem::take(&mut again);
+        // a status-interval (or clock mode) second that has begun since the last turn is
+        // drawn in a turn now: next_timeout waits for the next one
+        let due = srv.second_timers() | std::mem::take(&mut again);
         let mut timeout = if due { Duration::ZERO } else { srv.next_timeout() };
         // a server that never had a session goes after EXIT_EMPTY_WAIT (would_exit)
         // (the clock read once: a second read may be past EXIT_EMPTY_WAIT)
@@ -3125,7 +3137,7 @@ impl Server {
         if self.tick_wanted() {
             t = t.min((self.last_tick + Duration::from_secs(1)).saturating_duration_since(now));
         }
-        if let Some(d) = self.status_deadline() {
+        for d in [self.status_deadline(), self.clock_deadline(wall_now())].into_iter().flatten() {
             t = t.min(d);
         }
         for d in [self.cfg_jobs_until, self.input_deadline(), crate::ext::deadline(self)].into_iter().flatten() {
@@ -3270,7 +3282,7 @@ impl Server {
             }
             false
         });
-        self.status_timers();
+        self.second_timers();
         crate::ext::tick(self);
         // once a second, while something needs it (tick_wanted)
         if self.last_tick.elapsed() >= Duration::from_secs(1) {
@@ -3279,10 +3291,11 @@ impl Server {
         }
     }
 
-    /// status_timer_callback: each session's clients are redrawn at every multiple of its
-    /// status-interval (in seconds since the epoch) that has passed since the last look.
-    /// True when one has.
-    fn status_timers(&mut self) -> bool {
+    /// The redraws due when the wall clock's second changes. status_timer_callback: each
+    /// session's clients are redrawn at every multiple of its status-interval (in seconds
+    /// since the epoch) that has passed since the last look. window_clock_timer_callback:
+    /// a pane in clock mode is redrawn when the second has changed. True when either is.
+    fn second_timers(&mut self) -> bool {
         let now = now_secs();
         if now == self.status_sec {
             return false;
@@ -3297,6 +3310,14 @@ impl Server {
                 due = true;
             }
         }
+        let clock: Vec<WinId> = self.panes.values().filter(|p| matches!(p.mode, Some(PaneMode::Clock))).filter_map(|p| self.window_of(p.id)).collect();
+        for w in clock {
+            for (sid, _) in self.links_of(w) {
+                // (a turn only where a client shows it, see clock_deadline)
+                due |= self.clients.values().any(|c| c.session == Some(sid));
+                self.mark_session_dirty(sid);
+            }
+        }
         due
     }
 
@@ -3304,23 +3325,33 @@ impl Server {
     /// status-interval of a session with clients after this second (one that has begun
     /// is redrawn at the top of the loop, see `run`).
     fn status_deadline(&self) -> Option<Duration> {
-        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-        let next = self.sessions.keys()
+        let now = wall_now();
+        self.sessions.keys()
             .filter(|sid| self.clients.values().any(|c| c.session == Some(**sid)))
             .map(|sid| self.opt_session_num(Some(*sid), "status-interval"))
             .filter(|iv| *iv > 0)
-            .map(|iv| (now.as_secs() / iv as u64 + 1) * iv as u64)
-            .min()?;
-        Some(Duration::from_secs(next).saturating_sub(now))
+            .map(|iv| until_multiple(now, iv as u64))
+            .min()
+    }
+
+    /// How long from `now` (since the epoch) until a pane in clock mode that a client
+    /// shows is next redrawn: the next second, as window_clock_start_timer waits for, so
+    /// the redraw comes in the same turn as a status-interval one. None with no such pane
+    /// (a redraw nobody sees needs no turn of its own).
+    fn clock_deadline(&self, now: Duration) -> Option<Duration> {
+        let shown = self.panes.values()
+            .filter(|p| matches!(p.mode, Some(PaneMode::Clock)))
+            .filter_map(|p| self.window_of(p.id))
+            .any(|w| self.links_of(w).iter().any(|(sid, _)| self.clients.values().any(|c| c.session == Some(*sid))));
+        shown.then(|| until_multiple(now, 1))
     }
 
     /// Whether anything needs tick_second's work: set-hook -B monitors and control
-    /// subscriptions (checked once a second, as tmux's timers do), clock mode, and the
-    /// Windows lookup of what the panes run.
+    /// subscriptions (checked once a second, as tmux's timers do) and the Windows lookup
+    /// of what the panes run.
     fn tick_wanted(&self) -> bool {
         !self.ev.monitors.is_empty()
             || self.clients.values().any(|c| c.control > 0 && c.attached && !c.ctl.subs.is_empty())
-            || self.panes.values().any(|p| matches!(p.mode, Some(PaneMode::Clock)))
             || (cfg!(windows) && self.panes.values().any(|p| p.dead.is_none()))
     }
 
@@ -3330,11 +3361,6 @@ impl Server {
         // on Unix what a pane runs is read as it is needed (Pane::current_command)
         if cfg!(windows) {
             self.request_pane_info();
-        }
-        // clock mode panes refresh every second
-        let clock: Vec<WinId> = self.panes.values().filter(|p| matches!(p.mode, Some(PaneMode::Clock))).filter_map(|p| self.window_of(p.id)).collect();
-        for w in clock {
-            self.mark_window_dirty(w);
         }
     }
 

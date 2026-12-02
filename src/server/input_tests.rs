@@ -1175,6 +1175,38 @@ fn any_with_repeat_compares_the_bindings_key_and_bare_send_keys_sends_the_key() 
 }
 
 #[test]
+fn clock_mode_is_redrawn_on_the_wall_clock_second() {
+    // window_clock_start_timer: the clock's timer ends on the next second (a whole one
+    // from exactly on it), like a status-interval 1 redraw, so both come in one turn
+    assert_eq!(until_multiple(Duration::from_millis(100_250), 1), Duration::from_millis(750));
+    assert_eq!(until_multiple(Duration::from_secs(100), 1), Duration::from_secs(1));
+    assert_eq!(until_multiple(Duration::from_millis(100_250), 15), Duration::from_millis(4_750));
+    let mut f = fixture();
+    run(&mut f, &["set-option", "-g", "status-interval", "0"]);
+    let now = Duration::from_millis(1_700_000_000_300);
+    assert!(f.clock_deadline(now).is_none());
+    run(&mut f, &["clock-mode"]);
+    assert_eq!(f.clock_deadline(now), Some(Duration::from_millis(700)));
+    // not the once-a-second tick from when it last ran (Windows has it for its lookup)
+    assert!(cfg!(windows) || !f.tick_wanted());
+    // window_clock_timer_callback: redrawn when the second has changed
+    f.status_sec = now_secs() - 1;
+    f.clients.get_mut(&1).unwrap().dirty = false;
+    assert!(f.second_timers());
+    assert!(f.clients[&1].dirty);
+    // a clock no client shows needs no turn
+    let sid = f.sid;
+    f.clients.get_mut(&1).unwrap().session = None;
+    assert!(f.clock_deadline(now).is_none());
+    f.status_sec = now_secs() - 1;
+    assert!(!f.second_timers());
+    f.clients.get_mut(&1).unwrap().session = Some(sid);
+    let pane = f.pane;
+    f.panes.get_mut(&pane).unwrap().mode = None;
+    assert!(f.clock_deadline(now).is_none());
+}
+
+#[test]
 fn a_window_name_timer_that_has_fired_is_dropped() {
     // name_time_callback is a one-shot timer: with automatic-rename off (or nothing to
     // check) a timer that has fired does not keep the loop waking
