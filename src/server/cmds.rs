@@ -1820,7 +1820,7 @@ impl Server {
         let total = if horizontal { r.w } else { r.h };
         let new_size = size.unwrap_or((total - 1) / 2).clamp(1, total - 2);
         let (w, h) = if horizontal { (new_size, r.h) } else { (r.w, new_size) };
-        let cwd = cwd.or_else(|| self.panes.get(&target).map(|p| p.current_path.clone()));
+        let cwd = cwd.or_else(|| self.panes.get(&target).map(|p| p.current_dir()));
         let new = self.spawn_pane(t.sid, w, h, cmd, cwd.as_deref(), env)?;
         let win = self.windows.get_mut(&wid).unwrap();
         win.add_pane_order(target, new, before, full, false);

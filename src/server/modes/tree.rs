@@ -786,7 +786,7 @@ impl Tree {
         match &node.data {
             ItemData::Session(id) => srv.sessions.get(id).is_some_and(|x| has(&x.name)),
             ItemData::Window(id, i) => srv.sessions.get(id).and_then(|x| x.links.get(i)).and_then(|w| srv.windows.get(w)).is_some_and(|w| has(&w.name)),
-            ItemData::Pane(_, _, p) => srv.panes.get(p).is_some_and(|p| !p.current_cmd.is_empty() && has(&p.current_cmd)),
+            ItemData::Pane(_, _, p) => srv.panes.get(p).map(|p| p.current_command()).is_some_and(|cmd| !cmd.is_empty() && has(&cmd)),
             ItemData::Buffer(name) => has(name) || srv.buffers.iter().find(|b| &b.name == name).is_some_and(|b| has(&String::from_utf8_lossy(&b.data))),
             ItemData::Client(c) => srv.clients.get(c).is_some_and(|c| has(&c.name())),
             _ => has(&node.name),

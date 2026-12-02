@@ -720,7 +720,7 @@ impl Server {
                 self.float_geometry(wid, o, lines_none, None, tt)?
             };
             self.unzoom_window(wid);
-            let cwd = cwd.or_else(|| self.panes.get(&target).map(|p| p.current_path.clone()));
+            let cwd = cwd.or_else(|| self.panes.get(&target).map(|p| p.current_dir()));
             let new = match self.spawn_pane(tt.sid, g.w, g.h, &command, cwd.as_deref(), env) {
                 Ok(n) => n,
                 Err(e) => {

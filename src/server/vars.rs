@@ -250,7 +250,7 @@ impl Vars for VarCtx<'_> {
             cache.insert(command.to_string(), (prev, Instant::now(), true));
             let tx = srv.tx.clone();
             let cmd = command.to_string();
-            let cwd = self.t.pane.and_then(|p| srv.panes.get(&p)).map(|p| p.current_path.clone());
+            let cwd = self.t.pane.and_then(|p| srv.panes.get(&p)).map(|p| p.current_dir());
             thread::spawn(move || {
                 let mut c = procinfo::job_command(&cmd);
                 c.stdin(std::process::Stdio::null());
@@ -470,23 +470,13 @@ impl Vars for VarCtx<'_> {
             "pane_title" => pane.map(|p| p.title.clone()),
             // format_cb_current_path: osdep_get_cwd as the format is expanded on Unix
             // (else, and where it cannot be read, what was last found or reported)
-            "pane_current_path" => pane.map(|p| {
-                #[cfg(unix)]
-                let now = if p.dead.is_none() { procinfo::pane_path(p.pid, p.fg_pgrp()) } else { None };
-                #[cfg(not(unix))]
-                let now: Option<String> = None;
-                now.unwrap_or_else(|| p.current_path.clone())
-            }),
+            "pane_current_path" => pane.map(|p| p.current_dir()),
             // format_cb_current_command: osdep_get_name as the format is expanded (read now
             // on Unix, where it is quick; else what the background lookup last found),
             // through parse_window_name on Unix (Windows finds program names already, and
             // keeps a path's backslashes)
             "pane_current_command" => pane.map(|p| {
-                #[cfg(unix)]
-                let now = if p.dead.is_none() { procinfo::pane_program(p.pid, p.fg_pgrp()) } else { None };
-                #[cfg(not(unix))]
-                let now: Option<String> = None;
-                let cmd = now.filter(|c| !c.is_empty()).unwrap_or_else(|| p.current_cmd.clone());
+                let cmd = p.current_command();
                 if cfg!(windows) { cmd } else { super::cmds::parse_window_name(&cmd) }
             }),
             // cmd_stringify_argv: each argument escaped as args_print does

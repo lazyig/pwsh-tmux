@@ -112,7 +112,10 @@ fn pane_requests(srv: &Server) -> Vec<detect::PaneReq> {
     srv.panes
         .values()
         .filter(|p| p.dead.is_none())
-        .map(|p| detect::PaneReq { id: p.id, generation: p.generation, pid: p.pid, path: if p.current_path.is_empty() { p.start_path.clone() } else { p.current_path.clone() } })
+        .map(|p| {
+            let path = p.current_dir();
+            detect::PaneReq { id: p.id, generation: p.generation, pid: p.pid, path: if path.is_empty() { p.start_path.clone() } else { path } }
+        })
         .collect()
 }
 

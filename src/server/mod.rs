@@ -737,6 +737,32 @@ impl Pane {
             None
         }
     }
+
+    /// What the pane runs (osdep_get_name), as #{pane_current_command} and the tree's
+    /// search read it: on Unix read now, as tmux does (quick); on Windows, and where it
+    /// cannot be read (a dead pane, an exec not finished), the last name found.
+    pub fn current_command(&self) -> String {
+        #[cfg(unix)]
+        if self.dead.is_none() {
+            if let Some(cmd) = procinfo::pane_program(self.pid, self.fg_pgrp()).filter(|c| !c.is_empty()) {
+                return cmd;
+            }
+        }
+        self.current_cmd.clone()
+    }
+
+    /// The directory the pane's program works in (osdep_get_cwd): on Unix read now, as
+    /// tmux does; on Windows, and where it cannot be read, the one last reported (OSC 7)
+    /// or the one it started in.
+    pub fn current_dir(&self) -> String {
+        #[cfg(unix)]
+        if self.dead.is_none() {
+            if let Some(path) = procinfo::pane_path(self.pid, self.fg_pgrp()) {
+                return path;
+            }
+        }
+        self.current_path.clone()
+    }
 }
 
 /// Drops a pane off the main loop: on older Windows (10, Server 2022) ClosePseudoConsole
@@ -1501,6 +1527,10 @@ pub struct NameState {
 
 /// NAME_INTERVAL: a window's name is checked at most this often.
 pub const NAME_INTERVAL: Duration = Duration::from_millis(500);
+/// How long a name check waits for a new pane's program to be readable (Unix), and how
+/// often it looks meanwhile.
+const NAME_UNKNOWN_WAIT: Duration = Duration::from_secs(1);
+const NAME_UNKNOWN_RETRY: Duration = Duration::from_millis(20);
 
 pub struct Parked {
     pub queue: Queue,
@@ -1604,6 +1634,9 @@ pub struct Server {
     /// Panes (and their generation) whose program a lookup has found: tmux reads it as it
     /// checks the name, so a pane's name is not checked before that.
     pub name_known: std::collections::HashSet<(PaneId, u32)>,
+    /// Panes (and their generation) whose program could not be read yet as their name was
+    /// checked, and since when (Unix: the name is checked again shortly).
+    pub name_unknown: HashMap<(PaneId, u32), Instant>,
     /// Queues paused by `run-shell -d`.
     pub delayed: Vec<(Instant, Queue)>,
     /// Mouse event of the command being run, for the mouse_* formats.
@@ -1853,6 +1886,7 @@ impl Server {
             name_changed: Default::default(),
             name_state: HashMap::new(),
             name_known: Default::default(),
+            name_unknown: HashMap::new(),
             delayed: Vec::new(),
             cur_mouse: None,
             cur_file: None,
@@ -3157,7 +3191,10 @@ impl Server {
         crate::ext::tick(self);
         self.control_subscriptions();
         self.check_monitors();
-        self.request_pane_info();
+        // on Unix what a pane runs is read as it is needed (Pane::current_command)
+        if cfg!(windows) {
+            self.request_pane_info();
+        }
         // status-interval redraws (clock, status-right time)
         let now = now_secs();
         let sids: Vec<SessId> = self.sessions.keys().copied().collect();
@@ -3174,7 +3211,7 @@ impl Server {
         }
     }
 
-    /// Look up what every live pane runs on a helper thread: on Windows that takes a
+    /// Look up what every live pane runs on a helper thread (Windows): that takes a
     /// snapshot of all processes, which can take long enough to stall input if done
     /// here. A lookup still running is not started again.
     fn request_pane_info(&mut self) {
@@ -3248,6 +3285,26 @@ impl Server {
         }
     }
 
+    /// Unix: the program of a window's active pane could not be read as its name was
+    /// checked (its exec has not finished). The name is checked again shortly by the
+    /// window's timer; after NAME_UNKNOWN_WAIT it is checked with what is known (the
+    /// start command), as tmux's osdep_get_name falls back to it. True when that is now.
+    fn name_unreadable(&mut self, wid: WinId, pane: PaneId, now: Instant) -> bool {
+        if cfg!(not(unix)) {
+            return false;
+        }
+        let Some(generation) = self.panes.get(&pane).map(|p| p.generation) else { return true };
+        let since = *self.name_unknown.entry((pane, generation)).or_insert(now);
+        if now.duration_since(since) >= NAME_UNKNOWN_WAIT {
+            self.name_known.insert((pane, generation));
+            return true;
+        }
+        let retry = (now + NAME_UNKNOWN_RETRY).min(since + NAME_UNKNOWN_WAIT);
+        let st = self.name_state.entry(wid).or_default();
+        st.timer = Some(st.timer.map_or(retry, |t| t.min(retry)));
+        false
+    }
+
     /// check_window_name for every window, each time round the loop: a window whose
     /// active pane changed is renamed at once, or when NAME_INTERVAL has passed since its
     /// name was last checked (its timer).
@@ -3258,6 +3315,7 @@ impl Server {
         let panes = &self.panes;
         self.name_changed.retain(|p| panes.contains_key(p));
         self.name_known.retain(|(p, g)| panes.get(p).is_some_and(|p| p.generation == *g));
+        self.name_unknown.retain(|(p, g), _| panes.get(p).is_some_and(|p| p.generation == *g));
         for wid in wids {
             let Some(active) = self.windows.get(&wid).map(|w| w.active) else { continue };
             let seen = self.panes.get(&active).map(|p| (active, p.mode.as_ref().map(std::mem::discriminant), p.dead.is_some()));
@@ -3284,7 +3342,7 @@ impl Server {
             // that is slow (Windows) the name waits for the background lookup to find it
             let known = self.read_program_now(active)
                 || self.panes.get(&active).is_none_or(|p| p.dead.is_some() || self.name_known.contains(&(active, p.generation)));
-            if !known {
+            if !known && !self.name_unreadable(wid, active, now) {
                 continue;
             }
             let st = self.name_state.entry(wid).or_default();
