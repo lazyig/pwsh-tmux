@@ -2,7 +2,7 @@
 use super::*;
 use crate::cells::{Cell, Style};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scrollbar {
     /// Left column of the bar itself (the pad is beside it, toward the pane), in the
     /// window: a floating pane's may be off its left or top edge.

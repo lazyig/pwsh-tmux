@@ -1022,6 +1022,18 @@ pub struct RenderState {
     /// While a prompt or message is shown: the status lines as drawn under it, which stay
     /// as they were when it opened (sl->screen); kept in Client::status_under.
     pub status_under: Option<render::Frame>,
+    /// What the frame was drawn from, but the panes' contents and the status lines, when
+    /// nothing is drawn over its tiled panes (render::Layout).
+    pub layout: Option<render::Layout>,
+    /// With a layout: what each tiled pane's content was drawn from, in layout order; None
+    /// for a pane drawn every time.
+    pub contents: Vec<Option<render::PaneContent>>,
+    /// The rows that may differ from the last frame's (the frame was drawn over it), or
+    /// None for any row.
+    pub touched: Option<Vec<bool>>,
+    /// Once sent: the rows that differ from the frame sent before, or None when there was
+    /// none the same size.
+    pub changed: Option<Vec<bool>>,
 }
 
 /// What a mouse drag in progress updates (tmux's mouse_drag_update callback).

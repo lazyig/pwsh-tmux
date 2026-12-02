@@ -97,12 +97,50 @@ struct KeptStatusLine {
     drawn: StatusCells,
 }
 
+/// What a frame with nothing drawn over its tiled panes (no floating pane, pane prompt or
+/// pane status line, menu, popup, prompt or message) is drawn from, but for the panes'
+/// contents and the status lines: the client and window sizes, the status lines' place,
+/// the part of the window shown, the panes' layout and content rectangles, their z order,
+/// list, the marked pane and base index, the border styles, indicators and lines, the fill
+/// cells, the scrollbars, the width rules and draw palette. Two frames drawn from the same
+/// layout differ only in the panes' content and the status lines (see
+/// Server::compose_frame).
+#[derive(PartialEq)]
+pub struct Layout {
+    size: (u16, u16),
+    status: (u16, bool),
+    window: (WinId, u16, u16, PaneId, bool),
+    view: (u16, u16),
+    rects: Vec<(PaneId, Rect, Rect)>,
+    zlist: Vec<PaneId>,
+    panes: Vec<PaneId>,
+    marked: Option<PaneId>,
+    base: usize,
+    borders: (Style, Style, String, String),
+    fill: [Cell; 2],
+    scrollbars: Vec<Option<super::display::Scrollbar>>,
+    widths: (Vec<(u32, u32, u16)>, bool),
+    palette: Option<[Color; 10]>,
+}
+
+/// What a tiled pane's content is drawn from, when that is only its screen and the style
+/// under it: the pane's parser stamp (vt100::Parser::stamp) and that style.
+#[derive(PartialEq)]
+pub struct PaneContent {
+    stamp: u64,
+    style: Style,
+}
+
 /// A status line's cells, the mouse range of each and the link of each (style link=).
 type StatusCells = (Vec<Cell>, Vec<Option<format::Range>>, Vec<Option<String>>);
 
 // How many status lines were drawn from their formats rather than kept.
 #[cfg(test)]
 thread_local! { static STATUS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+// How many frames were drawn over the frame shown, and how many panes they drew.
+#[cfg(test)]
+thread_local! { static DRAWN_OVER: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) }; }
 
 /// How two frames composed for the same client differ, for [`check_render`]: None when
 /// they are the same in everything the client is sent or that is kept for later frames.
@@ -332,6 +370,23 @@ impl Frame {
             x += cw;
         }
         x
+    }
+    /// Columns x..x+n of row y as in a new frame: blank, in the default style, no links.
+    fn blank(&mut self, x: u16, y: u16, n: u16) {
+        let x1 = x.saturating_add(n).min(self.w);
+        if y >= self.h || x >= x1 {
+            return;
+        }
+        let start = y as usize * self.w as usize;
+        for c in &mut self.cells[start + x as usize..start + x1 as usize] {
+            c.text.clear();
+            c.text.push(' ');
+            c.style = Style::default();
+        }
+        let gone: Vec<usize> = self.links.range(start + x as usize..start + x1 as usize).map(|(i, _)| *i).collect();
+        for i in gone {
+            self.links.remove(&i);
+        }
     }
     pub fn put_cells(&mut self, x: u16, y: u16, cells: &[Cell]) {
         for (i, c) in cells.iter().enumerate() {
@@ -757,11 +812,12 @@ const HLS: &str = "\x1b]8;%?%p1%l%tid=%p1%s%;;%p2%s\x1b\\";
 /// rows are moved, so a pane beside another one is drawn as before (tmux needs left and
 /// right margins, DECSLRM, for that). Returned when it saves drawing at least two
 /// changed rows; the rows it scrolls in are blank and are drawn as any changed row.
-fn find_scroll(prev: &Frame, next: &Frame) -> Option<(u16, u16, u16)> {
+/// `same` says which rows of `next` are as in `prev`.
+fn find_scroll(prev: &Frame, next: &Frame, same: &[bool]) -> Option<(u16, u16, u16)> {
     let h = next.h;
     let mut best: Option<(usize, (u16, u16, u16))> = None;
     // the first few changed rows that are not blank, in where they were before
-    let anchors = (0..h).filter(|&y| !next.row_eq(y, prev, y) && !next.row_blank(y)).take(2);
+    let anchors = (0..h).filter(|&y| !same[y as usize] && !next.row_blank(y)).take(2);
     for y0 in anchors {
         for j in y0 + 1..h {
             if !next.row_eq(y0, prev, j) {
@@ -772,7 +828,7 @@ fn find_scroll(prev: &Frame, next: &Frame) -> Option<(u16, u16, u16)> {
             while y0 + len + k < h && next.row_eq(y0 + len, prev, j + len) {
                 len += 1;
             }
-            let saved = (y0..y0 + len).filter(|&y| !next.row_eq(y, prev, y)).count();
+            let saved = (y0..y0 + len).filter(|&y| !same[y as usize]).count();
             if saved >= 2 && best.is_none_or(|(s, _)| saved > s) {
                 best = Some((saved, (y0, y0 + len - 1 + k, k)));
             }
@@ -1131,28 +1187,7 @@ impl Server {
         let span = |o: i32, n: u16, c: u16| (o.max(0) - o).min(n as i32) as u16..((c as i32 - o).clamp(0, n as i32)) as u16;
         let is_active = id == win.active;
         let pane_target = self.target_for_pane(id);
-        let pst = |name: &str| self.style_option(&self.opt_pane(id, name), Style::default(), pane_target, Some(cid)).unwrap_or_default();
-        // Active: active style > pane palette > window style. Inactive: window style > palette.
-        let mut wstyle = pst("window-style");
-        let own = &p.parser.callbacks().colours;
-        if is_active {
-            if let Some(c) = own.fg { wstyle.fg = c; }
-            if let Some(c) = own.bg { wstyle.bg = c; }
-            let active = pst("window-active-style");
-            if active.fg != Color::Default { wstyle.fg = active.fg; }
-            if active.bg != Color::Default { wstyle.bg = active.bg; }
-        }
-        if wstyle.fg == Color::Default { wstyle.fg = own.fg.unwrap_or(Color::Default); }
-        if wstyle.bg == Color::Default { wstyle.bg = own.bg.unwrap_or(Color::Default); }
-        let (default_fg, default_bg) = self.pane_style_colours(id);
-        if default_fg == super::theme::StyleColour::Terminal { wstyle.fg = Color::Default; }
-        if default_bg == super::theme::StyleColour::Terminal { wstyle.bg = Color::Default; }
-        let dim_ctx = vars::VarCtx { srv: self, t: pane_target, client: Some(cid), extra: HashMap::new() };
-        let mut dim = format::parse_style_with(&self.opt_pane(id, "window-style"), Style::default(), Some(&dim_ctx)).map(|p| p.dim).unwrap_or(0);
-        if is_active {
-            let active_dim = format::parse_style_with(&self.opt_pane(id, "window-active-style"), Style::default(), Some(&dim_ctx)).map(|p| p.dim).unwrap_or(0);
-            dim = active_dim;
-        }
+        let Some((wstyle, dim)) = self.pane_look(cid, wid, id) else { return };
         let dim_style = |style: &mut Style| {
             if dim != 0 {
                 style.fg = dim_default(style.fg, true, &c.terminal, dim);
@@ -1268,6 +1303,38 @@ impl Server {
                 }
             }
         }
+    }
+
+    /// The style a pane's content is drawn over (window-style and window-active-style with
+    /// the pane's own colours) and its dim level, as draw_pane_body draws it. None for a
+    /// pane that has gone.
+    fn pane_look(&self, cid: ClientId, wid: WinId, id: PaneId) -> Option<(Style, u8)> {
+        let p = self.panes.get(&id)?;
+        let is_active = self.windows.get(&wid).is_some_and(|w| w.active == id);
+        let pane_target = self.target_for_pane(id);
+        let pst = |name: &str| self.style_option(&self.opt_pane(id, name), Style::default(), pane_target, Some(cid)).unwrap_or_default();
+        // Active: active style > pane palette > window style. Inactive: window style > palette.
+        let mut wstyle = pst("window-style");
+        let own = &p.parser.callbacks().colours;
+        if is_active {
+            if let Some(c) = own.fg { wstyle.fg = c; }
+            if let Some(c) = own.bg { wstyle.bg = c; }
+            let active = pst("window-active-style");
+            if active.fg != Color::Default { wstyle.fg = active.fg; }
+            if active.bg != Color::Default { wstyle.bg = active.bg; }
+        }
+        if wstyle.fg == Color::Default { wstyle.fg = own.fg.unwrap_or(Color::Default); }
+        if wstyle.bg == Color::Default { wstyle.bg = own.bg.unwrap_or(Color::Default); }
+        let (default_fg, default_bg) = self.pane_style_colours(id);
+        if default_fg == super::theme::StyleColour::Terminal { wstyle.fg = Color::Default; }
+        if default_bg == super::theme::StyleColour::Terminal { wstyle.bg = Color::Default; }
+        let dim_ctx = vars::VarCtx { srv: self, t: pane_target, client: Some(cid), extra: HashMap::new() };
+        let mut dim = format::parse_style_with(&self.opt_pane(id, "window-style"), Style::default(), Some(&dim_ctx)).map(|p| p.dim).unwrap_or(0);
+        if is_active {
+            let active_dim = format::parse_style_with(&self.opt_pane(id, "window-active-style"), Style::default(), Some(&dim_ctx)).map(|p| p.dim).unwrap_or(0);
+            dim = active_dim;
+        }
+        Some((wstyle, dim))
     }
 
     /// A pane prompt over the last line of its pane, or the first with the status line at
@@ -1449,7 +1516,6 @@ impl Server {
         let sid = c.session?;
         let s = self.sessions.get(&sid)?;
         let (cw, ch) = (c.size.0.max(1), c.size.1.max(1));
-        let mut f = Frame::reuse(spare, cw, ch);
         let wid = s.active_window();
         let win = &self.windows[&wid];
         let nstatus = self.status_lines(Some(sid)).min(ch.saturating_sub(1));
@@ -1457,7 +1523,6 @@ impl Server {
         let oy = if top { nstatus } else { 0 };
         let (rects, _) = self.rects(wid);
         let mut cursor = None;
-        let mut status_ranges = Vec::new();
         // a window bigger than the client is shown from (px, py): client column x is
         // window column x + px (tty_window_offset)
         let view = self.view_offset(cid);
@@ -1486,6 +1551,164 @@ impl Server {
 
         // the tiled panes' content, every cell of which on the client draw_pane_body sets
         let content: Vec<(PaneId, Rect)> = rects.iter().map(|(id, r)| (*id, self.content_rect(wid, *r))).collect();
+        // Fill every unused cell; is_inside distinguishes the window from the
+        // extra client area when window-size is manual or another client is larger.
+        let fill_option = self.opt_window(Some(wid), "fill-character");
+        let fill = [false, true].map(|inside| {
+            let vars = super::vars::VarCtx { srv: self, t: active_target, client: Some(cid), extra: HashMap::from([
+                ("is_inside".into(), if inside { "1" } else { "0" }.into()),
+                ("is_outside".into(), if inside { "0" } else { "1" }.into()),
+            ]) };
+            let text = format::expand(&fill_option, &vars);
+            let spans = format::spans(&text, Style::default());
+            // window_get_fill_cell: the fill cell's colours and attributes go over
+            // the default border style (pane-border-style)
+            let over = |s: Style| Style {
+                fg: if s.fg == Color::Default { inactive_border.fg } else { s.fg },
+                bg: if s.bg == Color::Default { inactive_border.bg } else { s.bg },
+                us: if s.us == Color::Default { inactive_border.us } else { s.us },
+                attrs: inactive_border.attrs | s.attrs,
+            };
+            spans.iter().find(|s| !s.text.is_empty()).and_then(|s| s.text.chars().next().map(|ch| {
+                let ch = if text.contains("#[acs]") { match ch {
+                    '~' => '·', 'q' => '─', 'x' => '│', 'l' => '┌', 'k' => '┐', 'm' => '└', 'j' => '┘', 'n' => '┼', 't' => '├', 'u' => '┤', 'v' => '┴', 'w' => '┬', _ => ch,
+                } } else { ch };
+                if char_width(ch) == Some(1) { Cell { text: ch.to_string(), style: over(s.style) } } else { Cell { text: " ".into(), style: inactive_border } }
+            })).unwrap_or(Cell { text: " ".into(), style: inactive_border })
+        });
+        let scrollbars: Vec<_> = rects.iter().map(|(id, r)| self.pane_scrollbar(wid, *id, *r)).collect();
+        // status lines
+        let draw_status_lines = |f: &mut Frame| {
+            let mut status_ranges = Vec::new();
+            if nstatus > 0 {
+                let sy0 = if top { 0 } else { ch - nstatus };
+                let formats: Vec<String> = (0..nstatus).map(|i| self.opt_session(Some(sid), &format!("status-format[{i}]"))).collect();
+                for i in 0..nstatus {
+                    let y = sy0 + i;
+                    let custom = &formats[i as usize];
+                    // The built-in first line has a dedicated renderer for list clipping.
+                    // the default first line too: its window list is a list= of format_draw
+                    let (line, tags, links) = if !custom.is_empty() {
+                        let base = self.status_style(sid, cid);
+                        let cur = Target { sid: Some(sid), idx: Some(s.active), wid: Some(wid), pane: Some(win.active) };
+                        self.status_line(cid, i as usize, custom, base, cur, cw)
+                    } else {
+                        (vec![Cell { text: " ".into(), style: self.status_style(sid, cid) }; cw as usize], vec![None; cw as usize], vec![None; cw as usize])
+                    };
+                    f.put_cells(0, y, &line);
+                    // style link= (the status screen's own hyperlinks)
+                    for (x, uri) in links.iter().enumerate() {
+                        if let Some(uri) = uri {
+                            f.set_link(x as u16, y, Some(&style_link(uri)));
+                        }
+                    }
+                    status_ranges.push(tags);
+                }
+            }
+            status_ranges
+        };
+        // server_client_reset_state: when the active pane's cursor is outside the part of a
+        // bigger window shown, the hidden cursor is moved to the top left
+        let finish_modes = |modes: &mut Modes, cursor: Option<(u16, u16)>| {
+            let park = std::mem::take(&mut modes.park) && cursor.is_none() && view.bigger && c.prompt.is_none() && c.overlay.is_none() && !self.menus.contains_key(&wid);
+            modes.appesc = c.features.has("appesc");
+            modes.app_cursor = true;
+            modes.bracketed_paste = c.features.has("bpaste");
+            park
+        };
+
+        // A frame with nothing over its tiled panes is drawn from its layout (see Layout)
+        // and the panes' contents. When the layout is the one the frame shown was drawn
+        // from, the frame is that frame with the panes that may have changed and the
+        // status lines drawn again.
+        #[cfg(test)]
+        let old_path = OLD_PATH.get();
+        #[cfg(not(test))]
+        let old_path = false;
+        let plain = !old_path && c.prompt.is_none() && c.message.is_none() && c.overlay.is_none() && !self.menus.contains_key(&wid) && border_status == "off"
+            && self.float_rects(wid).is_empty() && rects.iter().all(|(id, _)| self.panes.get(id).is_some_and(|p| p.prompt.is_none()));
+        let pane_list = win.panes();
+        let layout = plain.then(|| Layout {
+            size: (cw, ch),
+            status: (nstatus, top),
+            window: (wid, win.sx, win.sy, win.active, win.zoomed),
+            view: (px, py),
+            rects: rects.iter().zip(&content).map(|((id, r), (_, cr))| (*id, *r, *cr)).collect(),
+            zlist: win.zlist(),
+            marked: self.marked.filter(|m| pane_list.contains(m)),
+            base: self.opt_window_num(Some(wid), "pane-base-index").max(0) as usize,
+            panes: pane_list.clone(),
+            borders: (active_border, inactive_border, indicators.clone(), lines_kind.clone()),
+            fill: fill.clone(),
+            scrollbars: scrollbars.clone(),
+            widths: crate::width::rules(),
+            palette: format::draw_palette(),
+        });
+        // each tiled pane's content, but the active pane's (drawn every time for the cursor
+        // and the terminal's modes) and those that are drawn from more than their screen
+        let contents: Vec<Option<PaneContent>> = if plain {
+            rects.iter().map(|(id, _)| {
+                let p = self.panes.get(id)?;
+                if *id == win.active || p.mode.is_some() {
+                    return None;
+                }
+                let (style, dim) = self.pane_look(cid, wid, *id)?;
+                (dim == 0).then(|| PaneContent { stamp: p.parser.stamp(), style })
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        let shown = c.prev.as_ref().filter(|p| layout.is_some() && p.layout == layout && (p.frame.w, p.frame.h) == (cw, ch) && !FROM_SCRATCH.get());
+        if let Some(shown) = shown {
+            // the frame shown: the one before it (`spare`) with the rows that changed since
+            let mut f = match (spare, &shown.changed) {
+                (Some(mut spare), Some(changed)) if (spare.w, spare.h) == (cw, ch) && changed.len() == ch as usize => {
+                    for y in (0..ch).filter(|y| changed[*y as usize]) {
+                        spare.copy_row_from(&shown.frame, y, y);
+                    }
+                    spare
+                }
+                _ => shown.frame.clone(),
+            };
+            let mut touched = vec![false; ch as usize];
+            let span = |o: i32, n: u16, c: u16| (o.max(0) - o).min(n as i32) as u16..((c as i32 - o).clamp(0, n as i32)) as u16;
+            for (i, (id, cr)) in content.iter().enumerate() {
+                if contents[i].is_some() && shown.contents.get(i) == Some(&contents[i]) {
+                    continue;
+                }
+                // the pane's cells on the client, blank as in a new frame, drawn again
+                let (x0, y0) = (cr.x as i32 - pxi, cr.y as i32 - pyi);
+                let xs = span(x0, cr.w, cw);
+                for y in span(y0, cr.h, area_h) {
+                    let row = oy + (y0 + y as i32) as u16;
+                    f.blank((x0 + xs.start as i32) as u16, row, xs.len() as u16);
+                    touched[row as usize] = true;
+                }
+                self.draw_pane_body(&mut f, cid, wid, *id, (x0, y0, cr.w, cr.h), (cw, area_h), oy, &mut modes, &mut cursor);
+                // a scrollbar shown only in copy mode is over the pane's last columns
+                if let Some(sb) = scrollbars[i] {
+                    super::display::draw_scrollbar(&mut f, sb, (-pxi, -pyi), (cw, area_h), oy);
+                    for y in span(sb.y - pyi, sb.height, area_h) {
+                        touched[(oy as i32 + sb.y - pyi + y as i32) as usize] = true;
+                    }
+                }
+                #[cfg(test)]
+                DRAWN_OVER.set((DRAWN_OVER.get().0, DRAWN_OVER.get().1 + 1));
+            }
+            #[cfg(test)]
+            DRAWN_OVER.set((DRAWN_OVER.get().0 + 1, DRAWN_OVER.get().1));
+            let sy0 = if top { 0 } else { ch - nstatus };
+            for y in sy0..sy0 + nstatus {
+                f.blank(0, y, cw);
+                touched[y as usize] = true;
+            }
+            let status_ranges = draw_status_lines(&mut f);
+            let park = finish_modes(&mut modes, cursor);
+            return Some(RenderState { frame: f, cursor, park, modes, status_ranges, spare: None, freeze: None, frozen: None, message: c.message.clone(), status_under: None,
+                layout, contents, touched: Some(touched), changed: None });
+        }
+
+        let mut f = Frame::reuse(spare, cw, ch);
         // Those cells are not filled first: the frame Frame::reuse gives is blank, and a
         // blank cell and a fill cell (one column wide either way) are the same to
         // Frame::set_parts' wide character checks, so the pane draws them the same. Tests
@@ -1513,30 +1736,8 @@ impl Server {
                 }
             }
         }
-        // Fill every unused cell; is_inside distinguishes the window from the
-        // extra client area when window-size is manual or another client is larger.
-        let fill_option = self.opt_window(Some(wid), "fill-character");
         for inside in [false, true] {
-            let vars = super::vars::VarCtx { srv: self, t: active_target, client: Some(cid), extra: HashMap::from([
-                ("is_inside".into(), if inside { "1" } else { "0" }.into()),
-                ("is_outside".into(), if inside { "0" } else { "1" }.into()),
-            ]) };
-            let text = format::expand(&fill_option, &vars);
-            let spans = format::spans(&text, Style::default());
-            // window_get_fill_cell: the fill cell's colours and attributes go over
-            // the default border style (pane-border-style)
-            let over = |s: Style| Style {
-                fg: if s.fg == Color::Default { inactive_border.fg } else { s.fg },
-                bg: if s.bg == Color::Default { inactive_border.bg } else { s.bg },
-                us: if s.us == Color::Default { inactive_border.us } else { s.us },
-                attrs: inactive_border.attrs | s.attrs,
-            };
-            let cell = spans.iter().find(|s| !s.text.is_empty()).and_then(|s| s.text.chars().next().map(|ch| {
-                let ch = if text.contains("#[acs]") { match ch {
-                    '~' => '·', 'q' => '─', 'x' => '│', 'l' => '┌', 'k' => '┐', 'm' => '└', 'j' => '┘', 'n' => '┼', 't' => '├', 'u' => '┤', 'v' => '┴', 'w' => '┬', _ => ch,
-                } } else { ch };
-                if char_width(ch) == Some(1) { Cell { text: ch.to_string(), style: over(s.style) } } else { Cell { text: " ".into(), style: inactive_border } }
-            })).unwrap_or(Cell { text: " ".into(), style: inactive_border });
+            let cell = &fill[inside as usize];
             for y in 0..area_h { for x in 0..cw {
                 if ((x as u32 + px as u32) < win.sx as u32 && (y as u32 + py as u32) < win.sy as u32) != inside {
                     continue;
@@ -1564,8 +1765,8 @@ impl Server {
         }
         let (freeze, frozen, held) = self.freeze_panes(c, &mut f, frozen, wid, &rects, (px, py), (cw, area_h), oy);
 
-        for (id, r) in &rects {
-            if let Some(sb) = self.pane_scrollbar(wid, *id, *r) { super::display::draw_scrollbar(&mut f, sb, (-pxi, -pyi), (cw, area_h), oy); }
+        for sb in scrollbars.into_iter().flatten() {
+            super::display::draw_scrollbar(&mut f, sb, (-pxi, -pyi), (cw, area_h), oy);
         }
 
         // The tiled panes' borders and status lines, built like tmux's scene
@@ -1677,32 +1878,7 @@ impl Server {
             cursor = None;
         }
 
-        // status lines
-        if nstatus > 0 {
-            let sy0 = if top { 0 } else { ch - nstatus };
-            let formats: Vec<String> = (0..nstatus).map(|i| self.opt_session(Some(sid), &format!("status-format[{i}]"))).collect();
-            for i in 0..nstatus {
-                let y = sy0 + i;
-                let custom = &formats[i as usize];
-                // The built-in first line has a dedicated renderer for list clipping.
-                // the default first line too: its window list is a list= of format_draw
-                let (line, tags, links) = if !custom.is_empty() {
-                    let base = self.status_style(sid, cid);
-                    let cur = Target { sid: Some(sid), idx: Some(s.active), wid: Some(wid), pane: Some(win.active) };
-                    self.status_line(cid, i as usize, custom, base, cur, cw)
-                } else {
-                    (vec![Cell { text: " ".into(), style: self.status_style(sid, cid) }; cw as usize], vec![None; cw as usize], vec![None; cw as usize])
-                };
-                f.put_cells(0, y, &line);
-                // style link= (the status screen's own hyperlinks)
-                for (x, uri) in links.iter().enumerate() {
-                    if let Some(uri) = uri {
-                        f.set_link(x as u16, y, Some(&style_link(uri)));
-                    }
-                }
-                status_ranges.push(tags);
-            }
-        }
+        let status_ranges = draw_status_lines(&mut f);
         // status_prompt_redraw and status_message_redraw draw over the status screen as it
         // was last drawn (sl->screen): while a prompt or message is shown the status lines
         // are not drawn again (screen_redraw_screen), so they stay as when it opened
@@ -1814,13 +1990,9 @@ impl Server {
             }
         }
 
-        // server_client_reset_state: when the active pane's cursor is outside the part of a
-        // bigger window shown, the hidden cursor is moved to the top left
-        let park = std::mem::take(&mut modes.park) && cursor.is_none() && view.bigger && c.prompt.is_none() && c.overlay.is_none() && !self.menus.contains_key(&wid);
-        modes.appesc = c.features.has("appesc");
-        modes.app_cursor = true;
-        modes.bracketed_paste = c.features.has("bpaste");
-        Some(RenderState { frame: f, cursor, park, modes, status_ranges, spare: None, freeze, frozen, message: c.message.clone(), status_under })
+        let park = finish_modes(&mut modes, cursor);
+        Some(RenderState { frame: f, cursor, park, modes, status_ranges, spare: None, freeze, frozen, message: c.message.clone(), status_under,
+            layout, contents, touched: None, changed: None })
     }
 
     /// TTY_FREEZE: while a prompt (not -C or -i, status_prompt_set) or a message (not
@@ -2047,6 +2219,19 @@ impl Server {
         c.status_ranges = next.status_ranges.clone();
         c.status_under = next.status_under.take();
         let prev = c.prev.as_ref().filter(|p| p.frame.w == next.frame.w && p.frame.h == next.frame.h);
+        // the rows that are as in the last frame: those a frame drawn over it left alone,
+        // and of the others those that compare the same (each compared once)
+        let h = next.frame.h;
+        let same: Vec<bool> = match prev {
+            Some(p) => (0..h).map(|y| next.touched.as_ref().is_some_and(|t| !t[y as usize]) || next.frame.row_eq(y, &p.frame, y)).collect(),
+            None => vec![false; h as usize],
+        };
+        if let (Some(p), Some(touched), true) = (prev, &next.touched, check_render()) {
+            if let Some(y) = (0..h).find(|&y| !touched[y as usize] && !next.frame.row_eq(y, &p.frame, y)) {
+                render_check_failed(cid, &format!("row {y} of a frame drawn over the last one was left alone but is not the last frame's"));
+            }
+        }
+        next.changed = prev.is_some().then(|| same.iter().map(|s| !s).collect());
         let mut out = String::new();
         // a full redraw writes every row (EL ends each one), so nothing is cleared first:
         // with clear-on-attach off an ED 2 would push the first screen into a terminal's
@@ -2060,7 +2245,7 @@ impl Server {
         // colours so the lines scrolled in are blank), and diff with what the terminal
         // shows then. Only a terminal that can (tty_cmd_linefeed and tty_cmd_scrollup
         // draw the region again without TTYC_CSR).
-        let scroll = prev.filter(|_| can_scroll(&c.term_caps)).and_then(|p| find_scroll(&p.frame, &next.frame));
+        let scroll = prev.filter(|_| can_scroll(&c.term_caps)).and_then(|p| find_scroll(&p.frame, &next.frame, &same));
         if let Some((top, bot, k)) = scroll {
             let region = |top: u16, bot: u16| features::string_capability(&c.term_caps, "csr", CSR, &[&top.to_string(), &bot.to_string()]);
             // tty_region_pane, the line feeds, then tty_region_off (the whole terminal)
@@ -2072,7 +2257,7 @@ impl Server {
             let shown = |p: &RenderState| match scroll {
                 Some((top, bot, k)) if y >= top && y + k <= bot => next.frame.row_eq(y, &p.frame, y + k),
                 Some((top, bot, _)) if y >= top && y <= bot => next.frame.row_blank(y),
-                _ => next.frame.row_eq(y, &p.frame, y),
+                _ => same[y as usize],
             };
             if prev.is_some_and(shown) {
                 continue;
@@ -3083,6 +3268,161 @@ mod kept_tests {
         run(&mut srv, 1, &["set", "-g", "theme", "light"]).unwrap();
         run(&mut srv, 1, &["set", "-g", "light-theme-green", "yellow"]).unwrap();
         assert_eq!(srv.client_palette(1)[green], Color::Idx(3));
+        kill(&mut srv);
+    }
+}
+
+#[cfg(test)]
+mod drawn_over_tests {
+    use super::*;
+    use super::super::pan::tests::{clients, kill, run};
+    use std::sync::atomic::Ordering;
+
+    /// Client 1 (w x h) attached to session s, split into four panes (0 top left, 1 below
+    /// it, 2 top right, 3 below that), its frames sent here.
+    fn four_panes(w: u16, h: u16) -> (Server, mpsc::Receiver<Vec<u8>>, Vec<PaneId>) {
+        let (mut srv, _) = clients((w, h), None);
+        let (tx, frames) = mpsc::channel();
+        let c = srv.clients.get_mut(&1).unwrap();
+        c.tx = tx;
+        c.closed = Default::default();
+        let (ws, hs) = (w.to_string(), (h - 1).to_string());
+        run(&mut srv, 1, &["new-session", "-d", "-s", "s", "-x", &ws, "-y", &hs]).unwrap();
+        for args in [&["split-window", "-h", "-d", "-t", "s:0.0"][..], &["split-window", "-v", "-d", "-t", "s:0.1"], &["split-window", "-v", "-d", "-t", "s:0.0"]] {
+            run(&mut srv, 1, args).unwrap();
+        }
+        let sid = *srv.sessions.keys().next().unwrap();
+        srv.attach_client(1, sid);
+        let wid = srv.client_window(1).unwrap();
+        let panes = srv.windows[&wid].panes();
+        (srv, frames, panes)
+    }
+
+    fn feed(srv: &mut Server, pane: PaneId, data: &[u8]) {
+        let g = srv.panes[&pane].generation;
+        srv.pane_data(pane, g, data);
+    }
+
+    /// Renders (every frame is checked against one composed from scratch), passes the
+    /// frames to `term` and returns how many frames and panes were drawn over the frame
+    /// shown since the last call.
+    fn show(srv: &mut Server, frames: &mpsc::Receiver<Vec<u8>>, term: &mut vt100::Parser) -> (usize, usize) {
+        let before = DRAWN_OVER.get();
+        srv.clients.get_mut(&1).unwrap().dirty = true;
+        srv.render_all();
+        srv.clients[&1].queued_bytes.store(0, Ordering::SeqCst);
+        for f in frames.try_iter().filter(|f| f[0] == S_OUTPUT) {
+            term.process(&f[5..]);
+        }
+        let after = DRAWN_OVER.get();
+        (after.0 - before.0, after.1 - before.1)
+    }
+
+    /// The terminal fed every frame shows what it would after a full redraw.
+    fn as_full_redraw(srv: &mut Server, frames: &mpsc::Receiver<Vec<u8>>, term: &vt100::Parser, what: &str) {
+        let (w, h) = srv.clients[&1].size;
+        srv.clients.get_mut(&1).unwrap().prev = None;
+        let mut full = vt100::Parser::new(nz(h), nz(w), 0);
+        show(srv, frames, &mut full);
+        assert_eq!(term.screen().contents_formatted_basic(), full.screen().contents_formatted_basic(), "{what}");
+    }
+
+    #[test]
+    fn typing_in_one_pane_draws_that_pane_and_the_status_line_again() {
+        let (mut srv, frames, panes) = four_panes(80, 24);
+        let mut term = vt100::Parser::new(nz(24), nz(80), 0);
+        // the first frame, then one drawn from scratch (none shown the same size before)
+        show(&mut srv, &frames, &mut term);
+        show(&mut srv, &frames, &mut term);
+        for (i, ch) in "typed into the active pane, あい wide and \x1b]8;;https://e/\x1b\\linked\x1b]8;;\x1b\\ text".chars().enumerate() {
+            let mut b = [0; 4];
+            feed(&mut srv, panes[0], ch.encode_utf8(&mut b).as_bytes());
+            if i % 7 == 0 {
+                feed(&mut srv, panes[0], b"\r\n");
+            }
+            assert_eq!(show(&mut srv, &frames, &mut term), (1, 1), "only the active pane");
+        }
+        as_full_redraw(&mut srv, &frames, &term, "typed");
+        kill(&mut srv);
+    }
+
+    #[test]
+    fn output_in_other_panes_draws_those_panes_again() {
+        let (mut srv, frames, panes) = four_panes(80, 24);
+        let mut term = vt100::Parser::new(nz(24), nz(80), 0);
+        show(&mut srv, &frames, &mut term);
+        show(&mut srv, &frames, &mut term);
+        // a pane scrolling, with colours and wide characters, beside the active one
+        for i in 0..40 {
+            feed(&mut srv, panes[2], format!("\x1b[3{}mline {i} あいう\x1b[m\r\n", i % 8).as_bytes());
+            assert_eq!(show(&mut srv, &frames, &mut term), (1, 2), "the active pane and pane 2");
+        }
+        feed(&mut srv, panes[1], b"one");
+        feed(&mut srv, panes[3], b"three");
+        assert_eq!(show(&mut srv, &frames, &mut term), (1, 3));
+        assert_eq!(show(&mut srv, &frames, &mut term), (1, 1), "nothing new");
+        as_full_redraw(&mut srv, &frames, &term, "other panes");
+        kill(&mut srv);
+    }
+
+    #[test]
+    fn what_changes_more_than_pane_contents_draws_the_frame_from_scratch() {
+        let (mut srv, frames, panes) = four_panes(80, 24);
+        let mut term = vt100::Parser::new(nz(24), nz(80), 0);
+        show(&mut srv, &frames, &mut term);
+        show(&mut srv, &frames, &mut term);
+        feed(&mut srv, panes[2], b"\x1b[31mred\x1b[m");
+        for i in 0..30 {
+            feed(&mut srv, panes[3], format!("history {i} \x1b[7mあ\x1b[m\r\n").as_bytes());
+        }
+        let changes: &[(&[&str], bool)] = &[
+            (&["select-pane", "-t", "s:0.2"], false),
+            (&["set", "-g", "pane-border-style", "fg=blue"], false),
+            (&["set", "-g", "pane-border-lines", "double"], false),
+            (&["set", "-g", "pane-border-indicators", "arrows"], false),
+            (&["select-pane", "-m", "-t", "s:0.1"], false),
+            (&["resize-pane", "-t", "s:0.0", "-x", "30"], false),
+            (&["set", "-g", "fill-character", "x"], false),
+            (&["set", "-g", "pane-scrollbars", "on"], false),
+            // a scrollbar's padding takes the pane's style
+            (&["set", "-p", "-t", "s:0.1", "window-style", "bg=green"], false),
+            (&["set", "-g", "pane-scrollbars", "off"], false),
+            (&["set", "-g", "status-position", "top"], false),
+            // (setting an option draws every client from scratch) a style that is a format
+            // reading what changes draws the panes again
+            (&["set", "-p", "-t", "s:0.1", "window-style", "bg=red"], false),
+            (&["set", "-g", "window-style", "#{?#{==:#{FOO},1},bg=yellow,}"], false),
+            (&["set-environment", "-g", "FOO", "1"], true),
+            (&["copy-mode", "-t", "s:0.3"], true),
+            (&["clock-mode", "-t", "s:0.1"], true),
+            (&["resize-pane", "-Z", "-t", "s:0.2"], false),
+            (&["resize-pane", "-Z", "-t", "s:0.2"], false),
+            // a scrollbar shown over a pane in copy mode is drawn over it again with it
+            (&["send-keys", "-X", "-t", "s:0.3", "cancel"], true),
+            (&["set", "-g", "pane-scrollbars", "modal"], false),
+            (&["set", "-g", "pane-scrollbars-timeout", "600000"], false),
+            (&["copy-mode", "-t", "s:0.3"], false),
+            (&["send-keys", "-X", "-t", "s:0.3", "cursor-down"], true),
+            (&["send-keys", "-X", "-t", "s:0.3", "scroll-up"], false),
+            (&["send-keys", "-X", "-t", "s:0.3", "cursor-up"], true),
+        ];
+        for (args, over) in changes {
+            run(&mut srv, 1, args).unwrap();
+            let (frames_over, _) = show(&mut srv, &frames, &mut term);
+            assert_eq!(frames_over, *over as usize, "{args:?}");
+            assert_eq!(show(&mut srv, &frames, &mut term).0, 1, "after {args:?}");
+        }
+        for i in 0..30 {
+            feed(&mut srv, panes[3], format!("line {i}\r\n").as_bytes());
+            feed(&mut srv, panes[2], format!("line {i}\r\n").as_bytes());
+            show(&mut srv, &frames, &mut term);
+        }
+        // nothing is drawn over the panes while a message is shown
+        run(&mut srv, 1, &["display-message", "-d", "0", "hello"]).unwrap();
+        feed(&mut srv, panes[2], b"more");
+        assert_eq!(show(&mut srv, &frames, &mut term).0, 0);
+        assert_eq!(show(&mut srv, &frames, &mut term).0, 0);
+        as_full_redraw(&mut srv, &frames, &term, "changes");
         kill(&mut srv);
     }
 }
