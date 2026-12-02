@@ -32,7 +32,7 @@ const TERMINAL_SEND_BUFFER: libc::c_int = 4096;
 
 /// Refuses a connection over MAX_CLIENTS (tmux has no such limit) with an error reply,
 /// as an access refusal is, so the client prints it and exits 1 rather than printing
-/// "lost server". The main loop does this: one nonblocking write of a short frame to a
+/// "server exited unexpectedly". The main loop does this: one nonblocking write of a short frame to a
 /// new connection fits in its empty socket or pipe buffer at once (the deadline only
 /// bounds one that would not). Not logged: a client retrying in a loop would grow the
 /// log without end.

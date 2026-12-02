@@ -174,6 +174,7 @@ fn run(srv: &mut Server, pane: Option<PaneId>, argv: &[&str]) -> Result<String, 
 
 /// Client side: whether a command of the list waits (`ai-wait`, `ai-run -w`), by any name
 /// that resolves to it (see [`super::client_waits`]).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn client_waits(cmds: &[Vec<String>]) -> bool {
     cmds.iter().any(|c| {
         let Some((name, args)) = c.split_first() else { return false };

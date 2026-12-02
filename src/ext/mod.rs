@@ -369,7 +369,9 @@ pub fn holds_queue(_srv: &Server, _own: &dyn Fn(&Queue) -> bool) -> bool {
 /// Client side: whether a command client running the command list `_cmds` waits in an
 /// extension command (`ai-wait`, `ai-run -w`). Ended by SIGTERM or SIGHUP, such a client
 /// exits with 128 + the signal, not with tmux's 0 for a command client: a program that
-/// kills it on a timeout of its own must not take that for success.
+/// kills it on a timeout of its own must not take that for success. (Unix only: a
+/// Windows client gets no such signal.)
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn client_waits(_cmds: &[Vec<String>]) -> bool {
     #[cfg(feature = "ext-ai-agents")]
     if ai_agents::client_waits(_cmds) {
