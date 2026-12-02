@@ -1352,7 +1352,7 @@ mod tests {
         for k in ["C-MouseDrag1Pane", "C-MouseDrag1Empty", "M-MouseDrag1Pane", "M-MouseDrag1Border", "MouseDown1Control7", "MouseDown1Control8", "MouseDown1Control9", "MouseDown3Empty", "MouseDown1Border"] {
             assert!(b["root"].contains_key(k), "{k}");
         }
-        for (table, keys) in &b {
+        for (table, keys) in b {
             for (k, bd) in keys {
                 assert!(crate::cmdparse::parse(&bd.cmd).is_ok(), "{table} {k}: {}", bd.cmd);
             }

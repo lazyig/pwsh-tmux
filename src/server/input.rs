@@ -79,7 +79,13 @@ pub struct InputState {
     pub(super) tty_appesc: bool,
 }
 
-pub fn default_bindings() -> BTreeMap<String, BTreeMap<String, Binding>> {
+/// The default key tables (key_bindings_init and the copy mode tables), parsed once.
+pub fn default_bindings() -> &'static BTreeMap<String, BTreeMap<String, Binding>> {
+    static DEFAULTS: std::sync::OnceLock<BTreeMap<String, BTreeMap<String, Binding>>> = std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(parse_default_bindings)
+}
+
+fn parse_default_bindings() -> BTreeMap<String, BTreeMap<String, Binding>> {
     let mut t: BTreeMap<String, BTreeMap<String, Binding>> = BTreeMap::new();
     for words in cmdparse::parse(include_str!("display-defaults.conf")).expect("tmux default bindings") {
         let o = opts::getopt(&words[1..], "nr", "TN").expect("default binding options");

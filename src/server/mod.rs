@@ -1372,6 +1372,7 @@ pub struct Buffer {
     pub created: u64,
 }
 
+#[derive(Clone)]
 pub struct Binding {
     pub cmd: String,
     pub repeat: bool,
@@ -1920,8 +1921,8 @@ impl Server {
             ev: Default::default(),
             buffers: Vec::new(),
             buffer_seq: 0,
-            bindings: input::default_bindings(),
-            default_tables: input::default_bindings().into_keys().collect(),
+            bindings: input::default_bindings().clone(),
+            default_tables: input::default_bindings().keys().cloned().collect(),
             messages: VecDeque::new(),
             prompt_history: Default::default(),
             jobs: HashMap::new(),
