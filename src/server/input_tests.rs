@@ -1011,22 +1011,25 @@ fn automatic_names_are_compared_as_expanded_and_set_cleaned() {
     let want = if cfg!(windows) { "a\\b _(x) c" } else { "a\\\\b _(x) c" };
     f.ev.renamed.clear();
     f.name_changed.insert(pane);
-    f.automatic_rename();
+    // (true: the loop runs change detection again at once, which fires window-renamed)
+    assert!(f.automatic_rename());
     assert_eq!(f.windows[&wid].name, want);
     assert_eq!(f.ev.renamed.get(&wid), Some(&1));
     std::thread::sleep(NAME_INTERVAL + Duration::from_millis(20));
     f.name_changed.insert(pane);
-    f.automatic_rename();
+    assert!(f.automatic_rename());
     assert_eq!(f.windows[&wid].name, want);
     assert_eq!(f.ev.renamed.get(&wid), Some(&2));
     // a name that clean_name keeps is set once
     run(&mut f, &["set-option", "-w", "automatic-rename-format", "plain"]);
     f.ev.renamed.clear();
+    let mut renamed = Vec::new();
     for _ in 0..2 {
         std::thread::sleep(NAME_INTERVAL + Duration::from_millis(20));
         f.name_changed.insert(pane);
-        f.automatic_rename();
+        renamed.push(f.automatic_rename());
     }
+    assert_eq!(renamed, [true, false]);
     assert_eq!(f.windows[&wid].name, "plain");
     assert_eq!(f.ev.renamed.get(&wid), Some(&1));
 }

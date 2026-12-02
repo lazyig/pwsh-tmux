@@ -1741,10 +1741,13 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
     let mut last_detect = Instant::now();
     // a turn skipped change detection: the loop wakes to run it by DETECT_EVERY
     let mut detect_skipped = false;
+    // the last turn left work for the next one at once (see where it is set)
+    let mut again = false;
     loop {
         // a status-interval second that has begun since the last turn is drawn in a turn
         // now: next_timeout waits for the next one
-        let mut timeout = if srv.status_timers() { Duration::ZERO } else { srv.next_timeout() };
+        let due = srv.status_timers() | std::mem::take(&mut again);
+        let mut timeout = if due { Duration::ZERO } else { srv.next_timeout() };
         // a server that never had a session goes after EXIT_EMPTY_WAIT (would_exit)
         if srv.sessions.is_empty() && !srv.had_session && started.elapsed() <= EXIT_EMPTY_WAIT {
             timeout = timeout.min(EXIT_EMPTY_WAIT - started.elapsed() + Duration::from_millis(1));
@@ -1790,8 +1793,10 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
             srv.detect_changes(None);
         }
         srv.drain_hooks();
-        // server_client_loop: check_window_name
-        srv.automatic_rename();
+        // server_client_loop: check_window_name. A window it renames has its
+        // window-renamed hook and notifications fired by the next turn's change
+        // detection, at once (window_set_name fires them as it sets the name).
+        again = srv.automatic_rename();
         srv.ev.activity.clear();
         srv.control_notify();
         srv.render_all();
@@ -1800,7 +1805,11 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
         // reply), so a command that connected as the last session went is still served
         if srv.quit || srv.would_exit(None, started.elapsed() > EXIT_EMPTY_WAIT) {
             match rx.try_recv() {
-                Ok(ev) if !srv.quit => srv.handle(ev),
+                // (and checked again at once: that may have been the last event)
+                Ok(ev) if !srv.quit => {
+                    srv.handle(ev);
+                    again = true;
+                }
                 _ => break,
             }
         }
@@ -3384,9 +3393,10 @@ impl Server {
 
     /// check_window_name for every window, each time round the loop: a window whose
     /// active pane changed is renamed at once, or when NAME_INTERVAL has passed since its
-    /// name was last checked (its timer).
-    pub(crate) fn automatic_rename(&mut self) {
+    /// name was last checked (its timer). True when it renamed a window.
+    pub(crate) fn automatic_rename(&mut self) -> bool {
         let now = Instant::now();
+        let mut renamed = false;
         let wids: Vec<WinId> = self.windows.keys().copied().collect();
         self.name_state.retain(|w, _| wids.contains(w));
         let panes = &self.panes;
@@ -3435,8 +3445,10 @@ impl Server {
                 *self.ev.renamed.entry(wid).or_default() += 1;
                 self.windows.get_mut(&wid).unwrap().name = cmds::clean_untrusted_name(&expanded);
                 self.mark_window_dirty(wid);
+                renamed = true;
             }
         }
+        renamed
     }
 
     fn shutdown(&mut self) {
