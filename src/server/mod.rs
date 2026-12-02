@@ -2539,15 +2539,18 @@ impl Server {
         }
         match kind {
             C_IDENTIFY => {
-                let a = decode_args(&payload);
-                let get = |i: usize| a.get(i).cloned().unwrap_or_default();
+                // decode_args, borrowing each argument: only what is kept is copied
+                let text = String::from_utf8_lossy(&payload);
+                let mut a: Vec<&str> = text.split('\0').collect();
+                a.pop();
+                let get = |i: usize| a.get(i).copied().unwrap_or_default();
                 let env: Vec<(String, String)> = a.iter().skip(10).filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect();
                 let ident = Identity {
                     cols: get(0).parse::<u16>().unwrap_or(80).min(MAX_SIZE),
                     rows: get(1).parse::<u16>().unwrap_or(24).min(MAX_SIZE),
                     tty: get(2) == "1",
-                    cwd: get(3),
-                    term: get(4),
+                    cwd: get(3).to_string(),
+                    term: get(4).to_string(),
                     pid: get(5).parse().unwrap_or(0),
                     // cmd_find_inside_pane falls back to $TMUX_PANE whichever server set it
                     ctx_pane: get(6).strip_prefix('%').and_then(|s| s.parse().ok()),
@@ -2558,7 +2561,7 @@ impl Server {
                 let colorterm = ident.env.iter().find(|(k, _)| k == "COLORTERM").map(|(_, v)| v.as_str()).unwrap_or("");
                 let table: Vec<String> = self.opts_server.0.iter().filter(|(k, _)| k.starts_with("terminal-features[")).map(|(_, v)| v.clone()).collect();
                 let program = ident.env.iter().find(|(k, _)| k == "TERM_PROGRAM").map(|(_, v)| v.as_str()).unwrap_or("");
-                let mut features = features::compute_named(&ident.term, program, colorterm, &table, &get(8));
+                let mut features = features::compute_named(&ident.term, program, colorterm, &table, get(8));
                 let overrides = self.opts_server.array_items("terminal-overrides").into_iter().map(|(_, v)| v).collect::<Vec<_>>();
                 let caps = features::overrides(&ident.term, &overrides, &mut features);
                 let vt100 = theme::vt100_like(&ident.term, &overrides);
