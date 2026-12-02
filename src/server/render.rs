@@ -48,6 +48,10 @@ thread_local! { static OLD_PATH: std::cell::Cell<bool> = const { std::cell::Cell
 // frame so composing does not allocate it each time (see Server::compose_into).
 thread_local! { static COVERED: std::cell::Cell<Vec<bool>> = const { std::cell::Cell::new(Vec::new()) }; }
 
+// The cells of the last scene (Scene::new), kept so each scene does not allocate (and with
+// musl, map and fault in) a buffer of its own.
+thread_local! { static SCENE_CELLS: std::cell::Cell<Vec<SceneCell>> = const { std::cell::Cell::new(Vec::new()) }; }
+
 /// The environment variable that turns [`check_render`] on in a debug build.
 pub const CHECK_RENDER_ENV: &str = "PWSH_TMUX_CHECK_RENDER";
 
@@ -945,9 +949,18 @@ struct Scene {
     cells: Vec<SceneCell>,
 }
 
+impl Drop for Scene {
+    fn drop(&mut self) {
+        SCENE_CELLS.set(std::mem::take(&mut self.cells));
+    }
+}
+
 impl Scene {
     fn new((ox, oy): (i32, i32), (sx, sy): (u16, u16), (wsx, wsy): (u16, u16)) -> Scene {
-        Scene { ox, oy, sx: sx as i32, sy: sy as i32, wsx: wsx as i32, wsy: wsy as i32, cells: vec![SceneCell::default(); sx as usize * sy as usize] }
+        let mut cells = SCENE_CELLS.take();
+        cells.clear();
+        cells.resize(sx as usize * sy as usize, SceneCell::default());
+        Scene { ox, oy, sx: sx as i32, sy: sy as i32, wsx: wsx as i32, wsy: wsy as i32, cells }
     }
 
     /// redraw_window_to_scene: the window's right and bottom edges are in the scene too
