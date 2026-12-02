@@ -362,6 +362,14 @@ fn detach_attach_and_nesting() {
     assert_eq!((status.exit_code(), status.signal()), (0, None));
     assert!(t.raw_text().contains("[detached (from session d)]"));
     assert!(!ctx.ok(&["ls"]).contains("attached"));
+    // the alternate screen is entered and left with terminfo's smcup and rmcup, which for
+    // xterm-256color push and pop the window title (tty_start_tty, tty_stop_tty)
+    #[cfg(unix)]
+    if std::process::Command::new("infocmp").args(["-1", "xterm-256color"]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("smcup=\\E[?1049h\\E[22;0;0t")) {
+        let raw = t.raw_text();
+        assert!(raw.contains("\x1b[?1049h\x1b[22;0;0t"), "{raw:?}");
+        assert!(raw.contains("\x1b[?1049l\x1b[23;0;0t\x1b[?2031l"), "{raw:?}");
+    }
     // attach again, then a second client with -d detaches the first
     let mut a = Term::attach(&ctx, &["attach", "-t", "d"], 90, 25);
     a.wait_screen("attached", |s| s.contains("[d]"));
@@ -504,6 +512,8 @@ fn server_gone_without_a_word_ends_clients_with_1() {
     let ctx = Ctx::new("lost-server");
     ctx.ok(&["new-session", "-d", "-s", "l"]);
     let server = ctx.fmt("l", "#{pid}");
+    // a killed server leaves its socket behind (kill-server at the end finds no server)
+    let socket = ctx.fmt("l", "#{socket_path}");
     let mut t = Term::attach(&ctx, &["attach", "-t", "l"], 80, 24);
     t.wait_screen("attached", |s| s.contains("[l]"));
     let control = ctx.command().args(["-C", "attach", "-t", "l"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
@@ -523,6 +533,7 @@ fn server_gone_without_a_word_ends_clients_with_1() {
     assert_eq!(out.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.ends_with("%exit server exited unexpectedly\n"), "{stdout:?}");
+    let _ = std::fs::remove_file(&socket);
 }
 
 #[test]

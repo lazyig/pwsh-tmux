@@ -465,6 +465,10 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
     // what the control client's input thread says: an empty line or the end of input
     let mut input_ends: Option<std::sync::mpsc::Receiver<()>> = None;
     let mut alternate = true;
+    // smcup and rmcup: what the server found in the terminal's terminfo entry (S_ATTACHED),
+    // else the usual alternate screen. xterm's push and pop the window title as well.
+    let mut smcup = b"\x1b[?1049h".to_vec();
+    let mut rmcup = b"\x1b[?1049l".to_vec();
     // Set while a lock command or a suspended shell owns the terminal.
     let paused = Arc::new(term::Pause::new());
     let mut size_watch: Option<term::SizeWatch> = None;
@@ -472,10 +476,11 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
     // a copy of the terminal output for the tests: on Windows ConPTY re-renders what the
     // client writes and keeps some sequences (OSC 52 queries) from the terminal
     let mut output_copy = std::env::var_os(OUTPUT_COPY).and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
-    let restore = |out: &mut std::io::Stdout, alternate: bool| {
-        // (tty_stop_tty: rmkx)
-        let _ = out.write_all(b"\x1b[?2031l\x1b[0m\x1b[?25h\x1b[?1l\x1b>\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[>4m");
-        let _ = out.write_all(if alternate { b"\x1b[?1049l" } else { b"\x1b[H\x1b[2J" });
+    let restore = |out: &mut std::io::Stdout, alternate: bool, rmcup: &[u8]| {
+        // (tty_stop_tty: rmkx, ..., rmcup or clear, then mode 2031 off)
+        let _ = out.write_all(b"\x1b[0m\x1b[?25h\x1b[?1l\x1b>\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[>4m");
+        let _ = out.write_all(if alternate { rmcup } else { b"\x1b[H\x1b[2J" });
+        let _ = out.write_all(b"\x1b[?2031l");
         let _ = out.flush();
     };
     // Only this loop reads the stream until it returns (wait_closed then only waits
@@ -512,7 +517,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                     if code != 0 {
                         // attach failed after we went raw
                         drop(raw.take());
-                        restore(&mut out, alternate);
+                        restore(&mut out, alternate, &rmcup);
                         eprintln!("{text}");
                         return 1;
                     }
@@ -567,6 +572,15 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                     hangup.set_attached();
                 }
                 alternate = payload != b"no-clear";
+                // "\0smcup\0rmcup" from a server that has them (an older one sends nothing)
+                if let [0, rest @ ..] = payload.as_slice()
+                    && let Some(i) = rest.iter().position(|b| *b == 0)
+                    && i > 0
+                    && i + 1 < rest.len()
+                {
+                    smcup = rest[..i].to_vec();
+                    rmcup = rest[i + 1..].to_vec();
+                }
                 if raw.is_none() {
                     match term::RawMode::enter() {
                         Ok(r) => raw = Some(r),
@@ -576,7 +590,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                         }
                     }
                     // the server sends the theme and colour queries (VT100-like terminals only)
-                    if alternate { let _ = out.write_all(b"\x1b[?1049h\x1b[H\x1b[2J"); }
+                    if alternate { let _ = out.write_all(&smcup); let _ = out.write_all(b"\x1b[H\x1b[2J"); }
                     else {
                         // Scroll the previous terminal contents into scrollback (tmux scrolls
                         // sy + 1 lines with indn, which the terminal caps at its height).
@@ -645,7 +659,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
             Ok((S_EXEC, p)) => {
                 // detach-client -E: the shell command replaces the client
                 drop(raw.take());
-                restore(&mut out, alternate);
+                restore(&mut out, alternate, &rmcup);
                 let p = String::from_utf8_lossy(&p).into_owned();
                 let (cmd, shell) = p.split_once('\0').unwrap_or((p.as_str(), ""));
                 let shell = if shell.is_empty() { crate::server::procinfo::default_shell() } else { shell.to_string() };
@@ -663,7 +677,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
             }
             Ok((S_EXIT, p)) => {
                 drop(raw.take());
-                restore(&mut out, alternate);
+                restore(&mut out, alternate, &rmcup);
                 let (msg, code) = split_exit(&p);
                 println!("{}", String::from_utf8_lossy(msg));
                 // The input thread is blocked in a terminal read; exit without joining it.
@@ -672,7 +686,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
             Ok((S_SUSPEND, _)) => {
                 paused.set(true);
                 drop(raw.take());
-                restore(&mut out, alternate);
+                restore(&mut out, alternate, &rmcup);
                 #[cfg(unix)]
                 unsafe {
                     hangup.set_suspended(true);
@@ -680,7 +694,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                     hangup.set_suspended(false);
                 }
                 raw = term::RawMode::enter().ok();
-                if alternate { let _ = out.write_all(b"\x1b[?1049h"); }
+                if alternate { let _ = out.write_all(&smcup); }
                 let _ = out.flush();
                 let (c, r) = term::size();
                 post(C_RESIZE, &encode_size(c, r));
@@ -702,11 +716,11 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 // give the reader a moment to leave its wait
                 thread::sleep(Duration::from_millis(150));
                 drop(raw.take());
-                restore(&mut out, alternate);
+                restore(&mut out, alternate, &rmcup);
                 let cmd = String::from_utf8_lossy(&p).into_owned();
                 let _ = crate::server::procinfo::shell_command(&cmd).status();
                 raw = term::RawMode::enter().ok();
-                if alternate { let _ = out.write_all(b"\x1b[?1049h"); }
+                if alternate { let _ = out.write_all(&smcup); }
                 let _ = out.flush();
                 paused.set(false);
                 if let Some(watch) = size_watch {
@@ -725,7 +739,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 // ends the client with the same status.
                 if attached {
                     drop(raw.take());
-                    restore(&mut out, alternate);
+                    restore(&mut out, alternate, &rmcup);
                     match hangup.ending() {
                         Some(term::Ending::LostTty) => { let _ = writeln!(out, "[lost tty]"); }
                         Some(term::Ending::Terminated) => { let _ = writeln!(out, "[terminated]"); }
@@ -748,7 +762,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 let was_attached = raw.is_some();
                 drop(raw.take());
                 if was_attached {
-                    restore(&mut out, alternate);
+                    restore(&mut out, alternate, &rmcup);
                     println!("[server exited unexpectedly]");
                 } else if g.control > 0 {
                     let _ = out.write_all(b"%exit server exited unexpectedly\n");

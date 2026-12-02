@@ -1378,6 +1378,19 @@ impl Client {
         }
     }
 
+    /// S_ATTACHED's payload when the client uses the alternate screen: "\0smcup\0rmcup"
+    /// from the terminal's terminfo entry (tty_start_tty and tty_stop_tty send those;
+    /// xterm's also push and pop the window title), or nothing, for the client's usual
+    /// alternate screen. A client of an older release takes any payload but "no-clear"
+    /// for the usual alternate screen.
+    pub fn alternate_screen(&self) -> Vec<u8> {
+        let cap = |name: &str| self.term_caps.get(name).filter(|v| !v.is_empty() && !v.contains('\0'));
+        match (self.control, cap("smcup"), cap("rmcup")) {
+            (0, Some(smcup), Some(rmcup)) => format!("\0{smcup}\0{rmcup}").into_bytes(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Sends a control client's deferred exit.
     pub fn finish_exit(&self) {
         let Some(msg) = self.ctl.deferred_exit.borrow_mut().take() else { return };
@@ -4101,7 +4114,8 @@ impl Server {
         c.dirty = true;
         c.set_key_table(&default_table);
         if !was_attached {
-            c.send(S_ATTACHED, if clear { b"" } else { b"no-clear" });
+            let payload = if clear { c.alternate_screen() } else { b"no-clear".to_vec() };
+            c.send(S_ATTACHED, &payload);
             self.start_terminal_queries(cid);
         }
         let writable = !self.client_is_readonly(Some(cid));
