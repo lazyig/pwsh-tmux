@@ -3142,7 +3142,7 @@ impl Server {
         if self.waits_resumable() {
             t = Duration::ZERO;
         }
-        if let Some(d) = self.block_deadline() {
+        for d in [self.block_deadline(), self.defer_deadline(now)].into_iter().flatten() {
             t = t.min(d.saturating_duration_since(now));
         }
         let now_us = now_us();

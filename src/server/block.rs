@@ -332,6 +332,18 @@ impl Server {
     pub(super) fn block_deadline(&self) -> Option<Instant> {
         self.clients.values().filter_map(|c| c.block.tick).min()
     }
+
+    /// When the render of a deferred client will have waited long enough for it to be
+    /// blocked (block_maybe), while that is still ahead: the loop renders then, since
+    /// nothing else need wake it once the panes are quiet and the queue does not drain
+    /// (tmux blocks as the output comes). Once past, the render after it has looked, and
+    /// the backlog grows only with pane output, which is rendered as it comes.
+    pub(super) fn defer_deadline(&self, now: Instant) -> Option<Instant> {
+        self.clients.values().filter(|c| c.block.deferred && !c.block.active())
+            .filter_map(|c| c.block.deferred_since.map(|t| t + if c.block.slow { BLOCK_BEHIND } else { BLOCK_INTERVAL }))
+            .filter(|d| *d > now)
+            .min()
+    }
 }
 
 #[cfg(test)]
@@ -439,6 +451,43 @@ mod tests {
             }
             kill(&mut srv);
         }
+    }
+
+    /// A deferred client with the start threshold of pane output it has not been shown is
+    /// blocked once its render has waited long enough, though the pane has gone quiet:
+    /// the loop wakes for it then, and not again once that is past.
+    #[test]
+    fn the_loop_wakes_to_block_a_deferred_client() {
+        let (mut srv, _output, pane) = stopped();
+        let start = block_start((120, 32));
+        let mut from = 0;
+        while srv.clients[&1].block.pending < start as u64 {
+            from += 50;
+            feed(&mut srv, pane, from, 50);
+            let c = srv.clients.get_mut(&1).unwrap();
+            c.block.deferred_since = c.block.deferred_since.map(|_| Instant::now());
+            srv.render_all();
+        }
+        let c = srv.clients.get_mut(&1).unwrap();
+        assert!(c.block.deferred && !c.block.active());
+        // quiet from here: the render waits an interval, or BLOCK_BEHIND when slow
+        for (slow, wait) in [(false, BLOCK_INTERVAL), (true, BLOCK_BEHIND)] {
+            let c = srv.clients.get_mut(&1).unwrap();
+            c.block.slow = slow;
+            let since = Instant::now();
+            c.block.deferred_since = Some(since);
+            assert_eq!(srv.defer_deadline(since), Some(since + wait));
+            assert!(srv.next_timeout() <= wait);
+        }
+        // once past, the render then has looked: no wake for it any more
+        let c = srv.clients.get_mut(&1).unwrap();
+        c.block.slow = false;
+        behind(&mut srv);
+        assert_eq!(srv.defer_deadline(Instant::now()), None);
+        srv.render_all();
+        assert!(srv.clients[&1].block.active());
+        assert_eq!(srv.defer_deadline(Instant::now()), None);
+        kill(&mut srv);
     }
 
     /// While frames are queued nothing more is rendered; what the client is not shown
