@@ -249,6 +249,9 @@ static ENDED_BY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::ne
 /// Set while the client is stopped for suspend-client (client_suspended).
 #[cfg(unix)]
 static SUSPENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set once the server has attached the client to its terminal (client_attached).
+#[cfg(unix)]
+static ATTACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The connection the signals shut down, while a `Hangup` holds it (else -1).
 #[cfg(unix)]
 static HUP_SOCKET: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
@@ -265,6 +268,18 @@ pub enum Ending {
     TerminatedSuspended = 3,
 }
 
+/// How long the client has to leave once a signal has ended it, before `on_alarm` ends
+/// it at once.
+#[cfg(unix)]
+const ENDING_GRACE_SECS: libc::c_uint = 1;
+
+/// The exit status of a client a signal ended (client_signal sets client_exitval): 1 for
+/// an attached client, else 0. Async-signal-safe.
+#[cfg(unix)]
+fn ending_status() -> i32 {
+    if ATTACHED.load(std::sync::atomic::Ordering::SeqCst) { 1 } else { 0 }
+}
+
 #[cfg(unix)]
 extern "C" fn on_end(sig: libc::c_int) {
     use std::sync::atomic::Ordering;
@@ -278,17 +293,23 @@ extern "C" fn on_end(sig: libc::c_int) {
     let before = ENDED_BY.swap(ending as i32, Ordering::SeqCst);
     let fd = HUP_SOCKET.load(Ordering::SeqCst);
     keeping_errno(|| unsafe {
-        // a second SIGTERM kills as SIGTERM used to: the client may be blocked writing
-        // to a terminal that has stopped reading, where the shut connection goes unseen
-        if sig == libc::SIGTERM && before != 0 && before != Ending::LostTty as i32 {
-            libc::signal(libc::SIGTERM, libc::SIG_DFL);
-            libc::raise(libc::SIGTERM);
-            return;
-        }
         if fd >= 0 {
             libc::shutdown(fd, libc::SHUT_RDWR);
         }
+        // The shut connection ends the client once its main thread reads it. A client
+        // blocked writing to a terminal that has stopped reading never gets there: the
+        // alarm ends it a second later all the same (once, from the first signal).
+        if before == 0 {
+            libc::alarm(ENDING_GRACE_SECS);
+        }
     });
+}
+
+/// SIGALRM after a signal ended the client and it has not left: it exits with the status
+/// it would have left with, printing nothing (its output may be what is stuck).
+#[cfg(unix)]
+extern "C" fn on_alarm(_: libc::c_int) {
+    unsafe { libc::_exit(ending_status()) };
 }
 
 /// Catches SIGHUP and SIGTERM, whatever the client inherited for them (SIGHUP is
@@ -297,17 +318,21 @@ extern "C" fn on_end(sig: libc::c_int) {
 /// notes the signal and shuts the connection `socket` down (shutdown is
 /// async-signal-safe), which ends a read of it: a read it interrupts is restarted
 /// (SA_RESTART) and finds the end. It needs no thread or pipe, whose setup would cost
-/// every command client time. The handlers are reset by exec, so commands the client
+/// every command client time. It also sets an alarm, whose handler exits a client that
+/// has not left a second later. The handlers are reset by exec, so commands the client
 /// runs get the signals' defaults as tmux's do. The returned `Hangup` must be dropped
-/// before `socket` closes; after that a signal is only noted.
+/// before `socket` closes; after that a signal is only noted (and the alarm set).
 #[cfg(unix)]
 pub fn on_hangup(socket: &impl std::os::unix::io::AsRawFd) -> Hangup {
     HUP_SOCKET.store(socket.as_raw_fd(), std::sync::atomic::Ordering::SeqCst);
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_end as extern "C" fn(libc::c_int) as libc::sighandler_t;
         sa.sa_flags = libc::SA_RESTART;
         libc::sigemptyset(&mut sa.sa_mask);
+        // first, so no signal sets the alarm before it is caught
+        sa.sa_sigaction = on_alarm as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::sigaction(libc::SIGALRM, &sa, std::ptr::null_mut());
+        sa.sa_sigaction = on_end as extern "C" fn(libc::c_int) as libc::sighandler_t;
         if libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut()) != 0 {
             HUP_SOCKET.store(-1, std::sync::atomic::Ordering::SeqCst);
         }
@@ -335,6 +360,16 @@ impl Hangup {
     /// Marks the client stopped for suspend-client, or running again.
     pub fn set_suspended(&self, suspended: bool) {
         SUSPENDED.store(suspended, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Marks the client attached to its terminal (MSG_READY).
+    pub fn set_attached(&self) {
+        ATTACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The exit status of the client the signal ended (see `ending`).
+    pub fn status(&self) -> i32 {
+        ending_status()
     }
 }
 

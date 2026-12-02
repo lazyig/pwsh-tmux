@@ -534,6 +534,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 #[cfg(unix)]
                 {
                     attached = true;
+                    hangup.set_attached();
                 }
                 alternate = payload != b"no-clear";
                 if raw.is_none() {
@@ -683,7 +684,8 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 // client_signal, then client_main: an attached client leaves with
                 // "[lost tty]" (SIGHUP) or "[terminated]" (SIGTERM, with no reason while
                 // it is suspended), and 1; any other just ends (a control client with
-                // its %exit), with 0
+                // its %exit), with 0. (Should this not get done, the signal's alarm
+                // ends the client with the same status.)
                 if attached {
                     drop(raw.take());
                     restore(&mut out, alternate);
@@ -693,7 +695,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                         _ => {}
                     }
                     let _ = out.flush();
-                    std::process::exit(1);
+                    std::process::exit(hangup.status());
                 }
                 if g.control > 0 {
                     let _ = out.write_all(b"%exit\n");
@@ -702,7 +704,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                     }
                     let _ = out.flush();
                 }
-                std::process::exit(0);
+                std::process::exit(hangup.status());
             }
             Err(_) => {
                 // CLIENT_EXIT_LOST_SERVER: the connection ended with no exit message

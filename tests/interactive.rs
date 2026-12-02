@@ -431,7 +431,7 @@ fn sigterm_ends_clients_like_tmux() {
         let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let pid = child.id().to_string();
         // a SIGTERM before the client has caught it is ignored: send it until it goes
-        // (once caught, a second one kills it, so wait between them)
+        // (wait between them: once caught, one is enough)
         let start = std::time::Instant::now();
         while child.try_wait().unwrap().is_none() {
             assert!(start.elapsed() < Duration::from_secs(20), "{args:?} did not exit on SIGTERM");
@@ -449,6 +449,49 @@ fn sigterm_ends_clients_like_tmux() {
         assert!(if printed.is_empty() { stdout.is_empty() } else { stdout.ends_with(printed) }, "{args:?} printed {stdout:?}");
         assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{args:?}");
     }
+}
+
+/// SIGTERM ends a client blocked writing to a terminal that has stopped reading, where
+/// the connection the handler shuts down goes unseen: a second later, with the status it
+/// would have left with (1 when attached). tmux's client never writes to the terminal.
+#[cfg(target_os = "linux")]
+#[test]
+fn sigterm_ends_a_client_stuck_on_its_terminal() {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    use std::time::Instant;
+    let ctx = Ctx::new("sigterm-stuck");
+    // output enough to fill a terminal that is not read
+    ctx.ok(&["new-session", "-d", "-s", "s", "-x", "200", "-y", "50", "while :; do seq 1 2000; sleep 0.05; done"]);
+    let pair = native_pty_system().openpty(PtySize { rows: 50, cols: 200, pixel_width: 0, pixel_height: 0 }).unwrap();
+    let mut cb = CommandBuilder::new(binary());
+    cb.args(["attach", "-t", "s"]);
+    isolate_pty(&mut cb);
+    cb.env("PWSH_TMUX_SOCKET", &ctx.socket);
+    cb.env("TERM", "xterm-256color");
+    let mut child = pair.slave.spawn_command(cb).unwrap();
+    drop(pair.slave);
+    // nothing reads the terminal (pair.master): wait until the client is blocked writing
+    // to it (its main thread in write(2) to stdout)
+    let pid = child.process_id().unwrap();
+    let writing = || std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/syscall")).ok()
+        .is_some_and(|s| s.split(' ').take(2).eq([libc::SYS_write.to_string().as_str(), "0x1"]));
+    wait_for("the client to block writing to its terminal", || {
+        std::thread::sleep(Duration::from_millis(200));
+        writing() && { std::thread::sleep(Duration::from_millis(300)); writing() }
+    });
+    let sent = Instant::now();
+    std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status().unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(sent.elapsed() < Duration::from_secs(10), "the client did not exit on SIGTERM");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!((status.exit_code(), status.signal()), (1, None));
+    // the server saw it go
+    wait_for("detached", || ctx.ok(&["list-clients"]).is_empty());
+    drop(pair.master);
 }
 
 /// A server that dies without telling its clients (CLIENT_EXIT_LOST_SERVER): each
