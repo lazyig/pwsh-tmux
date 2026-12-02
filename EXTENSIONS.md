@@ -335,8 +335,8 @@ twice. When lines that were not read have been dropped from the top of the histo
 follow: `-s` prints its screen whole (not the history under it) and keeps the position.
 
 Waits never hold up the server: the client's command waits, and the server checks it
-when the pane has output, when its command exits and once a second (`-i` and `-T` are
-checked then, so they are up to a second late). A pane closed while something waits for
+when the pane has output, when its command exits, and when `-i` or `-T` is up (the
+server wakes for that time, not once a second). A pane closed while something waits for
 it counts as ended by SIGHUP (`exited signal 1`, `[exit signal 1]`), as `new-pane -W`
 has it. When the waiting client goes (Ctrl-C), the wait goes with it; an `ai-run -w`
 pane then stays, dead once its command exits (`ai-kill` it). When the server exits
@@ -372,8 +372,8 @@ by mistake, it is **not a security boundary**.
 4. `idle` otherwise.
 
 `waiting` comes only from `@ai_state`. When a pane's `@ai_state` becomes `waiting`
-(checked once a second) its window gets a bell, once, through tmux's alerts:
-`monitor-bell`, `bell-action`, `visual-bell`, the `alert-bell` hook and
+(seen right after the command that sets it) its window gets a bell, once, through
+tmux's alerts: `monitor-bell`, `bell-action`, `visual-bell`, the `alert-bell` hook and
 `#{window_bell_flag}` apply, and `#{window_flags}` shows `!`. catppuccin's window tabs
 (ext-catppuccin) give every part its own colours, so `window-status-bell-style` does not
 show through, in tmux as here; `set -g @catppuccin_window_flags icon` makes them show a

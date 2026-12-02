@@ -13,11 +13,13 @@
 //! - Waits (`ai-wait`, `ai-run -w`) never block the server loop: the command returns
 //!   `Err("\0ext-wait\0<token>")`, `run_queue` hands the rest of the client's queue to
 //!   [`park`], and the wait is checked when the pane has output ([`pane_output`]), when
-//!   its command exits ([`pane_exited`]) and once a second ([`tick`]: idle time,
-//!   timeouts, panes that have gone). Then the queue continues from the pending queues
-//!   (its output in the client's), or is finished with an error. A waiting queue holds
-//!   its client's later items back ([`holds_queue`]), and goes with its client
-//!   ([`client_lost`]); when the server exits the waits fail ([`server_exiting`]).
+//!   its command exits ([`pane_exited`]) and by [`tick`] (idle time, timeouts, panes that
+//!   have gone), which runs each time round the server loop; the loop sleeps until the
+//!   next of those is due ([`deadline`]), as it has no once-a-second tick. Then the queue
+//!   continues from the pending queues (its output in the client's), or is finished
+//!   with an error. A waiting queue holds its client's later items back
+//!   ([`holds_queue`]), and goes with its client ([`client_lost`]); when the server
+//!   exits the waits fail ([`server_exiting`]).
 
 mod text;
 
@@ -259,6 +261,34 @@ fn run_output(srv: &Server, pane: PaneId, status: Option<i32>) -> Outcome {
     Outcome::Out(out, code)
 }
 
+/// When `w` ends by the clock: its timeout, or `-i` seconds after the pane's last output
+/// (or the start of the wait). Now when the pane it waits for has gone, or the client
+/// whose queue it holds (what [`check`] and [`tick`] end at once).
+fn wait_deadline(srv: &Server, w: &Wait, now: Instant) -> Option<Instant> {
+    if w.queue.as_ref().is_some_and(|q| client_gone(srv, q)) {
+        return Some(now);
+    }
+    let Some(p) = srv.panes.get(&w.pane).filter(|p| p.generation == w.generation) else { return Some(now) };
+    let idle = match &w.what {
+        // (a time too far off to be told apart from no time)
+        What::Wait { idle: Some(idle), .. } => w.started.max(p.last_output).checked_add(*idle),
+        _ => None,
+    };
+    [w.deadline, idle].into_iter().flatten().min()
+}
+
+/// When [`tick`] next has work to do: the first wait to end by the clock, or now when a
+/// pane's `@ai_state` has become or stopped being `waiting` since the last look (its
+/// bell rings in [`tick`], whatever set the option, even a command run after this turn's
+/// tick).
+pub fn deadline(srv: &Server) -> Option<Instant> {
+    let now = Instant::now();
+    if waiting_changed(srv) {
+        return Some(now);
+    }
+    srv.ext.agents.waits.iter().filter_map(|w| wait_deadline(srv, w, now)).min()
+}
+
 /// Whether wait `w` is over now, looking at the pane's text (`output`) or the clock.
 fn check(srv: &mut Server, i: usize, output: bool, clock: bool) -> Option<Outcome> {
     let now = Instant::now();
@@ -284,8 +314,10 @@ fn check(srv: &mut Server, i: usize, output: bool, clock: bool) -> Option<Outcom
     None
 }
 
-/// Checks the waits (on `pane` only, if given) and ends those that are over.
-fn check_all(srv: &mut Server, pane: Option<PaneId>, output: bool, clock: bool) {
+/// Checks the waits (on `pane` only, if given) and ends those that are over. Whether
+/// one was finished with an error (a timeout).
+fn check_all(srv: &mut Server, pane: Option<PaneId>, output: bool, clock: bool) -> bool {
+    let mut failed = false;
     let mut i = 0;
     while i < srv.ext.agents.waits.len() {
         if pane.is_some_and(|p| srv.ext.agents.waits[i].pane != p) {
@@ -293,19 +325,20 @@ fn check_all(srv: &mut Server, pane: Option<PaneId>, output: bool, clock: bool) 
             continue;
         }
         match check(srv, i, output, clock) {
-            Some(outcome) => {
-                if let Some(q) = finish(srv, i, outcome) {
-                    srv.ev.pending.push_back(q);
-                }
-            }
+            Some(outcome) => match finish(srv, i, outcome) {
+                Some(q) => srv.ev.pending.push_back(q),
+                None => failed = true,
+            },
             None => i += 1,
         }
     }
+    failed
 }
 
 /// Output was parsed into `pane`.
 pub fn pane_output(srv: &mut Server, pane: PaneId) {
     if srv.ext.agents.waits.iter().any(|w| w.pane == pane && matches!(&w.what, What::Wait { re: Some(_), .. })) {
+        // (only a match ends a wait here: nothing fails)
         check_all(srv, Some(pane), true, false);
     }
 }
@@ -354,21 +387,52 @@ pub fn server_exiting(srv: &mut Server) {
     }
 }
 
-/// Once a second: idle times and timeouts, waits whose client has gone (dropped, as
-/// wait-for drops them; [`client_lost`] drops them at once, this is a safety net), read
-/// positions of panes that have gone, and the bell for panes that started waiting.
+/// Whether the client of queue `q` has gone.
+fn client_gone(srv: &Server, q: &Queue) -> bool {
+    q.ctx.reply.or(q.ctx.client).is_none_or(|c| !srv.clients.contains_key(&c))
+}
+
+/// Each time round the server loop (it wakes for [`deadline`]): idle times and timeouts,
+/// waits whose client has gone (dropped, as wait-for drops them; [`client_lost`] drops
+/// them at once, this is a safety net), read positions of panes that have gone, and the
+/// bell for panes that started waiting.
 pub fn tick(srv: &mut Server) {
-    let gone = |srv: &Server, q: &Option<Queue>| q.as_ref().is_some_and(|q| q.ctx.reply.or(q.ctx.client).is_none_or(|c| !srv.clients.contains_key(&c)));
-    let keep: Vec<bool> = srv.ext.agents.waits.iter().map(|w| !gone(srv, &w.queue)).collect();
-    let mut keep = keep.into_iter();
-    srv.ext.agents.waits.retain(|_| keep.next().unwrap_or(true));
-    check_all(srv, None, false, true);
+    if srv.ext.agents.waits.iter().any(|w| w.queue.as_ref().is_some_and(|q| client_gone(srv, q))) {
+        let keep: Vec<bool> = srv.ext.agents.waits.iter().map(|w| !w.queue.as_ref().is_some_and(|q| client_gone(srv, q))).collect();
+        let mut keep = keep.into_iter();
+        srv.ext.agents.waits.retain(|_| keep.next().unwrap_or(true));
+    }
+    let now = Instant::now();
+    if srv.ext.agents.waits.iter().any(|w| wait_deadline(srv, w, now).is_some_and(|d| d <= now)) {
+        // a wait that failed (timeout) lets its client's later items go: they run now, as
+        // they do when a queue ends in run_queue; with queues pending (one may be a wait's
+        // that continues, which they must follow) run_queue runs them after those
+        if check_all(srv, None, false, true) && srv.ev.pending.is_empty() {
+            srv.drain_clients();
+        }
+    }
     let live = |srv: &Server, p: &PaneId| srv.panes.contains_key(p);
     let stale: Vec<(Option<PaneId>, PaneId)> = srv.ext.agents.cursors.keys().filter(|(r, p)| !live(srv, p) || r.is_some_and(|r| !live(srv, &r))).copied().collect();
     for k in stale {
         srv.ext.agents.cursors.remove(&k);
     }
-    ring_waiting(srv);
+    if waiting_changed(srv) {
+        ring_waiting(srv);
+    }
+}
+
+/// Whether the panes whose `@ai_state` is `waiting` are not those of the last look
+/// ([`ring_waiting`]), without making the set.
+fn waiting_changed(srv: &Server) -> bool {
+    let last = &srv.ext.agents.waiting;
+    let mut n = 0;
+    for p in srv.panes.values().filter(|p| p.options.get("@ai_state") == Some("waiting")) {
+        if !last.contains(&(p.id, p.generation)) {
+            return true;
+        }
+        n += 1;
+    }
+    n != last.len()
 }
 
 /// Panes whose `@ai_state` became `waiting` since the last look: a bell in their window,
@@ -406,6 +470,11 @@ pub fn queue_item(srv: &mut Server, cmd: &[String]) -> bool {
     let generation: Option<u32> = cmd.get(2).and_then(|g| g.parse().ok());
     if let Some(pane) = pane.filter(|p| srv.panes.get(p).is_some_and(|p| Some(p.generation) == generation && p.dead.is_some())) {
         let _ = run(srv, None, &["kill-pane", "-t", &format!("%{pane}")]);
+        // the events of the pane closed (window-layout-changed, a window or session gone)
+        // now, as a command's after it (groups synchronized): this item is no command the
+        // queue checks after, and the server loop may sleep until its next event
+        srv.sync_groups();
+        srv.detect_changes(None);
     }
     true
 }
@@ -725,7 +794,7 @@ fn ls_json(srv: &Server) -> String {
 const HELP: &str = "\
 pwsh-tmux commands for AI agents (ext-ai-agents). Run them from inside a pane: the
 pane you run them from ($PWSH_TMUX_PANE) is \"the caller\". Times are seconds
-(decimals allowed); waits are checked on output and once a second.
+(decimals allowed); waits are checked on output, on exit and when -i or -T is up.
 
 ai-run [-kWw] [-c dir] [-n name] [-T secs] command [arg ...]
     Runs the command in a new pane next to the caller (a new window with -W, or when

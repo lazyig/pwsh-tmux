@@ -279,6 +279,31 @@ fn ai_wait_reports_the_exit() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "exited signal 1\n");
 }
 
+/// -T and -i end a wait when they are up: the server loop has no once-a-second tick, so
+/// it wakes for them (several in a row, so none can ride on an unrelated wake-up such as
+/// ext-ai-sessions' look every five seconds).
+#[test]
+fn waits_end_when_their_time_is_up() {
+    let ag = Ag::new("agents-wait-time");
+    let p = ag.spawn(&[sleeper()]);
+    let timed = |args: &[&str], ok: bool| {
+        let start = Instant::now();
+        let o = ag.run_as(Some(&ag.me), args);
+        let took = start.elapsed();
+        assert_eq!(o.ok, ok, "{args:?}: {}{}", o.stdout, o.stderr);
+        assert!(took >= Duration::from_millis(900) && took < Duration::from_millis(2500), "{args:?} took {took:?}");
+        o
+    };
+    for _ in 0..3 {
+        assert!(timed(&["ai-wait", "-t", &p, "-p", "never-printed", "-T", "1"], false).stderr.contains("timeout"));
+    }
+    for _ in 0..2 {
+        assert_eq!(timed(&["ai-wait", "-t", &p, "-i", "1", "-T", "30"], true).stdout, "idle\n");
+    }
+    let o = timed(&["ai-run", "-w", "-T", "1", sleeper()], false);
+    assert!(o.stderr.contains("timeout") && o.stdout.starts_with('%'), "{}{}", o.stdout, o.stderr);
+}
+
 #[test]
 fn ai_read_s_prints_only_what_is_new() {
     let ag = Ag::new("agents-read");
@@ -472,6 +497,31 @@ fn a_pane_that_starts_waiting_rings_its_window_once() {
     assert_eq!(ag.fmt("w:3", "#{window_bell_flag}"), "0");
 }
 
+/// `@ai_state` set by a command that runs after the server loop has looked for waiting
+/// panes in its turn (a hook on the pane's output, here its title) still rings at once:
+/// no other event comes to wake the loop (the pane prints nothing more, and the bells
+/// are counted in a file: a command's connection would be an event).
+#[cfg(unix)]
+#[test]
+fn a_hook_on_output_that_sets_waiting_rings() {
+    let ag = Ag::new("agents-bell-hook");
+    let dir = ag.dir.to_string_lossy().into_owned();
+    let script = stepper(&[], &[("t0", &[], Some("\\033]2;wait0\\007")), ("t1", &[], Some("\\033]2;wait1\\007")), ("t2", &[], Some("\\033]2;wait2\\007"))]);
+    ag.ctx.ok(&["new-window", "-d", "-t", "w:2", "-c", &dir, &script]);
+    // (no name check after the output either, whose timer would wake the loop)
+    ag.ctx.ok(&["set", "-w", "-t", "w:2", "automatic-rename", "off"]);
+    let bells = ag.dir.join("bells");
+    ag.ctx.ok(&["set-hook", "-g", "alert-bell", &format!("run-shell -b 'echo rang >> {}'", bells.display())]);
+    ag.ctx.ok(&["set-hook", "-g", "pane-title-changed", "set -p -t w:2 @ai_state waiting"]);
+    for i in 0..3 {
+        ag.ctx.ok(&["set", "-p", "-t", "w:2", "@ai_state", "working"]);
+        ag.step(&format!("t{i}"));
+        std::thread::sleep(Duration::from_millis(1500));
+        let rang = std::fs::read_to_string(&bells).unwrap_or_default().lines().count();
+        assert_eq!(rang, i + 1, "round {i}, title {}", ag.fmt("w:2", "#{pane_title}"));
+    }
+}
+
 #[test]
 fn ai_help_documents_the_commands() {
     let ag = Ag::new("agents-help");
@@ -518,6 +568,48 @@ fn ai_run_w_closes_the_pane_after_its_pane_died_hook() {
     // the hook ran on the dead pane, before ai-run closed it
     assert_eq!(ag.ctx.ok(&["show", "-gv", "@died"]).trim(), format!("[{pane}] [{pane}] [5]"));
     wait_for("the pane to close", || !ag.exists(pane));
+}
+
+/// The pane `ai-run -w` closes after its output: what that changes is reported at once
+/// (here its window closing, to a control client), as after a command, though no event
+/// follows to wake the server loop (a control client's command: the client stays).
+#[cfg(unix)]
+#[test]
+fn ai_run_w_reports_the_close_at_once() {
+    use std::io::{BufRead, BufReader, Write};
+    let ag = Ag::new("agents-run-close");
+    let mut c = ag.ctx.command();
+    c.current_dir(&ag.dir).env("PWSH_TMUX", "test").env("PWSH_TMUX_PANE", &ag.me).args(["-C", "attach", "-t", "w"]);
+    let mut child = c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let out = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if tx.send((Instant::now(), line)).is_err() {
+                break;
+            }
+        }
+    });
+    let mut stdin = child.stdin.take().unwrap();
+    for round in 0..3 {
+        writeln!(stdin, "ai-run -w -W 'sleep 0.3; echo done{round}'").unwrap();
+        stdin.flush().unwrap();
+        // the window closed within a second of the output
+        let mut exited = None::<Instant>;
+        loop {
+            let left = exited.map_or(Duration::from_secs(20), |t| Duration::from_secs(1).saturating_sub(t.elapsed()));
+            let Ok((at, line)) = rx.recv_timeout(left) else { panic!("round {round}: no %window-close, the output at {exited:?}") };
+            if line == "[exit 0]" {
+                exited = Some(at);
+            }
+            if line.starts_with("%window-close") {
+                assert!(exited.is_some(), "round {round}: closed before the output");
+                break;
+            }
+        }
+    }
+    drop(stdin);
+    let _ = child.wait();
 }
 
 /// A full-screen program (alternate screen): `ai-read -s` prints its screen, not the

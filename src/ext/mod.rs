@@ -373,13 +373,20 @@ pub fn client_lost(_srv: &mut Server, _client: ClientId) {
 }
 
 /// When [`tick`] next has work to do, so the server loop wakes for it (None: nothing
-/// is scheduled).
+/// is scheduled). The loop sleeps until then: nothing else wakes it while it has no
+/// events (no once-a-second tick).
 pub fn deadline(_srv: &Server) -> Option<std::time::Instant> {
+    #[allow(unused_mut)]
+    let mut next: Option<std::time::Instant> = None;
     #[cfg(feature = "ext-ai-sessions")]
     if enabled() {
-        return ai_sessions::deadline(_srv);
+        next = ai_sessions::deadline(_srv);
     }
-    None
+    #[cfg(feature = "ext-ai-agents")]
+    if enabled() && let Some(d) = ai_agents::deadline(_srv) {
+        next = Some(next.map_or(d, |n| n.min(d)));
+    }
+    next
 }
 
 /// What the extensions' helper threads send back to the server loop
