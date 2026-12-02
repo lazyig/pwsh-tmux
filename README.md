@@ -57,6 +57,29 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.5.0 draws less: only the panes and status lines that changed are drawn again.
+On Linux a typed key's echo reaches the terminal in about 0.6 to 0.7 of 0.4.1's median
+time on a quiet server and 0.4 to 0.5 of it beside a pane with heavy output, and the server
+uses about 0.8 of 0.4.1's CPU during that output. On Linux and macOS an idle server no
+longer wakes every second, so it uses almost no CPU (Windows still looks up each pane's
+program once a second). The server starts and runs commands faster, and exits at once
+instead of 150 ms later. On Unix the client catches SIGHUP, even when it was started with
+it ignored, and SIGTERM: an attached client restores the terminal and leaves with
+"[lost tty]" or "[terminated]" and exit status 1, as tmux's does; a client stuck writing
+to a terminal that stopped reading still ends within a second. Its exit status follows
+tmux 3.8 in the other cases too: `kill-server` now leaves attached clients with
+"[server exited]" and 1 (it was 0), a lost connection prints "server exited unexpectedly"
+(it was "lost server") with 1 as before, a detach still gives 0, and a control client
+with `wait-exit` prints one `%exit` when the server exits, as tmux's does. A dead pane's
+`#{pane_current_path}` is empty on Unix, as in tmux, and clock mode redraws on the
+wall-clock second. The `tmux-ext-*` archives add the `ext-ai-agents` extension: `ai-run`,
+`ai-wait`, `ai-read`, `ai-ls`, `ai-send`, `ai-kill` and `ai-help` for an AI agent working
+in a pane, with `#{ai_agent}` and `#{ai_state}` (see [`EXTENSIONS.md`](EXTENSIONS.md));
+`ai-wait` and `ai-run -w` ended by SIGTERM or SIGHUP exit with 143 or 129, not 0.
+The client now tells the server it reads an exit status, and only such a client gets one,
+so 0.4.1 and 0.5.0 clients and servers work with each other (a 0.5.0 client of a 0.4.1
+server leaves with 0, as before). Restart existing servers (`kill-server`) to use the new
+server.
 Version 0.4.1 leaves a configuration with a theme of its own alone in the extension
 build: the built-in catppuccin theme is no longer applied when the configuration sets
 any `@thm_*` palette option or its own `window-status-format` or
