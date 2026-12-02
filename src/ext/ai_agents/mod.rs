@@ -152,12 +152,29 @@ fn exit_words(status: Option<i32>) -> (String, i32) {
     }
 }
 
+/// What `ai-run` sets `@ai_owner` to: the caller's pane, or [`OUTSIDE`] for a caller that
+/// runs in no pane.
+fn owner_name(caller: Option<PaneId>) -> String {
+    caller.map_or_else(|| OUTSIDE.to_string(), |c| format!("%{c}"))
+}
+
+/// The `@ai_owner` of a pane made by `ai-run` run outside any pane (a script, an agent in
+/// a terminal of its own): any caller outside a pane may control it, as one caller.
+const OUTSIDE: &str = "outside";
+
+/// Whether `pane` is dead with its remain-on-exit message written: the message's new
+/// line at the foot of the screen scrolled the screen up a row (see
+/// `Server::pane_exited_now`).
+fn dead_message(srv: &Server, pane: PaneId) -> bool {
+    srv.panes.get(&pane).is_some_and(|p| p.dead.is_some()) && !srv.opt_pane_str(pane, "remain-on-exit-format").is_empty()
+}
+
 /// Whether the caller may type into or close `pane`: it made the pane (`@ai_owner`),
 /// or the user handed it over (`@ai_allow on`).
 fn may_control(srv: &Server, caller: Option<PaneId>, pane: PaneId) -> Result<(), String> {
     let p = srv.panes.get(&pane).ok_or("no such pane")?;
     let owner = p.options.get("@ai_owner").unwrap_or("");
-    let mine = caller.is_some_and(|c| owner == format!("%{c}"));
+    let mine = owner == owner_name(caller);
     if mine || crate::options::is_on(p.options.get("@ai_allow").unwrap_or("")) {
         return Ok(());
     }
@@ -610,9 +627,7 @@ fn cmd_run(srv: &mut Server, o: &Opts, ctx: &mut Ctx) -> Result<Flow, String> {
     };
     let pane: PaneId = out.trim().strip_prefix('%').and_then(|p| p.parse().ok()).ok_or("ai-run: no pane made")?;
     let Some(p) = srv.panes.get_mut(&pane) else { return Err("ai-run: no pane made".into()) };
-    if let Some(c) = caller {
-        p.options.set("@ai_owner", format!("%{c}"));
-    }
+    p.options.set("@ai_owner", owner_name(caller));
     // the title says it is an agent's pane; the program in it cannot change it
     p.title = title;
     p.options.set("allow-set-title", "off".into());
@@ -639,8 +654,9 @@ fn cmd_wait(srv: &mut Server, o: &Opts, ctx: &mut Ctx) -> Result<Flow, String> {
     let re = o.get('p').map(|p| fancy_regex::Regex::new(p).map_err(|e| format!("ai-wait: bad regex: {e}"))).transpose()?;
     let idle = seconds(o, 'i')?;
     let timeout = seconds(o, 'T')?;
+    let message = dead_message(srv, pane);
     let p = srv.panes.get(&pane).ok_or("no such pane")?;
-    let mut seen = text::Seen::now(p.screen());
+    let mut seen = if message { text::Seen::back(p.screen(), 1) } else { text::Seen::now(p.screen()) };
     // what the screen shows now counts (it may have come before the wait)
     if let Some(re) = &re && let Some(line) = text::find(p.screen(), re, &mut seen) {
         ctx.out.push_str(&format!("match: {line}\n"));
@@ -670,7 +686,10 @@ fn cmd_read(srv: &mut Server, o: &Opts, ctx: &mut Ctx) -> Result<Flow, String> {
     let reader = caller(srv, ctx);
     let p = srv.panes.get(&pane).ok_or("no such pane")?;
     let generation = p.generation;
-    let l = text::lines(p.screen());
+    let mut l = text::lines(p.screen());
+    if dead_message(srv, pane) {
+        l.close_gap_before_last();
+    }
     let end = l.end();
     if !o.has('s') {
         ctx.out.push_str(&l.text(l.first, end, last));
@@ -820,7 +839,8 @@ pane you run them from ($PWSH_TMUX_PANE) is \"the caller\". Times are seconds
 ai-run [-kWw] [-c dir] [-n name] [-T secs] command [arg ...]
     Runs the command in a new pane next to the caller (a new window with -W, or when
     there is no room) and prints its id (%N). The pane is the caller's: its title is
-    \"\u{1f916} name\" and it has @ai_owner set to the caller. -c sets the directory
+    \"\u{1f916} name\" and it has @ai_owner set to the caller (\"outside\" when run
+    outside any pane: any such caller may then control it). -c sets the directory
     (default, and the base of a relative -c: the directory you run ai-run in).
     -w  waits for the command to exit, then prints its output (history and screen,
         no colours, wrapped lines joined) and a last line \"[exit N]\" or

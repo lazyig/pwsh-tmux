@@ -157,10 +157,15 @@ fn ai_run_makes_a_pane_next_to_the_caller_and_marks_it() {
     // the pane starts where ai-run was run (-c to change it)
     #[cfg(unix)]
     wait_for("the directory", || ag.fmt(&p1, "#{pane_current_path}") == ag.dir.to_string_lossy());
-    // from outside a pane: it still runs (in the current window), owned by nobody
+    // from outside a pane: it still runs (in the current window), owned by callers
+    // outside a pane, who may control it; a caller in a pane may not
     let o = ag.run_as(None, &["ai-run", sleeper()]);
     assert!(o.ok, "{}", o.stderr);
-    assert_eq!(ag.fmt(o.stdout.trim(), "[#{@ai_owner}]"), "[]");
+    let outside = o.stdout.trim().to_string();
+    assert_eq!(ag.fmt(&outside, "[#{@ai_owner}]"), "[outside]");
+    assert!(ag.fails(&["ai-kill", "-t", &outside]).stderr.contains("is not one this agent made"));
+    let o = ag.run_as(None, &["ai-kill", "-t", &outside]);
+    assert!(o.ok, "{}", o.stderr);
     // -T without -w
     assert!(ag.fails(&["ai-run", "-T", "1", sleeper()]).stderr.contains("-T needs -w"));
     // no room for another pane: a window of its own

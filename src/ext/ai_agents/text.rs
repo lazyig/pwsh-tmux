@@ -34,6 +34,17 @@ pub struct Lines {
 }
 
 impl Lines {
+    /// A dead pane's remain-on-exit message is written on a new line at the foot of the
+    /// screen: the empty lines between it and what the command left are the rest of the
+    /// screen the command did not use, and are left out as the end of a screen is.
+    pub fn close_gap_before_last(&mut self) {
+        let Some(last) = self.lines.iter().rposition(|l| !l.is_empty()) else { return };
+        let keep = self.lines[..last].iter().rposition(|l| !l.is_empty()).map_or(0, |i| i + 1);
+        if keep < last {
+            self.lines.drain(keep..last);
+        }
+    }
+
     /// The number after the last line that is not empty (`first` when there is none):
     /// blank lines at the end (the rest of the screen) are not output.
     pub fn end(&self) -> u64 {
@@ -92,6 +103,13 @@ impl Seen {
     pub fn now(screen: &vt100::Screen) -> Seen {
         let (added, _, generation) = screen.history_counters();
         Seen { added, generation }
+    }
+
+    /// As [`Seen::now`], but the last `rows` rows that went into the history are looked
+    /// at too: a dead pane's remain-on-exit message scrolled its screen up a row.
+    pub fn back(screen: &vt100::Screen, rows: u64) -> Seen {
+        let (added, _, generation) = screen.history_counters();
+        Seen { added: added.saturating_sub(rows), generation }
     }
 }
 
@@ -182,5 +200,21 @@ mod tests {
         p.process(b"ready again");
         assert_eq!(find(p.screen(), &re, &mut seen).as_deref(), Some("ready again"));
         assert_eq!(find(p.screen(), &re, &mut seen).as_deref(), Some("ready again"));
+    }
+
+    #[test]
+    fn a_dead_panes_message_line_scrolls_nothing_out_of_sight() {
+        // the command's last line was at the top of a full screen; the remain-on-exit
+        // message's new line at the foot scrolled it into the history
+        let re = fancy_regex::Regex::new("^done").unwrap();
+        let mut p = parser(4, 20, 100);
+        p.process(b"done\r\n\r\n\r\n");
+        p.process(b"\x1b[r\x1b[4;1H\r\nPane is dead\r");
+        assert_eq!(find(p.screen(), &re, &mut Seen::now(p.screen())), None);
+        assert_eq!(find(p.screen(), &re, &mut Seen::back(p.screen(), 1)).as_deref(), Some("done"));
+        let mut l = lines(p.screen());
+        assert_eq!(l.text(l.first, l.end(), None), "done\n\n\n\nPane is dead\n");
+        l.close_gap_before_last();
+        assert_eq!(l.text(l.first, l.end(), None), "done\nPane is dead\n");
     }
 }
