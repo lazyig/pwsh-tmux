@@ -1765,8 +1765,10 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
         let due = srv.status_timers() | std::mem::take(&mut again);
         let mut timeout = if due { Duration::ZERO } else { srv.next_timeout() };
         // a server that never had a session goes after EXIT_EMPTY_WAIT (would_exit)
-        if srv.sessions.is_empty() && !srv.had_session && started.elapsed() <= EXIT_EMPTY_WAIT {
-            timeout = timeout.min(EXIT_EMPTY_WAIT - started.elapsed() + Duration::from_millis(1));
+        // (the clock read once: a second read may be past EXIT_EMPTY_WAIT)
+        let elapsed = started.elapsed();
+        if srv.sessions.is_empty() && !srv.had_session && elapsed <= EXIT_EMPTY_WAIT {
+            timeout = timeout.min(EXIT_EMPTY_WAIT - elapsed + Duration::from_millis(1));
         }
         if detect_skipped {
             timeout = timeout.min(DETECT_EVERY.saturating_sub(last_detect.elapsed()));
