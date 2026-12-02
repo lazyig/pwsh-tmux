@@ -12,6 +12,14 @@ pub struct Parser<CB: crate::Callbacks = ()> {
     dcs_ignore: bool,
     input_limit: usize,
     screen: crate::screen::WrappedScreen<CB>,
+    /// See [`Parser::stamp`].
+    stamp: u64,
+}
+
+/// A stamp no parser has had before (see [`Parser::stamp`]).
+fn next_stamp() -> u64 {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
 impl Parser {
@@ -67,12 +75,23 @@ impl<CB: crate::Callbacks> Parser<CB> {
             string: alloc::vec::Vec::new(), string_kind: None, string_overflow: false,
             escape: false, csi_start: false, dcs_handler: false, dcs_ignore: false, input_limit: 1048575,
             screen: crate::screen::WrappedScreen { screen, callbacks },
+            stamp: next_stamp(),
         }
+    }
+
+    /// A number this parser's state has had since it last changed, and no other parser's
+    /// state ever had: it changes whenever the parser is borrowed mutably (processing
+    /// output, resizing, or handing out its screen or callbacks to change), so two equal
+    /// stamps mean the screen and callbacks are the same as they were.
+    #[must_use]
+    pub fn stamp(&self) -> u64 {
+        self.stamp
     }
 
     /// Processes the contents of the given byte string, and updates the
     /// in-memory terminal state.
     pub fn process(&mut self, bytes: &[u8]) {
+        self.stamp = next_stamp();
         // Control strings are collected here, as tmux's input.c does (vte's std OSC buffer has
         // no limit and its string rules differ). OSC, APC, ESC k and SOS/PM end on BEL (OSC
         // only), CAN, SUB or any ESC, and are dispatched however they end; C0 bytes inside are
@@ -229,6 +248,7 @@ impl<CB: crate::Callbacks> Parser<CB> {
     /// the string once the doubled size passes the limit, so the longest string kept is a power
     /// of two less one.
     pub fn set_input_buffer_size(&mut self, limit: usize) {
+        self.stamp = next_stamp();
         let mut space = 32usize;
         while space.saturating_mul(2) <= limit { space *= 2; }
         self.input_limit = space - 1;
@@ -279,6 +299,7 @@ impl<CB: crate::Callbacks> Parser<CB> {
         rows: core::num::NonZeroU16,
         cols: core::num::NonZeroU16,
     ) {
+        self.stamp = next_stamp();
         self.screen.set_size_with_cb(rows, cols);
     }
 
@@ -293,6 +314,7 @@ impl<CB: crate::Callbacks> Parser<CB> {
     /// containing the terminal state.
     #[must_use]
     pub fn screen_mut(&mut self) -> &mut crate::Screen {
+        self.stamp = next_stamp();
         &mut self.screen.screen
     }
 
@@ -305,6 +327,7 @@ impl<CB: crate::Callbacks> Parser<CB> {
     /// Returns a mutable reference to the [`Callbacks`](crate::Callbacks)
     /// state object passed into the constructor.
     pub fn callbacks_mut(&mut self) -> &mut CB {
+        self.stamp = next_stamp();
         &mut self.screen.callbacks
     }
 
@@ -313,6 +336,7 @@ impl<CB: crate::Callbacks> Parser<CB> {
     pub fn screen_and_callbacks_mut(
         &mut self,
     ) -> (&mut crate::Screen, &mut CB) {
+        self.stamp = next_stamp();
         (&mut self.screen.screen, &mut self.screen.callbacks)
     }
 }

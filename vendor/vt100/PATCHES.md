@@ -174,3 +174,8 @@ row, so `Screen::cell` cost a walk down the screen for every cell. Local additio
 `Screen::visible_row` returns that row as `RowContents`, so a renderer reads a row's
 cells after one lookup. Tests: src/cells.rs
 (visible_row_matches_the_rows_the_screen_shows).
+
+Local addition: `Parser::stamp` changes whenever the parser is borrowed mutably
+(`process`, `set_size`, `set_input_buffer_size`, `screen_mut`, `callbacks_mut`,
+`screen_and_callbacks_mut`) and is never the same for two parsers, so a renderer
+can tell a screen it drew is unchanged without comparing it.
