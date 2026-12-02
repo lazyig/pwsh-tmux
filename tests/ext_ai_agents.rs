@@ -670,6 +670,53 @@ fn waits_fail_when_the_server_exits() {
     }
 }
 
+/// A command client waiting in ai-wait or ai-run -w that SIGTERM or SIGHUP ends exits
+/// with 128 + the signal, where tmux's command client exits with 0 (as wait-for's still
+/// does): a program that kills the wait on a timeout of its own does not see success.
+#[cfg(unix)]
+#[test]
+fn a_wait_a_signal_ends_exits_with_128_and_the_signal() {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let ag = Ag::new("agents-wait-signal");
+    let p = ag.spawn(&[sleeper()]);
+    for (args, signal, code) in [
+        (vec!["ai-wait", "-t", &p], "TERM", 143),
+        (vec!["ai-wait", "-t", &p, "-p", "never-printed"], "HUP", 129),
+        (vec!["ai-run", "-w", sleeper()], "TERM", 143),
+        (vec!["wait-for", "never"], "TERM", 0),
+    ] {
+        let mut c = ag.ctx.command();
+        c.env("PWSH_TMUX", "test").env("PWSH_TMUX_PANE", &ag.me).args(&args);
+        // ignored from before exec, so no signal can arrive while it still kills
+        // SAFETY: signal(2) is async-signal-safe
+        unsafe {
+            c.pre_exec(|| {
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let pid = child.id().to_string();
+        // a signal before the client has caught it is ignored: send it until it goes
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(20), "{args:?} did not exit on SIG{signal}");
+            Command::new("kill").args([&format!("-{signal}"), &pid]).status().unwrap();
+            for _ in 0..40 {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?} SIG{signal}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{args:?}");
+    }
+}
+
 /// A client that goes while it waits: the rest of its command list does not run, even
 /// when the wait would end right after.
 #[test]

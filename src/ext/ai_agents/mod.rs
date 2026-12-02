@@ -172,6 +172,19 @@ fn run(srv: &mut Server, pane: Option<PaneId>, argv: &[&str]) -> Result<String, 
     Ok(ctx.out.to_string())
 }
 
+/// Client side: whether a command of the list waits (`ai-wait`, `ai-run -w`), by any name
+/// that resolves to it (see [`super::client_waits`]).
+pub fn client_waits(cmds: &[Vec<String>]) -> bool {
+    cmds.iter().any(|c| {
+        let Some((name, args)) = c.split_first() else { return false };
+        match crate::server::canonical_command(name) {
+            Some("ai-wait") => true,
+            Some(run @ "ai-run") => COMMANDS.iter().find(|c| c.0 == run).is_some_and(|c| crate::opts::getopt(args, c.2, c.3).is_ok_and(|o| o.has('w'))),
+            _ => false,
+        }
+    })
+}
+
 /// `#{ai_state}` of a pane: its `@ai_state` when set (the agent's own hooks say it),
 /// else `done` for a dead pane, `working` when an agent was found in it that had output
 /// in the last few seconds, else `idle`.
@@ -821,7 +834,8 @@ ai-wait -t pane [-p regex] [-i secs] [-T secs]
       exited N           the pane's command exited (\"exited signal S\" if a signal
                          ended it or the pane was closed)
     With neither -p nor -i it waits for the exit. -T: error \"timeout\" (exit 1).
-    If the server exits meanwhile: error \"server exited\".
+    If the server exits meanwhile: error \"server exited\". Ended by SIGTERM or
+    SIGHUP (a time limit of your own), it and ai-run -w exit 143 or 129, not 0.
 
 ai-read -t pane [-s] [-S lines]
     Prints the pane's text: history and screen, no colours, wrapped lines joined,
@@ -872,6 +886,21 @@ mod tests {
         let mut names: Vec<&str> = COMMANDS.iter().map(|c| c.0).collect();
         names.sort_unstable();
         assert_eq!(names, COMMANDS.iter().map(|c| c.0).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn clients_that_wait_are_known_by_their_commands() {
+        let waits = |argv: &[&str]| client_waits(&crate::cmdparse::split_commands(&argv.iter().map(|a| a.to_string()).collect::<Vec<_>>()));
+        assert!(waits(&["ai-wait", "-t", "%1"]));
+        assert!(waits(&["ai-wa", "-t", "%1"]));
+        assert!(waits(&["ai-run", "-w", "make"]));
+        assert!(waits(&["ai-run", "-kw", "-n", "build", "make"]));
+        assert!(waits(&["display", "-p", "x", ";", "ai-run", "-Ww", "make"]));
+        assert!(!waits(&["ai-run", "make", "-w"]));
+        assert!(!waits(&["ai-run", "-n", "-w", "make"]));
+        assert!(!waits(&["ai-read", "-t", "%1"]));
+        assert!(!waits(&["wait-for", "x"]));
+        assert!(!waits(&[]));
     }
 
     #[test]

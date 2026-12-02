@@ -419,6 +419,11 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
         let Stream::UdSocket(socket) = &*stream;
         term::on_hangup(socket.inner())
     };
+    // a command client waiting in an extension command does not leave with tmux's 0
+    #[cfg(unix)]
+    if g.control == 0 && crate::ext::client_waits(&cmds) {
+        hangup.exit_with_signal();
+    }
     let write_lock = Arc::new(Mutex::new(()));
     let post = {
         let stream = stream.clone();
@@ -684,8 +689,9 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 // client_signal, then client_main: an attached client leaves with
                 // "[lost tty]" (SIGHUP) or "[terminated]" (SIGTERM, with no reason while
                 // it is suspended), and 1; any other just ends (a control client with
-                // its %exit), with 0. (Should this not get done, the signal's alarm
-                // ends the client with the same status.)
+                // its %exit), with 0 (128 + the signal for a command client waiting in
+                // an extension command). Should this not get done, the signal's alarm
+                // ends the client with the same status.
                 if attached {
                     drop(raw.take());
                     restore(&mut out, alternate);

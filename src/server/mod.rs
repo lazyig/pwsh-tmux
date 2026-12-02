@@ -7,6 +7,8 @@
 mod block;
 mod cmds;
 pub(crate) use cmds::starts_server;
+#[cfg(feature = "ext-ai-agents")]
+pub(crate) use cmds::canonical as canonical_command;
 mod control;
 mod copy;
 mod events;

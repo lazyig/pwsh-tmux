@@ -24,6 +24,7 @@
 //! | [`Event`], [`handle_event`] | `server::Event::Ext`, `Server::handle` | results of helper threads |
 //! | [`State`] | the `Server::ext` field | the extensions' server state |
 //! | [`server_exiting`] | `server::run`, before the panes are killed | shutdown (snapshot; failing waits) |
+//! | [`client_waits`] | `client::main`, in the client process | the exit status of a wait a signal ends |
 //!
 //! Every hook is also off at run time when the server's environment has
 //! `PWSH_TMUX_NO_EXT=1` ([`enabled`]); the integration tests set it so the tmux
@@ -360,6 +361,18 @@ pub fn pane_exited(_srv: &mut Server, _pane: PaneId, _status: Option<i32>) -> Ve
 pub fn holds_queue(_srv: &Server, _own: &dyn Fn(&Queue) -> bool) -> bool {
     #[cfg(feature = "ext-ai-agents")]
     if ai_agents::holds_queue(_srv, _own) {
+        return true;
+    }
+    false
+}
+
+/// Client side: whether a command client running the command list `_cmds` waits in an
+/// extension command (`ai-wait`, `ai-run -w`). Ended by SIGTERM or SIGHUP, such a client
+/// exits with 128 + the signal, not with tmux's 0 for a command client: a program that
+/// kills it on a timeout of its own must not take that for success.
+pub fn client_waits(_cmds: &[Vec<String>]) -> bool {
+    #[cfg(feature = "ext-ai-agents")]
+    if ai_agents::client_waits(_cmds) {
         return true;
     }
     false

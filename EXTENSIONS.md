@@ -295,7 +295,7 @@ program as `tmux`; the examples say `pwsh-tmux`, use the name it has on your PAT
 |---|---|
 | `ai-run [-kWw] [-c dir] [-n name] [-T secs] command [arg ...]` | runs the command in a new pane and prints its id (`%N`). The pane is split from the caller's window (from the newest pane the caller made there with `ai-run`, else from the caller's own pane; side by side when that pane is at least 120 columns and wide for its height, else one above the other) without selecting it; with `-W`, or when the window has no room, it gets a window of its own. Its title (and with `-W` the window's name) is `🤖 name` (`-n`, else the command), its program cannot change the title (`allow-set-title off`), and `@ai_owner` is set to the caller. `-c` is the directory (default: the directory `ai-run` was run in; a relative `-c` is taken from there). |
 | `ai-run -w ...` | also waits for the command to exit (the pane gets `remain-on-exit on` so nothing is lost). It prints the pane id first, as without `-w`, then the pane's text (history and screen, see *Text* below) and a last line `[exit N]`, or `[exit signal S]`, and exits with N (128 + S) when it is not 0. An N outside 0 to 255 (a Windows status such as `0xC000013A`, printed as `-1073741510`) exits with its low byte, or 1 when that is 0, as `new-pane -W` does. Such a status shows only when the program is the pane's command itself (`ai-run -w 'C:\Windows\System32\timeout.exe' '/t' '30'`); a command line run by the shell reports the shell's status (PowerShell exits with 1). The pane is closed after it, unless `-k`. `-T secs`: after that long the command fails with `timeout` (the pane is left running; its id was printed first). |
-| `ai-wait -t pane [-p regex] [-i secs] [-T secs]` | returns when one of these happens and prints which: `match: <line>` when a line matches the regular expression (Rust [fancy-regex](https://docs.rs/fancy-regex) syntax, unanchored), `idle` after `-i` seconds without output, `exited N` (or `exited signal S`) when the pane's command exits. With neither `-p` nor `-i` it waits for the exit. `-T`: fails with `timeout`. |
+| `ai-wait -t pane [-p regex] [-i secs] [-T secs]` | returns when one of these happens and prints which: `match: <line>` when a line matches the regular expression (Rust [fancy-regex](https://docs.rs/fancy-regex) syntax, unanchored), `idle` after `-i` seconds without output, `exited N` (or `exited signal S`) when the pane's command exits. With neither `-p` nor `-i` it waits for the exit. `-T`: fails with `timeout`. A wait ended by SIGTERM or SIGHUP (below) exits with 143 or 129. |
 | `ai-read -t pane [-s] [-S lines]` | prints the pane's text. `-S N`: only the last N lines. `-s`: only what is new since this caller last read the pane with `-s` |
 | `ai-ls [-j]` | every pane in a window: id, `session:window.pane`, alive or dead (and how it ended), owner, agent, `#{ai_state}`, command and directory, tab separated with a header line. `-j`: a JSON array of objects with always the same keys: `pane`, `target`, `session`, `window`, `index`, `command`, `cwd`, `title`, `alive`, `exit_status`, `exit_signal`, `owner`, `allow`, `agent`, `state` |
 | `ai-send -t pane [-l] key ...` | `send-keys` to the pane, only if the caller may control it (below) |
@@ -343,6 +343,13 @@ pane then stays, dead once its command exits (`ai-kill` it). When the server exi
 (`kill-server`) the waits fail with `server exited`. While a command of an attached
 client's key binding or command prompt waits, the client's later keys wait behind it,
 as they do behind `run-shell`.
+
+**Exit status of a wait a signal ends.** tmux's command client exits with 0 when SIGTERM
+or SIGHUP ends it (`wait-for` still does). A client running `ai-wait` or `ai-run -w`
+(anywhere in its command list) exits with 128 + the signal instead: 143 for SIGTERM, 129
+for SIGHUP (Unix). A program that kills the wait on a timeout of its own (a tool call's
+time limit) thus does not take it for success with nothing printed. The pane and its
+command are left as they are.
 
 ### Whose panes an agent may type into
 

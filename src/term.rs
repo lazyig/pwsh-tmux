@@ -252,6 +252,10 @@ static SUSPENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// Set once the server has attached the client to its terminal (client_attached).
 #[cfg(unix)]
 static ATTACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set for a command client that a signal ends with 128 + the signal instead of 0 (see
+/// `Hangup::exit_with_signal`).
+#[cfg(unix)]
+static SIGNAL_STATUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The connection the signals shut down, while a `Hangup` holds it (else -1).
 #[cfg(unix)]
 static HUP_SOCKET: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
@@ -274,10 +278,18 @@ pub enum Ending {
 const ENDING_GRACE_SECS: libc::c_uint = 1;
 
 /// The exit status of a client a signal ended (client_signal sets client_exitval): 1 for
-/// an attached client, else 0. Async-signal-safe.
+/// an attached client, else 0, or 128 + the signal for one marked by
+/// `Hangup::exit_with_signal`. Async-signal-safe.
 #[cfg(unix)]
 fn ending_status() -> i32 {
-    if ATTACHED.load(std::sync::atomic::Ordering::SeqCst) { 1 } else { 0 }
+    use std::sync::atomic::Ordering;
+    if ATTACHED.load(Ordering::SeqCst) {
+        1
+    } else if SIGNAL_STATUS.load(Ordering::SeqCst) {
+        128 + if ENDED_BY.load(Ordering::SeqCst) == Ending::LostTty as i32 { libc::SIGHUP } else { libc::SIGTERM }
+    } else {
+        0
+    }
 }
 
 #[cfg(unix)]
@@ -365,6 +377,13 @@ impl Hangup {
     /// Marks the client attached to its terminal (MSG_READY).
     pub fn set_attached(&self) {
         ATTACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Makes the client, unless it is attached, exit with 128 + the signal (143 for
+    /// SIGTERM, 129 for SIGHUP) where tmux's exits with 0: for a command that waits in
+    /// an extension (see `ext::client_waits`).
+    pub fn exit_with_signal(&self) {
+        SIGNAL_STATUS.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The exit status of the client the signal ended (see `ending`).
