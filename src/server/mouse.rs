@@ -564,7 +564,7 @@ impl Server {
     pub fn mouse_pane(&self, m: &MouseCtx) -> Option<PaneId> {
         let wid = m.wid.filter(|w| self.windows.contains_key(w))?;
         match m.pane {
-            Some(p) if self.windows[&wid].panes().contains(&p) => Some(p),
+            Some(p) if self.windows[&wid].has_pane(p) => Some(p),
             Some(_) => None,
             None => Some(self.windows[&wid].active),
         }

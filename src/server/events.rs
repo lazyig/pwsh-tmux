@@ -518,7 +518,7 @@ impl Server {
     pub fn target_is_valid(&self, t: Target) -> bool {
         let sess_ok = t.sid.is_some_and(|s| self.sessions.contains_key(&s));
         let win_ok = t.wid.is_none_or(|w| self.windows.contains_key(&w));
-        let pane_ok = t.pane.is_none_or(|p| t.wid.and_then(|w| self.windows.get(&w)).is_some_and(|w| w.panes().contains(&p)));
+        let pane_ok = t.pane.is_none_or(|p| t.wid.and_then(|w| self.windows.get(&w)).is_some_and(|w| w.has_pane(p)));
         let link_ok = match (t.sid, t.idx) {
             (Some(s), Some(i)) => self.sessions.get(&s).and_then(|s| s.links.get(&i)) == t.wid.as_ref(),
             _ => true,

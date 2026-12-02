@@ -1026,7 +1026,7 @@ impl Server {
             let cur_pane = if t.wid == cur.wid { ctx.pane } else { None };
             if p.starts_with('%') {
                 let id = p[1..].parse::<PaneId>().ok()?;
-                return self.windows[&wid].panes().contains(&id).then_some(Target { pane: Some(id), ..t });
+                return self.windows[&wid].has_pane(id).then_some(Target { pane: Some(id), ..t });
             }
             self.find_pane_in(wid, p, cur_pane, ctx).ok().map(|id| Target { pane: Some(id), ..t })
         };
@@ -3137,7 +3137,7 @@ impl Server {
                 }
                 // the pane becomes active in its window; the session's current window
                 // stays (cmd-select-pane.c selects no window)
-                if self.windows.get(&wid).is_some_and(|w| w.panes().contains(&pane)) {
+                if self.windows.get(&wid).is_some_and(|w| w.has_pane(pane)) {
                     ctx.skip_after = self.windows[&wid].active == pane;
                     let zoomed = self.windows[&wid].zoomed && !ctx.skip_after;
                     self.select_pane(wid, pane);

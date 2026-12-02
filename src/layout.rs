@@ -92,6 +92,14 @@ impl Node {
         out
     }
 
+    /// Whether `p` is one of [`Node::panes`], without listing them.
+    pub fn has_pane(&self, p: PaneId) -> bool {
+        match self {
+            Node::Leaf(q) | Node::Float(q, _) => *q == p,
+            Node::Split { a, b, .. } => a.has_pane(p) || b.has_pane(p),
+        }
+    }
+
     fn collect(&self, out: &mut Vec<PaneId>) {
         match self {
             Node::Leaf(p) | Node::Float(p, _) => out.push(*p),
@@ -233,7 +241,7 @@ impl Node {
         }
         let float = Node::Float(new, g);
         let (n, parent) = match after {
-            Some(a) if self.panes().contains(&a) => find(self, a, None).unwrap(),
+            Some(a) if self.has_pane(a) => find(self, a, None).unwrap(),
             _ => (self, None),
         };
         let horizontal = parent.unwrap_or(false);

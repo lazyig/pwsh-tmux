@@ -843,6 +843,11 @@ pub struct Window {
 }
 
 impl Window {
+    /// Whether `p` is one of [`Window::panes`], without listing them.
+    pub fn has_pane(&self, p: PaneId) -> bool {
+        self.layout.has_pane(p)
+    }
+
     pub fn panes(&self) -> Vec<PaneId> {
         let live = self.layout.panes();
         let mut order: Vec<_> = self.pane_order.iter().copied().filter(|p| live.contains(p)).collect();
@@ -2143,7 +2148,7 @@ impl Server {
     // ---- lookup helpers --------------------------------------------------------
 
     pub fn window_of(&self, pane: PaneId) -> Option<WinId> {
-        self.windows.values().find(|w| w.panes().contains(&pane)).map(|w| w.id)
+        self.windows.values().find(|w| w.has_pane(pane)).map(|w| w.id)
     }
 
     /// Sessions (and index) a window is linked into.

@@ -95,7 +95,7 @@ impl Server {
         }
         let active_over = w.is_floating(w.active) && self.over_zoom(w.active);
         Some(match w.zoom_pane {
-            Some(z) if active_over && z != w.active && w.layout.panes().contains(&z) => z,
+            Some(z) if active_over && z != w.active && w.layout.has_pane(z) => z,
             _ => w.active,
         })
     }
@@ -316,7 +316,7 @@ impl Server {
     pub fn rezoom(&mut self, wid: WinId, was: Option<PaneId>) {
         let w = &self.windows[&wid];
         let active_over = w.is_floating(w.active) && self.over_zoom(w.active);
-        let target = if active_over { was.filter(|p| w.layout.panes().contains(p)) } else { Some(w.active) };
+        let target = if active_over { was.filter(|p| w.layout.has_pane(*p)) } else { Some(w.active) };
         let Some(target) = target.or(Some(w.active)) else { return };
         if w.panes().len() < 2 {
             return;

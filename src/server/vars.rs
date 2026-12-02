@@ -146,7 +146,7 @@ impl Server {
         if s.last.first() == Some(&idx) {
             f.push('-');
         }
-        if self.marked.is_some_and(|m| w.panes().contains(&m)) {
+        if self.marked.is_some_and(|m| w.has_pane(m)) {
             f.push('M');
         }
         if w.modal.is_some() {
@@ -427,7 +427,7 @@ impl Vars for VarCtx<'_> {
             "window_activity_flag" => Some(b(sess.zip(t.idx).is_some_and(|(s, i)| s.alerts.get(&i).is_some_and(|a| a & ALERT_ACTIVITY != 0)))),
             "window_bell_flag" => Some(b(sess.zip(t.idx).is_some_and(|(s, i)| s.alerts.get(&i).is_some_and(|a| a & ALERT_BELL != 0)))),
             "window_silence_flag" => Some(b(sess.zip(t.idx).is_some_and(|(s, i)| s.alerts.get(&i).is_some_and(|a| a & ALERT_SILENCE != 0)))),
-            "window_marked_flag" => Some(b(win.is_some_and(|w| srv.marked.is_some_and(|m| w.panes().contains(&m))))),
+            "window_marked_flag" => Some(b(win.is_some_and(|w| srv.marked.is_some_and(|m| w.has_pane(m))))),
             "window_start_flag" => Some(b(sess.zip(t.idx).is_some_and(|(s, i)| s.links.keys().next() == Some(&i)))),
             "window_end_flag" => Some(b(sess.zip(t.idx).is_some_and(|(s, i)| s.links.keys().next_back() == Some(&i)))),
             "window_linked" => win.map(|w| b(srv.links_of(w.id).len() > 1)),

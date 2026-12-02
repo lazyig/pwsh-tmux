@@ -299,7 +299,7 @@ impl Server {
             return true;
         }
         let Some(w) = c.session.and_then(|s| self.sessions.get(&s)).and_then(|s| self.windows.get(&s.active_window())) else { return false };
-        w.panes().contains(&pane) && (!w.zoomed || w.active == pane) && self.panes.get(&pane).is_some_and(|p| p.mode.is_none())
+        w.has_pane(pane) && (!w.zoomed || w.active == pane) && self.panes.get(&pane).is_some_and(|p| p.mode.is_none())
     }
 
     /// Output of `pane`: what blocked clients drawing it do not get, and what deferred
