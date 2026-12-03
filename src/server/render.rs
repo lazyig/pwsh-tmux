@@ -2330,10 +2330,17 @@ impl Server {
         let modes_changed = pm != Some(next.modes);
         let cursor_changed = prev.is_none_or(|p| p.cursor != next.cursor || p.park != next.park);
         if let Some(t) = title_update {
-            // tty_set_title: tsl and fsl, from the title feature unless overridden
-            let _ = write!(out, "{}{}{}", features::string_capability(&c.term_caps, "tsl", "\x1b]0;", &[]), t, features::string_capability(&c.term_caps, "fsl", "\x07", &[]));
+            // tty_set_title: tsl and fsl, from the title feature unless overridden; it writes
+            // nothing when an override removed either (tsl@ or fsl@ leaves an empty value)
+            let cap = |name: &str, fallback: &str| match c.term_caps.get(name) {
+                Some(v) if v.is_empty() => None,
+                _ => Some(features::string_capability(&c.term_caps, name, fallback, &[])),
+            };
+            if let (Some(tsl), Some(fsl)) = (cap("tsl", "\x1b]0;"), cap("fsl", "\x07")) {
+                let _ = write!(out, "{tsl}{t}{fsl}");
+                changed = true;
+            }
             c.title = t;
-            changed = true;
         }
         if !changed && !modes_changed && !cursor_changed {
             c.keep_frame(next);

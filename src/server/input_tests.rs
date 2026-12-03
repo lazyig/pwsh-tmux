@@ -792,6 +792,37 @@ fn terminal_title_extended_keys_and_detach_use_capabilities() {
 }
 
 #[test]
+fn terminal_title_is_not_written_once_an_override_removes_tsl_or_fsl() {
+    let mut f = fixture(); let sid = f.sid;
+    f.sessions.get_mut(&sid).unwrap().options.set("set-titles", "on".into());
+    for removed in ["tsl", "fsl"] {
+        let title = format!("TITLE-{removed}");
+        f.sessions.get_mut(&sid).unwrap().options.set("set-titles-string", title.clone().into());
+        {
+            let c = f.clients.get_mut(&1).unwrap();
+            c.features = features::compute("xterm-256color", "", &[], "title");
+            c.term_caps = features::overrides("xterm-256color", &[format!("xterm*:{removed}@")], &mut c.features);
+            c.prev = None;
+        }
+        f.output.try_iter().for_each(drop); f.render(1);
+        let out = String::from_utf8_lossy(&frames(&f, S_OUTPUT)).into_owned();
+        // tty_set_title returns without writing: neither the title text nor the half sequence
+        assert!(!out.contains(&title) && !out.contains("\x1b]0;"), "{removed}@: {out:?}");
+        assert_eq!(f.clients[&1].title, title, "the title is still remembered, as tmux sets c->title");
+    }
+    // without the override the same title goes out
+    f.sessions.get_mut(&sid).unwrap().options.set("set-titles-string", "TT".into());
+    {
+        let c = f.clients.get_mut(&1).unwrap();
+        c.term_caps = features::overrides("xterm-256color", &[], &mut c.features);
+        c.prev = None;
+    }
+    f.output.try_iter().for_each(drop); f.render(1);
+    let out = String::from_utf8_lossy(&frames(&f, S_OUTPUT)).into_owned();
+    assert!(out.contains("TT\x07"), "{out:?}");
+}
+
+#[test]
 fn attach_asks_for_synchronized_output() {
     let mut f = fixture(); let sid = f.sid;
     f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true });
