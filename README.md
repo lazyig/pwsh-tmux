@@ -57,6 +57,10 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.5.3 writes no window title when `terminal-overrides` removes `tsl` or `fsl`
+(for example `xterm*:tsl@`), as tmux does; 0.5.2 and earlier wrote the title on screen
+as text instead.
+
 Version 0.5.2 reads terminfo entries on macOS with Homebrew's `infocmp` when Homebrew's
 `ncurses` is installed, as Homebrew's tmux does, so the window title comes back after
 detach there too (the system's ncurses 5.7 entries do not push and pop it).

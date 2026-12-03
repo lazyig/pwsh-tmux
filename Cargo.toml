@@ -1,6 +1,6 @@
 [package]
 name = "pwsh-tmux"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 description = "A tmux-compatible terminal multiplexer for Windows (ConPTY) and Unix, with PowerShell as the default shell"
 license = "MIT"
