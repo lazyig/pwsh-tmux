@@ -468,7 +468,7 @@ fn terminfo_capabilities(term: &str) -> Arc<BTreeMap<String, String>> {
     if let Some(caps) = cache.get(term) { return caps.clone(); }
     let mut caps = BTreeMap::new();
     if !term.is_empty() && !term.starts_with('-') {
-        if let Ok(output) = std::process::Command::new("infocmp").args(["-1", "-x", term]).output() {
+        if let Ok(output) = std::process::Command::new(super::terminfo::infocmp()).args(["-1", "-x", term]).output() {
             if output.status.success() {
                 for line in String::from_utf8_lossy(&output.stdout).lines() {
                     let line = line.trim().trim_end_matches(',');

@@ -233,6 +233,26 @@ fn strip_padding(s: &str) -> String {
     out
 }
 
+/// The infocmp that reads terminfo entries. On macOS /usr/bin/infocmp is ncurses 5.7
+/// (2008), whose entries lack what later ones have (xterm-256color's smcup and rmcup do
+/// not push and pop the window title); Homebrew's tmux is linked with Homebrew's ncurses
+/// and reads its database, so its infocmp is used when it is installed.
+#[cfg(unix)]
+pub fn infocmp() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        static FOUND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        return FOUND.get_or_init(|| {
+            ["/opt/homebrew/opt/ncurses/bin/infocmp", "/usr/local/opt/ncurses/bin/infocmp"]
+                .into_iter()
+                .find(|p| std::path::Path::new(p).is_file())
+                .unwrap_or("infocmp")
+        });
+    }
+    #[allow(unreachable_code)]
+    "infocmp"
+}
+
 /// A terminfo entry's capabilities (infocmp -1 -x), cached per terminal name.
 #[cfg(unix)]
 fn terminfo(term: &str) -> Vec<(String, Value)> {
@@ -245,7 +265,7 @@ fn terminfo(term: &str) -> Vec<(String, Value)> {
     }
     let mut caps = Vec::new();
     if !term.is_empty() && !term.starts_with('-') {
-        if let Ok(output) = std::process::Command::new("infocmp").args(["-1", "-x", term]).output() {
+        if let Ok(output) = std::process::Command::new(infocmp()).args(["-1", "-x", term]).output() {
             if output.status.success() {
                 caps = parse_infocmp(&String::from_utf8_lossy(&output.stdout));
             }
