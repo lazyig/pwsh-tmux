@@ -57,6 +57,9 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.5.2 reads terminfo entries on macOS with Homebrew's `infocmp` when Homebrew's
+`ncurses` is installed, as Homebrew's tmux does, so the window title comes back after
+detach there too (the system's ncurses 5.7 entries do not push and pop it).
 Version 0.5.1 enters and leaves the alternate screen with the terminal's terminfo
 `smcup` and `rmcup`, as tmux does, so on xterm-like terminals the window title from
 before attach comes back after detach. In the `tmux-ext-*` archives, `ai-wait -p` on a
