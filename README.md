@@ -57,6 +57,13 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.5.1 enters and leaves the alternate screen with the terminal's terminfo
+`smcup` and `rmcup`, as tmux does, so on xterm-like terminals the window title from
+before attach comes back after detach. In the `tmux-ext-*` archives, `ai-wait -p` on a
+dead pane also sees the line its remain-on-exit message scrolled up, `ai-read` leaves out
+the empty lines before that message, and a pane `ai-run` made outside any pane can be
+controlled by callers outside a pane (`@ai_owner outside`). The client and server work
+with those of 0.5.0 and 0.4.1.
 Version 0.5.0 draws less: only the panes and status lines that changed are drawn again.
 On Linux a typed key's echo reaches the terminal in about 0.6 to 0.7 of 0.4.1's median
 time on a quiet server and 0.4 to 0.5 of it beside a pane with heavy output, and the server
