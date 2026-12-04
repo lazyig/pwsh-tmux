@@ -94,12 +94,17 @@ pub fn shell_kind(shell: &str) -> ShellKind {
 }
 
 /// Wraps the user's prompt so PowerShell reports its location with OSC 7; that is how
-/// #{pane_current_path} works on Windows, where another process's cwd can't be read.
-/// `%` and `;` are percent-encoded: the URL is decoded, and `;` would end the OSC field.
+/// #{pane_current_path} works on Windows, where another process's cwd can't be read
+/// (and PowerShell's Set-Location does not change its process's directory anyway).
+/// The user's prompt runs first, so it still sees `$?` of the command line (a prompt
+/// such as oh-my-posh's shows a failure from it); the location is written before the
+/// prompt's text is. `%` and `;` are percent-encoded: the URL is decoded, and `;` would
+/// end the OSC field.
 const PWSH_HOOK: &str = "$global:__pwsh_tmux_prompt = $function:prompt; \
-function global:prompt { $l = $executionContext.SessionState.Path.CurrentLocation; \
+function global:prompt { $p = & $global:__pwsh_tmux_prompt; \
+$l = $executionContext.SessionState.Path.CurrentLocation; \
 if ($l.Provider.Name -eq 'FileSystem') { [Console]::Write([char]27 + ']7;file://localhost/' + ($l.ProviderPath -replace '%','%25' -replace ';','%3B' -replace '\\\\','/') + [char]7) }; \
-& $global:__pwsh_tmux_prompt }";
+$p }";
 
 /// argv for an interactive shell.
 pub fn interactive(shell: &str) -> Vec<String> {
@@ -1245,5 +1250,21 @@ mod unix_tests {
         let _ = leader.wait();
         let _ = zombie.wait();
         assert_eq!(found, Some("/".into()));
+    }
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::PWSH_HOOK;
+
+    /// The prompt wrapper runs the user's prompt before anything else, so that prompt
+    /// sees `$?` of the command line; any statement before it would set `$?` to True.
+    #[test]
+    fn the_powershell_hook_runs_the_users_prompt_first() {
+        let body = PWSH_HOOK.split_once("function global:prompt {").unwrap().1;
+        assert!(body.trim_start().starts_with("$p = & $global:__pwsh_tmux_prompt;"), "{body}");
+        // and it gives back what that prompt gave, after writing the location
+        assert!(body.trim_end().ends_with("; $p }"), "{body}");
+        assert!(body.find("]7;file://").unwrap() > body.find("& $global:__pwsh_tmux_prompt").unwrap());
     }
 }
