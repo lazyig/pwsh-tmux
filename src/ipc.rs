@@ -103,7 +103,14 @@ pub fn connect() -> io::Result<Stream> {
     #[cfg(unix)]
     let same = creds.euid().is_some_and(|u| u == unsafe { libc::geteuid() });
     #[cfg(windows)]
-    let same = creds.pid().is_some_and(|p| win::same_user(p as u32));
+    let same = creds.pid().is_some_and(|p| win::same_user(p as u32)) || {
+        // a server elevated by UAC runs as this user, but a client that is not elevated
+        // cannot open its process: the pipe then vouches for it (see pipe_is_ours)
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        match &s {
+            Stream::NamedPipe(p) => win::pipe_is_ours(p.inner().as_handle().as_raw_handle()),
+        }
+    };
     // -S names another user's shared server explicitly (server-access); otherwise refuse
     let explicit = std::env::var_os("PWSH_TMUX_SOCKET_PATH").is_some_and(|p| !p.is_empty());
     if !same && !explicit {
@@ -172,15 +179,57 @@ fn listen(#[cfg_attr(unix, allow(unused_variables))] extra_users: &[String]) -> 
         use interprocess::os::windows::local_socket::ListenerOptionsExt;
         use interprocess::os::windows::security_descriptor::SecurityDescriptor;
         let mut opts = ListenerOptions::new().name(pipe_name().to_ns_name::<GenericNamespaced>()?);
-        // Only this user, SYSTEM and server-access users may open the pipe.
+        // Only this user, SYSTEM and server-access users may open the pipe. The owner is
+        // this user even when elevated (an elevated token defaults to Administrators): a
+        // client that cannot open an elevated server's process checks the pipe instead.
         {
             let sid = win::own_sid_string().ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "cannot determine pipe owner"))?;
-            let others: String = extra_users.iter().filter(|s| s.starts_with("S-1-")).map(|s| format!("(A;;GA;;;{s})")).collect();
-            let sddl = widestring::U16CString::from_str(format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY){others}"))
+            let sddl = widestring::U16CString::from_str(pipe_sddl(&sid, extra_users))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
             opts = opts.security_descriptor(SecurityDescriptor::deserialize(&sddl)?);
         }
         opts.create_sync()
+    }
+}
+
+/// The pipe's security descriptor: owned by `sid`, open to it, SYSTEM and `extra_users`.
+#[cfg(windows)]
+fn pipe_sddl(sid: &str, extra_users: &[String]) -> String {
+    let others: String = extra_users.iter().filter(|s| s.starts_with("S-1-")).map(|s| format!("(A;;GA;;;{s})")).collect();
+    format!("O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY){others}")
+}
+
+#[cfg(all(test, windows))]
+mod pipe_tests {
+    use super::*;
+    use interprocess::local_socket::GenericNamespaced;
+    use interprocess::os::windows::local_socket::ListenerOptionsExt;
+    use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+
+    /// Whether a client of a pipe made with `extra_users` in its ACL takes it as ours.
+    fn vouched(tag: &str, extra_users: &[String]) -> bool {
+        let sid = win::own_sid_string().unwrap();
+        let name = format!("pwsh-tmux-pipe-test-{}-{tag}", std::process::id());
+        let sddl = widestring::U16CString::from_str(pipe_sddl(&sid, extra_users)).unwrap();
+        let _listener = ListenerOptions::new()
+            .name(name.as_str().to_ns_name::<GenericNamespaced>().unwrap())
+            .security_descriptor(SecurityDescriptor::deserialize(&sddl).unwrap())
+            .create_sync()
+            .unwrap();
+        let s = Stream::connect(name.as_str().to_ns_name::<GenericNamespaced>().unwrap()).unwrap();
+        match &s {
+            Stream::NamedPipe(p) => win::pipe_is_ours(p.inner().as_handle().as_raw_handle()),
+        }
+    }
+
+    #[test]
+    fn a_pipe_only_this_user_can_open_vouches_for_its_server() {
+        assert!(vouched("own", &[]));
+        // SYSTEM and this user again (server-access lists both) change nothing
+        assert!(vouched("same", &["S-1-5-18".into(), win::own_sid_string().unwrap()]));
+        // anyone else in the ACL could have added the instance
+        assert!(!vouched("other", &["S-1-1-0".into()]));
     }
 }
 
@@ -303,6 +352,41 @@ mod win {
             let n = String::from_utf16_lossy(&name[..nlen as usize]);
             let d = String::from_utf16_lossy(&dom[..dlen as usize]);
             Some(if d.is_empty() { n } else { format!("{d}\\{n}") })
+        }
+    }
+
+    /// The pipe is owned by this user and only this user and SYSTEM may open it. A server
+    /// running as anyone else cannot make such a pipe: setting another user as owner takes
+    /// a privilege, and adding an instance to the pipe takes access its ACL grants only to
+    /// those two. With server-access users in the ACL one of them could add an instance,
+    /// so such a pipe is not taken as proof (the process check still applies).
+    pub fn pipe_is_ours(pipe: HANDLE) -> bool {
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+        use windows_sys::Win32::Security::{
+            GetAce, IsWellKnownSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        };
+        let Some(mine) = token_user(unsafe { GetCurrentProcess() }) else { return false };
+        let mine = unsafe { (*(mine.as_ptr() as *const TOKEN_USER)).User.Sid };
+        unsafe {
+            let (mut owner, mut dacl, mut sd): (PSID, *mut ACL, PSECURITY_DESCRIPTOR) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            if GetSecurityInfo(pipe, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &mut owner, std::ptr::null_mut(), &mut dacl, std::ptr::null_mut(), &mut sd) != 0 {
+                return false;
+            }
+            let ok = !owner.is_null() && EqualSid(owner, mine) != 0 && !dacl.is_null() && (0..u32::from((*dacl).AceCount)).all(|i| {
+                let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+                if GetAce(dacl, i, &mut ace) == 0 {
+                    return false;
+                }
+                let ace = ace as *const ACCESS_ALLOWED_ACE;
+                // ACCESS_ALLOWED_ACE_TYPE is 0; a deny entry for others would be harmless but none is made
+                if (*ace).Header.AceType != 0 {
+                    return false;
+                }
+                let sid: PSID = std::ptr::addr_of!((*ace).SidStart) as PSID;
+                EqualSid(sid, mine) != 0 || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+            });
+            LocalFree(sd.cast());
+            ok
         }
     }
 

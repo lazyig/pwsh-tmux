@@ -277,6 +277,11 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
 - **Windows transport.** Windows uses ConPTY and named pipes and identifies users by SID;
   Unix uses ptys, Unix sockets and uids. A Windows pipe's ACL is set when the pipe is
   created, so `server-access` changes on Windows belong in the config file.
+  A SID is one user whether its process is elevated by UAC or not, as a uid is in tmux:
+  a server started elevated (an administrator's OpenSSH login is) takes clients that
+  are not, and the other way round. A client that cannot open an elevated server's
+  process checks the pipe instead: it must be owned by the user and open to no one but
+  the user and SYSTEM, so with other users in `server-access` such a client is refused.
   The server's pipe connections are nonblocking (`PIPE_NOWAIT`) and cannot be waited on,
   so each client connection checks for input every 5 ms: on Windows a key reaches the
   server up to 5 ms (2.5 ms on average) later than on Unix, where the server waits on the
