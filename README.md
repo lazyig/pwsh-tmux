@@ -57,6 +57,10 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.5.5 runs the user's PowerShell prompt before the hook that reports a Windows
+pane's location, so the prompt sees `$?` of the last command again (oh-my-posh and other
+prompts show a failure); 0.5.4 and earlier always gave it True.
+
 Version 0.5.4 keeps the ext-ai-sessions snapshot after an automatic restore: it is written
 again with the agents restored, which stay in it until they are found running (or two
 minutes pass), so a server started while the machine shuts down no longer uses it up.
