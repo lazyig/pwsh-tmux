@@ -217,7 +217,13 @@ When a server starts, after the configuration and the theme, once it owns its so
 server that loses the race to start, or cannot listen, leaves the snapshot alone) and
 before the command of the client that started it runs, the snapshot is renamed to
 `ai-sessions-<label>.json.restored` and restored. (It is renamed first, so a server that
-keeps crashing while restoring cannot restore it twice; there is one backup.)
+keeps crashing while restoring cannot restore it twice; there is one backup.) Then the
+snapshot is written again with what was restored, and an agent restored stays in it
+until it is found running or two minutes have passed. So a server that goes before its
+agents start (one started by a login script while the machine shuts down) leaves them to
+the next server, and an agent whose resume fails is not tried at every start. A server
+that finds no snapshot but the backup restores nothing and says so in the message log
+(`show-messages`); `ai-restore` restores the backup.
 
 The restore runs when a command starts the server, as tmux's commands with
 CMD_STARTSERVER do: `pwsh-tmux` alone, `new-session`, `attach-session` (`attach`, `a`) or

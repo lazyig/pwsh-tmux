@@ -148,8 +148,11 @@ fn a_snapshot_is_restored_before_the_first_command() {
     assert_eq!(ai.ok(&["display-message", "-p", "-t", "work:3.0", "#{pane_current_path}"]).trim_end(), proj.to_string_lossy());
     let messages = ai.ok(&["show-messages"]);
     assert!(messages.contains("ai-sessions: restored 3 of 5 panes") && messages.contains("(2 refused)"), "{messages}");
-    // restored once: the snapshot is now the backup
-    assert!(!ai.snapshot().exists() && ai.restored().exists());
+    // restored once: the snapshot is now the backup, and the new one has what was
+    // restored (not what was refused)
+    assert!(ai.restored().exists());
+    let text = std::fs::read_to_string(ai.snapshot()).unwrap();
+    assert!(text.contains("aaaa-1") && text.contains("bbbb-2") && text.contains("\"codex\"") && !text.contains("pwned") && !text.contains("--dangerously"), "{text}");
     // and nothing restored is restored again
     assert_eq!(ai.ok(&["ai-restore", "-n"]), "");
     ai.ok(&["ai-restore"]);
@@ -297,7 +300,7 @@ fn a_claude_pane_comes_back_after_kill_server() {
     ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "other"]);
     assert_eq!(ai.windows("work"), "1 agent 1\n");
     ai.wait_text("work:1", &format!("RESUMED-{id}"));
-    assert!(!ai.snapshot().exists() && ai.restored().exists());
+    assert!(ai.restored().exists() && std::fs::read_to_string(ai.snapshot()).unwrap().contains(id));
     ai.ok(&["ai-restore"]);
     assert_eq!(ai.windows("work"), "1 agent 1\n");
 }
@@ -363,5 +366,36 @@ fn a_server_that_cannot_listen_leaves_the_snapshot() {
     // the next server restores it
     ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "other"]);
     assert_eq!(ai.windows("work"), "2 agents 1\n");
-    assert!(!ai.snapshot().exists() && ai.restored().exists());
+    assert!(ai.restored().exists() && std::fs::read_to_string(ai.snapshot()).unwrap().contains("ffff-6"));
+}
+
+/// A server that restores and goes before its agents are found running (one started
+/// while the machine shuts down) leaves them in the snapshot for the next server; a
+/// server that finds only the backup says ai-restore can restore it.
+#[test]
+fn a_server_gone_before_its_agents_start_leaves_them_to_the_next() {
+    let ai = Ai::new("ext-ai-shutdown");
+    let proj = ai.dir.join("proj");
+    write_snapshot(&ai, &[entry("work", 2, "agents", 0, 1, &proj, "claude", Some("eeee-5"))]);
+    let cfg = ai.config(TEMPLATES);
+    ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "other"]);
+    assert_eq!(ai.windows("work"), "2 agents 1\n");
+    // (the resume command only prints: no agent is ever found running)
+    ai.ok(&["kill-server"]);
+    wait_for("the server to go", || !ai.cmd(&["list-sessions"]).0);
+    assert!(std::fs::read_to_string(ai.snapshot()).unwrap().contains("eeee-5"));
+    ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "other"]);
+    assert_eq!(ai.windows("work"), "2 agents 1\n");
+    ai.wait_text("work:2.0", "RESUMED-eeee-5");
+    // no snapshot, only the backup: nothing is restored, but the message log says where
+    // it is
+    ai.ok(&["kill-server"]);
+    wait_for("the server to go", || !ai.cmd(&["list-sessions"]).0);
+    std::fs::remove_file(ai.snapshot()).unwrap();
+    ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "other"]);
+    assert!(!ai.cmd(&["list-windows", "-t", "work"]).0);
+    let messages = ai.ok(&["show-messages"]);
+    assert!(messages.contains("ai-sessions: no snapshot, ai-restore restores the last one restored:"), "{messages}");
+    ai.ok(&["ai-restore"]);
+    assert_eq!(ai.windows("work"), "2 agents 1\n");
 }

@@ -10,7 +10,10 @@
 //!   the server goes away the snapshot is left as it is.
 //! - When the server starts, after the configuration and the theme, once it owns its
 //!   socket and before the first client's command, the snapshot is restored (`@ai-restore off` turns that
-//!   off) and renamed to `<file>.restored`. Each window gets back its session, index
+//!   off) and renamed to `<file>.restored`. Once restored, the snapshot is written again
+//!   with what was restored: an agent restored stays in it until it is found running or
+//!   [`RESTORED_GRACE`] has passed, so a server that goes before its agents start (one
+//!   started while the machine shuts down) does not use the snapshot up. Each window gets back its session, index
 //!   and name; its agent panes start the default shell and have the agent's resume
 //!   command typed into them (`@ai-resume-<agent>`, `@ai-continue-<agent>`).
 //! - `ai-list`, `ai-save` and `ai-restore` show, write and restore by hand;
@@ -31,6 +34,10 @@ use std::time::{Duration, Instant};
 
 /// The panes are looked at every this many seconds.
 const SCAN_EVERY: u64 = 5;
+
+/// How long an agent this server restored stays in the snapshot without being found
+/// running (its resume command may fail; then the next server does not try it forever).
+const RESTORED_GRACE: Duration = Duration::from_secs(120);
 
 /// The commands of this extension: (name, alias, flags without value, flags with value).
 pub const COMMANDS: [(&str, &str, &str, &str); 3] = [("ai-list", "", "", ""), ("ai-restore", "", "n", ""), ("ai-save", "", "", "")];
@@ -86,6 +93,9 @@ pub struct State {
     pending: Option<Vec<String>>,
     /// The agent sessions this server restored (Entry::key).
     restored: HashSet<String>,
+    /// The entries restored and not yet found running, kept in the snapshot until then
+    /// or until the time with each.
+    awaited: Vec<(Entry, Instant)>,
     /// The server is going: nothing more is written.
     exiting: bool,
     /// The server owns its socket ([`server_listening`]).
@@ -220,6 +230,7 @@ fn save(srv: &mut Server, force: bool) -> Result<Option<PathBuf>, String> {
     let entries = entries(srv);
     let no_sessions = srv.sessions.is_empty();
     let st = &mut srv.ext.ai;
+    let entries = with_awaited(entries, &mut st.awaited, Instant::now());
     if !force {
         if no_sessions || st.written.as_ref() == Some(&entries) {
             st.pending = None;
@@ -243,6 +254,19 @@ fn save(srv: &mut Server, force: bool) -> Result<Option<PathBuf>, String> {
     st.written = Some(entries);
     st.pending = None;
     Ok(Some(path))
+}
+
+/// `entries` (sorted as [`entries`] sorts them) with the restored ones not found running
+/// yet; `awaited` loses those found and those whose time is up.
+fn with_awaited(mut entries: Vec<Entry>, awaited: &mut Vec<(Entry, Instant)>, now: Instant) -> Vec<Entry> {
+    let keys: HashSet<String> = entries.iter().map(Entry::key).collect();
+    awaited.retain(|(e, until)| now < *until && !keys.contains(&e.key()));
+    if awaited.is_empty() {
+        return entries;
+    }
+    entries.extend(awaited.iter().map(|(e, _)| e.clone()));
+    entries.sort_by(|a, b| (&a.session, a.window_index, a.pane_index).cmp(&(&b.session, b.window_index, b.pane_index)));
+    entries
 }
 
 // ---- restore -------------------------------------------------------------------------------
@@ -286,21 +310,28 @@ fn off(v: Option<&str>) -> bool {
 }
 
 /// The automatic restore at server start: the snapshot is renamed to `.restored` first
-/// (a server that dies while restoring does not restore it again), then restored.
+/// (a server that dies while restoring does not restore it again), then restored, then
+/// written again with what was restored.
 fn auto_restore(srv: &mut Server) {
     if off(srv.opts_session.get("@ai-restore")) || off(srv.opts_server.get("@ai-restore")) {
         return;
     }
     let Some(path) = file() else { return };
+    let backup = snapshot::restored_file(&path);
     let text = match snapshot::read_snapshot(&path) {
         Ok(Some(t)) => t,
-        Ok(None) => return,
+        Ok(None) => {
+            // (the last snapshot restored is still there for ai-restore)
+            if std::fs::symlink_metadata(&backup).is_ok_and(|m| m.is_file()) {
+                srv.add_message(&format!("ai-sessions: no snapshot, ai-restore restores the last one restored: {}", backup.display()));
+            }
+            return;
+        }
         Err(e) => {
             srv.add_message(&format!("ai-sessions: not restored, {}: {e}", path.display()));
             return;
         }
     };
-    let backup = snapshot::restored_file(&path);
     if let Err(e) = std::fs::rename(&path, &backup) {
         srv.add_message(&format!("ai-sessions: not restored, {} cannot be renamed: {e}", path.display()));
         return;
@@ -315,6 +346,11 @@ fn auto_restore(srv: &mut Server) {
             srv.add_message(&msg);
             for e in errors {
                 srv.add_message(&format!("ai-sessions: {e}"));
+            }
+            if !done.is_empty() {
+                if let Err(e) = save(srv, false) {
+                    srv.add_message(&format!("ai-sessions: {e}"));
+                }
             }
         }
         Err(e) => srv.add_message(&format!("ai-sessions: {}: {e}", backup.display())),
@@ -353,8 +389,10 @@ fn restore(srv: &mut Server, entries: &[Entry], dry_run: bool) -> (Vec<String>, 
         }
         match restore_window(srv, &commands) {
             Ok(()) => {
+                let until = Instant::now() + RESTORED_GRACE;
                 for (e, c) in &commands {
                     srv.ext.ai.restored.insert(e.key());
+                    srv.ext.ai.awaited.push(((*e).clone(), until));
                     done.push(line(e, c));
                 }
             }
@@ -540,6 +578,33 @@ mod tests {
             assert!(c.0.starts_with("ai-") && c.1.is_empty());
             assert_eq!((c.0, c.0), (a.0, u.0));
         }
+    }
+
+    #[test]
+    fn restored_agents_stay_until_found_or_their_time_is_up() {
+        let e = |window_index: u32, id: &str| Entry {
+            session: "work".into(),
+            window_index,
+            window_name: "w".into(),
+            automatic_rename: false,
+            pane_index: 0,
+            window_layout: String::new(),
+            window_panes: 1,
+            cwd: "/p".into(),
+            agent: snapshot::Agent::Claude,
+            session_id: Some(id.into()),
+        };
+        let now = Instant::now();
+        let later = now + RESTORED_GRACE;
+        let mut awaited = vec![(e(3, "a"), later), (e(1, "b"), later)];
+        // nothing found yet (the agents are starting): both stay, in window order
+        assert_eq!(with_awaited(Vec::new(), &mut awaited, now), vec![e(1, "b"), e(3, "a")]);
+        // b found running (in another window now): it is no longer awaited, a still is
+        assert_eq!(with_awaited(vec![e(5, "b")], &mut awaited, now), vec![e(3, "a"), e(5, "b")]);
+        assert_eq!(awaited, vec![(e(3, "a"), later)]);
+        // a never started: once its time is up it is left out
+        assert_eq!(with_awaited(vec![e(5, "b")], &mut awaited, later), vec![e(5, "b")]);
+        assert!(awaited.is_empty());
     }
 
     #[test]
