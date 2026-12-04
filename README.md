@@ -57,6 +57,12 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.5.4 keeps the ext-ai-sessions snapshot after an automatic restore: it is written
+again with the agents restored, which stay in it until they are found running (or two
+minutes pass), so a server started while the machine shuts down no longer uses it up.
+A server that finds only the `.restored` backup says in `show-messages` that
+`ai-restore` restores it.
+
 Version 0.5.3 writes no window title when `terminal-overrides` removes `tsl` or `fsl`
 (for example `xterm*:tsl@`), as tmux does; 0.5.2 and earlier wrote the title on screen
 as text instead.
