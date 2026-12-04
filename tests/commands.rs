@@ -1143,17 +1143,18 @@ fn windows_prompt_hook_keeps_the_last_commands_status() {
     // the hook calls whatever this holds: a prompt that shows $?
     ctx.ok(&["send-keys", "-t", "w", "-l", "$global:__pwsh_tmux_prompt = { 'Q[' + $? + ']> ' }"]);
     ctx.ok(&["send-keys", "-t", "w", "Enter"]);
-    wait_for("the new prompt", || ctx.capture("w").contains("Q[True]> "));
+    // (capture-pane drops the spaces that end a line, as tmux's does: the prompt's own)
+    wait_for("the new prompt", || ctx.capture("w").contains("Q[True]>"));
     ctx.ok(&["send-keys", "-t", "w", "-l", "cmd /c exit 1"]);
     ctx.ok(&["send-keys", "-t", "w", "Enter"]);
-    wait_for("a failed command's prompt", || ctx.capture("w").contains("Q[False]> "));
+    wait_for("a failed command's prompt", || ctx.capture("w").contains("Q[False]>"));
     // and the location is still reported
     let dir = std::env::temp_dir();
     ctx.ok(&["send-keys", "-t", "w", "-l", &format!("Set-Location -LiteralPath '{}'", dir.display())]);
     ctx.ok(&["send-keys", "-t", "w", "Enter"]);
     let want = dir.to_string_lossy().trim_end_matches('\\').to_lowercase();
     wait_for("the pane's path", || ctx.fmt("w", "#{pane_current_path}").trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase() == want);
-    assert!(ctx.capture("w").lines().filter(|l| l.contains("Q[True]> ")).count() >= 2);
+    assert!(ctx.capture("w").lines().filter(|l| l.contains("Q[True]>")).count() >= 2);
 }
 
 /// Runs a CLI command that should end, or fails the test after 60 seconds (ending it).
