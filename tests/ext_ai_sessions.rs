@@ -396,6 +396,13 @@ fn a_server_gone_before_its_agents_start_leaves_them_to_the_next() {
     assert!(!ai.cmd(&["list-windows", "-t", "work"]).0);
     let messages = ai.ok(&["show-messages"]);
     assert!(messages.contains("ai-sessions: no snapshot, ai-restore restores the last one restored:"), "{messages}");
+    // an error names the file that was read: here the backup (nothing restored, so this
+    // server writes no snapshot meanwhile)
+    let saved = std::fs::read(ai.restored()).unwrap();
+    std::fs::write(ai.restored(), "not json").unwrap();
+    let (ok, text) = ai.cmd(&["ai-restore"]);
+    assert!(!ok && text.contains(&format!("{}: ", ai.restored().display())), "{text}");
+    std::fs::write(ai.restored(), saved).unwrap();
     ai.ok(&["ai-restore"]);
     assert_eq!(ai.windows("work"), "2 agents 1\n");
 }

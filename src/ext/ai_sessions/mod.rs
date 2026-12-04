@@ -521,17 +521,19 @@ pub fn command(srv: &mut Server, name: &str, o: &Opts, ctx: &mut Ctx) -> Option<
         "ai-restore" => {
             let Some(path) = path else { return Some(Err("no directory for the snapshot (HOME or LOCALAPPDATA)".into())) };
             let backup = snapshot::restored_file(&path);
-            let text = match snapshot::read_snapshot(&path).and_then(|t| match t {
-                Some(t) => Ok(Some(t)),
-                None => snapshot::read_snapshot(&backup),
-            }) {
+            // (errors name the file read: the snapshot, or the backup when there is none)
+            let (read, text) = match snapshot::read_snapshot(&path) {
+                Ok(None) => (backup.display().to_string(), snapshot::read_snapshot(&backup)),
+                t => (shown.clone(), t),
+            };
+            let text = match text {
                 Ok(Some(t)) => t,
                 Ok(None) => return Some(Err(format!("no snapshot: {shown}"))),
-                Err(e) => return Some(Err(format!("{shown}: {e}"))),
+                Err(e) => return Some(Err(format!("{read}: {e}"))),
             };
             let (entries, _) = match snapshot::from_json(&text) {
                 Ok(v) => v,
-                Err(e) => return Some(Err(format!("{shown}: {e}"))),
+                Err(e) => return Some(Err(format!("{read}: {e}"))),
             };
             let (done, errors) = restore(srv, &entries, o.has('n'));
             if o.has('n') {
