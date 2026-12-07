@@ -145,12 +145,15 @@ impl Terminal {
     }
 }
 
-/// TERM_VT100LIKE (tty_term_create): terminfo has XT or clear starts with CSI. Without
-/// terminfo, clear is taken as CSI for every TERM but dumb and XT for xterm-like names;
-/// terminal-overrides entries for the TERM may change either.
+/// TERM_VT100LIKE (tty_term_create): terminfo has XT or clear starts with CSI, after
+/// terminal-overrides. Without terminfo, clear is taken as CSI for every TERM but dumb and
+/// XT for xterm-like names; terminal-overrides entries for the TERM may change either.
 pub fn vt100_like(term: &str, overrides: &[String]) -> bool {
     if term.is_empty() {
         return true; // Windows console
+    }
+    if let Some(vt100) = super::terminfo::vt100_like(term, overrides) {
+        return vt100;
     }
     const XT: [&str; 8] = ["xterm", "rxvt", "st", "tmux", "alacritty", "foot", "kitty", "wezterm"];
     let mut xt = XT.iter().any(|p| term.starts_with(p));
@@ -527,6 +530,16 @@ impl PaneColours {
     }
 }
 
+/// tty_update_features: the new features' capabilities, then terminal-overrides again.
+fn features_changed(c: &mut Client, overrides: Vec<String>) {
+    if let Some(term) = c.ident.as_ref().map(|i| i.term.clone()) {
+        c.term_caps = features::overrides(&term, &overrides, &mut c.features);
+    }
+    c.term_overrides = Some(overrides);
+    c.prev = None;
+    c.dirty = true;
+}
+
 impl Server {
     pub(super) fn terminal_report(&mut self, cid: ClientId, raw: &[u8]) -> bool {
         // tty_update_features: new features apply terminal-overrides again
@@ -539,9 +552,7 @@ impl Server {
                 if let Some(body) = raw.strip_prefix(b"\x1bP>|").and_then(|s| s.strip_suffix(b"\x1b\\")) {
                     c.term_type = String::from_utf8_lossy(body).into_owned();
                 }
-                c.term_overrides = Some(overrides);
-                c.prev = None;
-                c.dirty = true;
+                features_changed(c, overrides);
                 return true;
             }
             // tty_keys_device_attributes: VT420 and later levels list features
@@ -556,9 +567,7 @@ impl Server {
                             }
                         }
                         c.terminal.received(HAVE_DA);
-                        c.term_overrides = Some(overrides);
-                        c.prev = None;
-                        c.dirty = true;
+                        features_changed(c, overrides);
                         return true;
                     }
                 }
@@ -568,9 +577,7 @@ impl Server {
                 if c.terminal.waiting(HAVE_SYNC) {
                     if matches!(status[0], b'1'..=b'3') && !c.features.has("sync") {
                         c.features.parse("sync", &[',']);
-                        c.term_overrides = Some(overrides);
-                        c.prev = None;
-                        c.dirty = true;
+                        features_changed(c, overrides);
                     }
                     c.terminal.received(HAVE_SYNC);
                     return true;
@@ -887,6 +894,30 @@ mod tests {
             assert!(f.device_report(raw));
             assert_eq!(f.colours(), depth);
         }
+    }
+
+    /// tty_update_features: a feature a device attributes reply adds replaces terminfo's
+    /// capabilities too (rxvt-unicode's OSC 2 tsl becomes the title feature's OSC 0).
+    #[test]
+    fn device_report_features_replace_terminfo_capabilities() {
+        let term = "rxvt-unicode-256color";
+        // not VT100-like here, so no title until the reply
+        let overrides = vec!["rxvt*:XT@:clear=\\EH\\EJ".to_string()];
+        let mut features = features::compute(term, "", &[], "");
+        let caps = features::overrides(term, &overrides, &mut features);
+        if caps.get("tsl").is_none_or(|v| v != "\x1b]2;") {
+            return; // no terminfo entry here
+        }
+        assert!(!features.has("title"));
+        let mut srv = server();
+        srv.opts_server.set("terminal-overrides[0]", overrides[0].clone().into());
+        let c = srv.clients.get_mut(&1).unwrap();
+        c.ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: term.into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true });
+        (c.features, c.term_caps) = (features, caps);
+        srv.handle_input(1, b"\x1b[>85;95;0c");
+        let c = &srv.clients[&1];
+        assert!(c.features.has("title"));
+        assert_eq!(c.term_caps.get("tsl").map(String::as_str), Some("\x1b]0;"));
     }
 
     #[test]
