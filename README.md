@@ -57,6 +57,10 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.5.6 lets a Windows client that is not elevated attach to the same user's server
+started elevated in another logon session (an administrator's OpenSSH login); 0.5.5 and
+earlier refused it as "owned by another user". Both need 0.5.6: restart such a server.
+
 Version 0.5.5 runs the user's PowerShell prompt before the hook that reports a Windows
 pane's location, so the prompt sees `$?` of the last command again (oh-my-posh and other
 prompts show a failure); 0.5.4 and earlier always gave it True.
