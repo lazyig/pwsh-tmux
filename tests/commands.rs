@@ -4528,14 +4528,28 @@ fn a_dead_pane_keeps_its_window_name_and_names_its_command() {
     ctx.ok(&["new-session", "-d", "-s", "keep"]);
     ctx.ok(&["set", "-g", "remain-on-exit", "on"]);
     ctx.ok(&["set", "-g", "default-shell", "/bin/sh"]);
-    ctx.ok(&["new-session", "-d", "-s", "d", "exec sh -c 'printf x; exec sleep 2'"]);
-    ctx.ok(&["new-window", "-d", "-t", "d:1", "exec sleep 2"]);
+    ctx.ok(&["new-session", "-d", "-s", "d", "exec sh -c 'printf x; exec sleep 60'"]);
+    ctx.ok(&["new-window", "-d", "-t", "d:1", "exec sleep 60"]);
     ctx.ok(&["new-window", "-d", "-t", "d:2"]);
+    // a name check that ran between the printf and the exec named it sh, and no more
+    // output follows: once sleep runs, setting automatic-rename (options.c:1384) checks
+    // the name again, so it becomes sleep however slow the machine is
+    wait_for("exec", || ctx.fmt("d:0", "#{pane_current_command}") == "sleep");
+    ctx.ok(&["set", "-w", "-t", "d:0", "automatic-rename", "on"]);
     wait_for("renamed", || ctx.fmt("d:0", "#W") == "sleep");
+    // the check that setting asked for may still wait for its timer (NAME_INTERVAL after
+    // the last one): let it run while the pane lives, or it would name the dead pane
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(ctx.fmt("d:0", "#W"), "sleep");
+    for w in ["d:0", "d:1"] {
+        let pid = ctx.fmt(w, "#{pane_pid}");
+        assert!(std::process::Command::new("kill").arg(&pid).status().unwrap().success());
+    }
     ctx.ok(&["send-keys", "-t", "d:2", "exec sh -c 'exit 3'", "Enter"]);
     for w in ["d:0", "d:1", "d:2"] {
         wait_for("dead", || ctx.fmt(w, "#{pane_dead}") == "1");
     }
+    // longer than NAME_INTERVAL: a name check the exit caused would have run
     std::thread::sleep(std::time::Duration::from_millis(1000));
     assert_eq!(ctx.fmt("d:0", "#W|#{pane_current_command}"), "sleep|sh");
     assert_eq!(ctx.fmt("d:1", "#{pane_current_command}"), "sleep");
