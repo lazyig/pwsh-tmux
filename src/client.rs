@@ -220,6 +220,17 @@ fn split_exit(p: &[u8]) -> (&[u8], i32) {
     }
 }
 
+/// An S_ATTACHED payload's smcup and rmcup (both or neither) and clear, each None for
+/// the usual one: "\0smcup\0rmcup" with "\0clear" from a server that knows
+/// CAP_ATTACH_CLEAR, where an empty part is the usual one, or anything else.
+fn attached_sequences(payload: &[u8]) -> (Option<(&[u8], &[u8])>, Option<&[u8]>) {
+    let Some(rest) = payload.strip_prefix(b"\0") else { return (None, None) };
+    let mut parts = rest.split(|b| *b == 0);
+    let (smcup, rmcup) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    let clear = parts.next().filter(|c| !c.is_empty());
+    ((!smcup.is_empty() && !rmcup.is_empty()).then_some((smcup, rmcup)), clear)
+}
+
 /// control_wait_exit: waits for an empty line or the end of the input. `ends` hears of
 /// them from the thread that reads the input; without one the input is read here. An
 /// empty line read before this was called went to the server, as tmux's server reads
@@ -318,6 +329,17 @@ mod tests {
         assert_eq!(win_quote(r"C:\"), r#""C:\\""#);
         assert_eq!(win_quote(r#"a\"b"#), r#""a\\\"b""#);
         assert_eq!(win_quote(""), r#""""#);
+    }
+
+    #[test]
+    fn attached_payload_gives_terminfo_sequences() {
+        assert_eq!(attached_sequences(b""), (None, None));
+        assert_eq!(attached_sequences(b"no-clear"), (None, None));
+        assert_eq!(attached_sequences(b"\0a\0b"), (Some((&b"a"[..], &b"b"[..])), None));
+        assert_eq!(attached_sequences(b"\0a\0b\0\x1b[H\x1b[J"), (Some((&b"a"[..], &b"b"[..])), Some(&b"\x1b[H\x1b[J"[..])));
+        assert_eq!(attached_sequences(b"\0\0\0c"), (None, Some(&b"c"[..])));
+        assert_eq!(attached_sequences(b"\0a\0b\0"), (Some((&b"a"[..], &b"b"[..])), None));
+        assert_eq!(attached_sequences(b"\0a\0"), (None, None));
     }
 
     #[test]
@@ -422,7 +444,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
         g.control.to_string(),
         g.features.clone(),
         if client_utf8(g.utf8) { "1".into() } else { "0".into() },
-        format!("{IDENTIFY_CAPS}{CAP_EXIT_STATUS}"),
+        format!("{IDENTIFY_CAPS}{CAP_EXIT_STATUS},{CAP_ATTACH_CLEAR}"),
     ];
     ident.extend(std::env::vars().map(|(k, v)| format!("{k}={v}")));
     let stream = Arc::new(stream);
@@ -469,6 +491,8 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
     // else the usual alternate screen. xterm's push and pop the window title as well.
     let mut smcup = b"\x1b[?1049h".to_vec();
     let mut rmcup = b"\x1b[?1049l".to_vec();
+    // tty_start_tty clears with terminfo's clear after smcup (S_ATTACHED)
+    let mut clear = b"\x1b[H\x1b[2J".to_vec();
     // Set while a lock command or a suspended shell owns the terminal.
     let paused = Arc::new(term::Pause::new());
     let mut size_watch: Option<term::SizeWatch> = None;
@@ -572,14 +596,15 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                     hangup.set_attached();
                 }
                 alternate = payload != b"no-clear";
-                // "\0smcup\0rmcup" from a server that has them (an older one sends nothing)
-                if let [0, rest @ ..] = payload.as_slice()
-                    && let Some(i) = rest.iter().position(|b| *b == 0)
-                    && i > 0
-                    && i + 1 < rest.len()
-                {
-                    smcup = rest[..i].to_vec();
-                    rmcup = rest[i + 1..].to_vec();
+                // "\0smcup\0rmcup\0clear" from a server that has them (an older one sends
+                // no clear, or nothing)
+                let (screen, cleared) = attached_sequences(&payload);
+                if let Some((s, r)) = screen {
+                    smcup = s.to_vec();
+                    rmcup = r.to_vec();
+                }
+                if let Some(c) = cleared {
+                    clear = c.to_vec();
                 }
                 if raw.is_none() {
                     match term::RawMode::enter() {
@@ -590,7 +615,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                         }
                     }
                     // the server sends the theme and colour queries (VT100-like terminals only)
-                    if alternate { let _ = out.write_all(&smcup); let _ = out.write_all(b"\x1b[H\x1b[2J"); }
+                    if alternate { let _ = out.write_all(&smcup); let _ = out.write_all(&clear); }
                     else {
                         // Scroll the previous terminal contents into scrollback (tmux scrolls
                         // sy + 1 lines with indn, which the terminal caps at its height).

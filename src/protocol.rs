@@ -19,6 +19,9 @@ pub const IDENTIFY_CAPS: &str = "+caps:";
 /// The client reads the exit status after a NUL in S_EXIT; an older client prints the
 /// whole payload as the message.
 pub const CAP_EXIT_STATUS: &str = "exit-status";
+/// The client takes a third part in S_ATTACHED, the terminal's clear (tty_start_tty
+/// writes it after smcup); an older client would write it as part of rmcup.
+pub const CAP_ATTACH_CLEAR: &str = "attach-clear";
 /// Client finished a S_SHELL / S_SUSPEND and is back in raw mode.
 pub const C_RESUMED: u8 = 6;
 /// Control mode: one command line typed by the client (empty = detach).
@@ -43,7 +46,9 @@ pub const S_EXIT: u8 = 11;
 pub const CONTROL_WAIT_EXIT: &str = "\x01wait-exit";
 /// Command finished: code byte + text. Ends a non-attached client.
 pub const S_REPLY: u8 = 12;
-/// The client is now attached: enter raw mode and the alternate screen.
+/// The client is now attached: enter raw mode and the alternate screen. The payload is
+/// "no-clear" (clear-on-attach off), "\0smcup\0rmcup", with "\0clear" for a client that
+/// sent CAP_ATTACH_CLEAR (an empty part is the usual one), or empty.
 pub const S_ATTACHED: u8 = 13;
 /// Suspend the client (Unix job control).
 pub const S_SUSPEND: u8 = 14;

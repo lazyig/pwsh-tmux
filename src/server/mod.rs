@@ -987,6 +987,8 @@ pub struct Identity {
     /// The client reads an exit status in S_EXIT (CAP_EXIT_STATUS): one of an older
     /// release would print it with the message.
     pub exit_status: bool,
+    /// The client takes the terminal's clear in S_ATTACHED (CAP_ATTACH_CLEAR).
+    pub attach_clear: bool,
 }
 
 impl Identity {
@@ -1386,14 +1388,25 @@ impl Client {
 
     /// S_ATTACHED's payload when the client uses the alternate screen: "\0smcup\0rmcup"
     /// from the terminal's terminfo entry (tty_start_tty and tty_stop_tty send those;
-    /// xterm's also push and pop the window title), or nothing, for the client's usual
-    /// alternate screen. A client of an older release takes any payload but "no-clear"
-    /// for the usual alternate screen.
+    /// xterm's also push and pop the window title), then "\0clear" for a client that
+    /// takes it (tty_start_tty clears with it: screen's is \e[H\e[J), or nothing, for
+    /// the client's usual alternate screen and clear. An empty part is the usual one. A
+    /// client of an older release takes any payload but "no-clear" for the usual
+    /// alternate screen.
     pub fn alternate_screen(&self) -> Vec<u8> {
+        if self.control != 0 {
+            return Vec::new();
+        }
         let cap = |name: &str| self.term_caps.get(name).filter(|v| !v.is_empty() && !v.contains('\0'));
-        match (self.control, cap("smcup"), cap("rmcup")) {
-            (0, Some(smcup), Some(rmcup)) => format!("\0{smcup}\0{rmcup}").into_bytes(),
-            _ => Vec::new(),
+        let (smcup, rmcup) = match (cap("smcup"), cap("rmcup")) {
+            (Some(smcup), Some(rmcup)) => (smcup.as_str(), rmcup.as_str()),
+            _ => ("", ""),
+        };
+        let clear = cap("clear").filter(|_| self.ident.as_ref().is_some_and(|i| i.attach_clear));
+        match clear {
+            Some(clear) => format!("\0{smcup}\0{rmcup}\0{clear}").into_bytes(),
+            None if !smcup.is_empty() => format!("\0{smcup}\0{rmcup}").into_bytes(),
+            None => Vec::new(),
         }
     }
 
@@ -2645,6 +2658,7 @@ impl Server {
                     utf8: get(9) != "0",
                     env,
                     exit_status: caps.contains(&CAP_EXIT_STATUS),
+                    attach_clear: caps.contains(&CAP_ATTACH_CLEAR),
                 };
                 let control = get(7).parse().unwrap_or(0);
                 let colorterm = ident.env.iter().find(|(k, _)| k == "COLORTERM").map(|(_, v)| v.as_str()).unwrap_or("");
