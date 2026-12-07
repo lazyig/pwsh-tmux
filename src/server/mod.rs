@@ -2950,22 +2950,20 @@ impl Server {
         // or popup_redraw_cb), so a 1049h and 1049l in one read still do
         let screen = self.panes[&id].screen();
         let switched = was_alternate != (screen.alternate_screen(), screen.alternate_switches());
-        let scrolled = scrolls != screen.large_scrolls();
+        let scrolled = (scrolls.0 != screen.large_scrolls().0, scrolls.1 != screen.large_scrolls().1);
         let Some(wid) = self.window_of(id) else {
             // popup pane: popup_job_update_cb parses the output with no redraw flag (titles,
             // names and the path have no pane to go to); only a redraw the terminal cannot
             // do itself sets CLIENT_REDRAWOVERLAY (popup.c:464-483, popup_redraw_cb): the
-            // alternate screen's, and a large region scrolled in a popup narrower than the
-            // terminal or on one with no csr (tty_cmd_scrollup and the others,
-            // tty_redraw_region)
+            // alternate screen's, and a large region the terminal does not scroll (see
+            // scroll_redraws)
             for c in self.clients.values_mut() {
                 let Some(Overlay::Popup(pp)) = &c.overlay else { continue };
                 if pp.pane != id {
                     continue;
                 }
-                let (x, _, w, _) = pp.inner();
-                let full_width = x == 0 && w >= c.size.0 && render::can_scroll(&c.term_caps);
-                if switched || (scrolled && !full_width) {
+                let (x, _, w, h) = pp.inner();
+                if switched || render::scroll_redraws(c, x, w, h, scrolled) {
                     c.dirty = true;
                 } else {
                     c.pane_dirty = true;
@@ -2999,6 +2997,31 @@ impl Server {
             self.mark_window_dirty(wid);
         } else {
             self.mark_window_output(wid);
+            if scrolled.0 || scrolled.1 {
+                self.pane_scroll_redraw(id, wid, scrolled);
+            }
+        }
+    }
+
+    /// A large region scrolled in a window pane that the terminal does not scroll
+    /// itself (tty_redraw_region: render::scroll_redraws) leaves PANE_REDRAW, and the
+    /// output the pane's lines wrote is waiting in the client's tty: with a Sync
+    /// capability the sync start that begins the pane's first write, and with an overlay
+    /// up one is always sent. server_client_check_redraw then defers the redraw and
+    /// turns it into CLIENT_REDRAWWINDOW, which re-evaluates set-titles-string. Without
+    /// the capability nothing is waiting (the lines are discarded once the redraw is
+    /// set) and the pane is redrawn alone: text written by an earlier part of the same
+    /// read is not modelled.
+    fn pane_scroll_redraw(&mut self, id: PaneId, wid: WinId, scrolled: (bool, bool)) {
+        let Some(rect) = self.pane_rect(id) else { return };
+        let shown: Vec<ClientId> = self.clients.values().filter(|c| c.session.is_some()).map(|c| c.id).filter(|cid| self.client_window(*cid) == Some(wid)).collect();
+        for cid in shown {
+            let Some(c) = self.clients.get_mut(&cid) else { continue };
+            // an overlay (popup) sends every scroll under it through tty_redraw_region
+            let under_overlay = c.overlay.is_some();
+            if c.features.has("sync") && (under_overlay || render::scroll_redraws(c, rect.x, rect.w, rect.h, scrolled)) {
+                c.dirty = true;
+            }
         }
     }
 

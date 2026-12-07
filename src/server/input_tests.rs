@@ -2360,6 +2360,114 @@ fn popup_output_sets_no_redraw_flag_unless_the_terminal_cannot_draw_it() {
     assert_eq!(data(&mut f, b"\x1b[1;2r\x1b[2H\r\n\r\n\x1b[r"), (false, true));
 }
 
+/// What a read of `data` does to client 1 for the pane a split leaves narrow: whether it
+/// sets the redraw flag (the title is evaluated) and the pane redraw.
+fn narrow_scroll(feats: &str, csr: Option<&str>, split: &[&str], data: &[u8]) -> (bool, bool) {
+    let mut f = titles_fixture("T", feats);
+    if let Some(csr) = csr {
+        f.clients.get_mut(&1).unwrap().term_caps.insert("csr".into(), csr.into());
+    }
+    if !split.is_empty() {
+        run(&mut f, &[&["split-window", "-d"], split].concat());
+    }
+    drawn(&mut f);
+    let pane = f.pane;
+    let c = f.clients.get_mut(&1).unwrap();
+    c.dirty = false;
+    c.pane_dirty = false;
+    let g = f.panes[&pane].generation;
+    f.pane_data(pane, g, data);
+    (f.clients[&1].dirty, f.clients[&1].pane_dirty)
+}
+
+#[test]
+fn a_large_scroll_in_a_narrow_pane_is_a_window_redraw_when_the_tty_has_output_waiting() {
+    // tty_redraw_region redraws a large region later (PANE_REDRAW), and the sync start
+    // that began the pane's write is waiting in the tty, so server_client_check_redraw
+    // makes it a window redraw and the title is checked (server-client.c:2537-2556)
+    let bottom = b"\x1b[999;1H";
+    let (lf, ri, su, sd) = ([&bottom[..], b"\n"].concat(), b"\x1b[1;1H\x1bM".to_vec(), b"\x1b[S".to_vec(), b"\x1b[T".to_vec());
+    let (il, dl) = (b"\x1b[1;1H\x1b[L".to_vec(), b"\x1b[1;1H\x1b[M".to_vec());
+    let side = ["-h"];
+    // a split side by side: every kind of scroll is redrawn without margins
+    for d in [&lf, &ri, &su, &sd, &il, &dl] {
+        assert_eq!(narrow_scroll("title,sync", None, &side, d), (true, true), "{d:?}");
+    }
+    // one above the other keeps the full width: the terminal scrolls it with csr
+    for d in [&lf, &ri, &su, &sd, &il, &dl] {
+        assert_eq!(narrow_scroll("title,sync", None, &["-v"], d), (false, true), "{d:?}");
+    }
+    // with margins the terminal scrolls a narrow pane for a line feed, RI, SU and SD, but
+    // IL and DL need the full width
+    for d in [&lf, &ri, &su, &sd] {
+        assert_eq!(narrow_scroll("title,sync,margins", None, &side, d), (false, true), "{d:?}");
+    }
+    for d in [&il, &dl] {
+        assert_eq!(narrow_scroll("title,sync,margins", None, &side, d), (true, true), "{d:?}");
+    }
+    // no csr: even a pane of the full width is redrawn
+    assert_eq!(narrow_scroll("title,sync", Some(""), &[], &lf), (true, true));
+    assert_eq!(narrow_scroll("title,sync,margins", Some(""), &side, &lf), (true, true));
+    // a small region (less than half the pane) is drawn line by line
+    assert_eq!(narrow_scroll("title,sync", None, &side, b"\x1b[1;2r\x1b[2H\n\n"), (false, true));
+    // nothing is waiting in the tty without Sync: the pane alone is redrawn
+    assert_eq!(narrow_scroll("title", None, &side, &lf), (false, true));
+    // the scroll before the cursor reaches the bottom is a plain cursor move
+    assert_eq!(narrow_scroll("title,sync", None, &side, b"\n"), (false, true));
+}
+
+#[test]
+fn scrolls_under_a_popup_are_redrawn() {
+    // c->overlay_check is set while a popup is up: tty_cmd_linefeed and the others
+    // redraw the region instead of scrolling it, whatever the pane's width and margins
+    let mut f = titles_fixture("T", "title,sync,margins");
+    run(&mut f, &["display-popup", "cat"]);
+    drawn(&mut f);
+    let pane = f.pane;
+    let c = f.clients.get_mut(&1).unwrap();
+    c.dirty = false;
+    c.pane_dirty = false;
+    let g = f.panes[&pane].generation;
+    f.pane_data(pane, g, b"\x1b[999;1H\n");
+    assert!(f.clients[&1].dirty);
+}
+
+#[test]
+fn popup_scrolls_follow_the_margins_and_the_size_of_the_popup() {
+    let sx = |f: &mut Fixture, w: u16, h: u16, x: u16, scrolled| render::scroll_redraws(&f.clients[&1], x, w, h, scrolled);
+    let mut f = titles_fixture("T", "title,margins");
+    let (lines, il) = ((true, false), (false, true));
+    // margins let the terminal scroll an area narrower than itself for LF, RI, SU and SD
+    // (tty_use_margin), but not IL and DL
+    assert!(!sx(&mut f, 40, 20, 5, lines) && sx(&mut f, 40, 20, 5, il));
+    assert!(!sx(&mut f, 80, 20, 0, lines) && !sx(&mut f, 80, 20, 0, il));
+    // an area that starts past the first column is not the full width
+    assert!(!sx(&mut f, 79, 20, 1, lines) && sx(&mut f, 79, 20, 1, il));
+    // one cell wide or high: always redrawn (ctx->sx == 1, ctx->sy == 1)
+    assert!(sx(&mut f, 1, 20, 0, lines) && sx(&mut f, 80, 1, 0, lines) && sx(&mut f, 80, 1, 0, il));
+    let mut f = titles_fixture("T", "title");
+    assert!(sx(&mut f, 40, 20, 5, lines) && sx(&mut f, 40, 20, 5, il));
+    assert!(!sx(&mut f, 80, 20, 0, lines) && !sx(&mut f, 80, 20, 0, il));
+    // csr removed: nothing is scrolled
+    f.clients.get_mut(&1).unwrap().term_caps.insert("csr".into(), String::new());
+    assert!(sx(&mut f, 80, 20, 0, lines) && sx(&mut f, 80, 20, 0, il));
+    // popup output itself
+    let mut f = titles_fixture("T", "title,margins");
+    run(&mut f, &["display-popup", "cat"]);
+    let (popup, _input) = popup_input(&mut f);
+    drawn(&mut f);
+    let data = |f: &mut Fixture, d: &[u8]| {
+        f.clients.get_mut(&1).unwrap().dirty = false;
+        f.clients.get_mut(&1).unwrap().pane_dirty = false;
+        let g = f.panes[&popup].generation;
+        f.pane_data(popup, g, d);
+        (f.clients[&1].dirty, f.clients[&1].pane_dirty)
+    };
+    assert_eq!(data(&mut f, &b"\r\n".repeat(30)), (false, true));
+    assert_eq!(data(&mut f, b"\x1b[L"), (true, false));
+    assert_eq!(data(&mut f, b"\x1b[M"), (true, false));
+}
+
 #[test]
 fn alternate_screen_on_and_off_in_one_read_set_a_redraw_flag() {
     // screen_write_alternateon and alternateoff each call server_redraw_window_borders
@@ -2403,8 +2511,9 @@ fn commands_set_a_redraw_flag_where_tmux_does() {
     assert!(sets_flag(&mut f, &["select-pane", "-e"]));
     assert!(sets_flag(&mut f, &["select-pane", "-m"]));
     assert!(sets_flag(&mut f, &["select-pane", "-M"]));
-    // send-keys -R: PANE_REDRAW only
-    assert!(!sets_flag(&mut f, &["send-keys", "-R"]));
+    // send-keys -R: PANE_REDRAW, but input_reset's clear is waiting in the tty when the
+    // redraw is checked, which makes it a window redraw
+    assert!(sets_flag(&mut f, &["send-keys", "-R"]));
     // copy-mode redraws when it enters the mode, not when the pane is already in it
     assert!(sets_flag(&mut f, &["copy-mode"]));
     assert!(!sets_flag(&mut f, &["copy-mode", "-u"]));

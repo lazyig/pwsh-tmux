@@ -486,6 +486,38 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
   `\e[H\e[2J` and `\e[?1049l` where terminal-overrides give none. A client of 0.5.6 or
   earlier keeps those usual sequences, with the terminal's `smcup` and `rmcup` when it
   has both, and does not clear before `rmcup`.
+  Underline colour follows `Setulc1` and `Setulc` as in tmux (tty_check_us): a colour that
+  is not RGB goes out with `Setulc1`, and with `Setulc` as the RGB colour tmux converts it
+  to when `Setulc1` is missing (so `Setulc@` keeps indexed colours and `Setulc1@` turns
+  them into `58:2:r:g:b`); an RGB colour needs `Setulc`, and is never reduced to 256 or
+  16 colours, whatever RGB says. A missing capability draws no colour. Curly, double,
+  dotted and dashed underlines need `Smulx`; without it the cell has no underline at all
+  (tmux's tty_putcode_i writes nothing), where earlier versions drew a plain one. The
+  plain underline is `smul`. A terminal-overrides value is unescaped as tmux does
+  (strunvis: `\E`, `\n`, octal): `^G` stays two characters, and only terminfo's own
+  values use the caret notation. `Hls@` turns hyperlinks off.
+- **Outer title and pane redraws.** The terminal title (`set-titles-string`) is
+  evaluated when a client has a redraw flag. A pane redraw (PANE_REDRAW) is no flag, but
+  server_client_check_redraw turns it into a window redraw when the client's tty still
+  has output waiting, and pwsh-tmux models the cases where tmux has that every time:
+  - `send-keys -R`: input_reset's clear has been written by then, so the title is
+    checked.
+  - A large region (at least half the pane high) scrolled where the terminal cannot do it
+    itself (tty_redraw_region): in a pane that is not the full width of the terminal, for
+    line feeds, RI, SU and SD unless the terminal has margins (the `margins` feature,
+    DECSLRM); for IL and DL whenever the pane is not the full width; for every scroll
+    when the terminal has no csr, the pane is one column or one row, or a popup is up (an
+    overlay always redraws what it covers). A pane above another one keeps the full width
+    and is scrolled with csr. The output waiting is the sync start that begins the pane's
+    first write (tty_sync_start), so this needs the `sync` feature (Sync): a terminal
+    without it gets the pane redrawn alone, as in tmux. A popup's own large scrolls set
+    CLIENT_REDRAWOVERLAY, a flag, under the same conditions.
+  - Not modelled: text written earlier in the same read of pane output (tmux discards
+    the collected text of a scroll that redraws, but IL and DL write it first), an output
+    queue that is not empty because of an earlier pane's read in the same loop turn, a
+    window larger than the terminal, floating panes over the pane, sixel images and a
+    terminal without `bce` (tty_fake_bce) with a coloured background: they depend on
+    timing or on state not kept, and tmux's own title there varies from run to run.
 - **Tests.** The `grid_metadata` tests run on Unix only, because their panes run `printf`.
 - **Server shutdown on Windows.** On Unix the server unlinks its socket before the last
   reply, so a new client starts a fresh server. On Windows a client connecting to a named
@@ -554,8 +586,8 @@ These do not match tmux 3.8 yet:
 - **`backspace C-?`:** the option value `C-?` is read as the BSpace key; tmux's default is
   a raw `\177` that also prints as `C-?`.
 - **Pastes, small cases:** the client turns on bracketed paste whenever the terminal has
-  the `bpaste` feature, where tmux follows the mode of the active pane or popup; with
-  `synchronize-panes`, the other panes of a `-K` pane get pasted text without the
+  the `Enbp` capability (the `bpaste` feature or terminfo), where tmux follows the mode of
+  the active pane or popup; with `synchronize-panes`, the other panes of a `-K` pane get pasted text without the
   `\e[200~`/`\e[201~` markers tmux also copies to them.
 - **Window names on Linux** come from `/proc/PID/comm` (cut at 15 characters), where tmux
   reads the program from the command line.

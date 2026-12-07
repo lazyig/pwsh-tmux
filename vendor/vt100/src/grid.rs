@@ -22,11 +22,11 @@ pub struct Grid {
     /// The current time (seconds since the epoch, 0 = unknown) given to rows as
     /// they enter the history.
     now: u64,
-    /// Region scrolls (line feeds and RI that scroll, IL, DL, SU, SD) in a scroll
-    /// region at least half the screen high: what tmux redraws instead of drawing
-    /// when the terminal cannot scroll the area itself (tty_redraw_region with
-    /// tty_large_region).
-    large_scrolls: u32,
+    /// Region scrolls in a scroll region at least half the screen high: what tmux
+    /// redraws instead of drawing when the terminal cannot scroll the area itself
+    /// (tty_redraw_region with tty_large_region). Line feeds, RI, SU and SD
+    /// (`.0`) can use margins; IL and DL (`.1`) need the full width.
+    large_scrolls: (u32, u32),
 }
 
 #[derive(Clone, Debug)]
@@ -69,24 +69,32 @@ impl Grid {
             history_counters: (0, 0, 0),
             lines_dropped: 0,
             now: 0,
-            large_scrolls: 0,
+            large_scrolls: (0, 0),
         }
     }
 
     /// The count of large region scrolls so far (see `large_scrolls`).
-    pub fn large_scrolls(&self) -> u32 {
+    pub fn large_scrolls(&self) -> (u32, u32) {
         self.large_scrolls
     }
 
-    pub(crate) fn set_large_scrolls(&mut self, n: u32) {
+    pub(crate) fn set_large_scrolls(&mut self, n: (u32, u32)) {
         self.large_scrolls = n;
     }
 
-    /// A scroll of the region happened: counted when the region is large
-    /// (tty_large_region, orlower - orupper >= sy / 2).
+    /// A scroll of the region happened (a line feed, RI, SU or SD): counted when the
+    /// region is large (tty_large_region, orlower - orupper >= sy / 2).
     pub fn note_region_scroll(&mut self) {
         if self.scroll_bottom.saturating_sub(self.scroll_top) >= self.size.rows() / 2 {
-            self.large_scrolls = self.large_scrolls.wrapping_add(1);
+            self.large_scrolls.0 = self.large_scrolls.0.wrapping_add(1);
+        }
+    }
+
+    /// The same for IL and DL, which tmux draws with the terminal's own commands
+    /// only on the full width, even with margins.
+    pub fn note_lines_scroll(&mut self) {
+        if self.scroll_bottom.saturating_sub(self.scroll_top) >= self.size.rows() / 2 {
+            self.large_scrolls.1 = self.large_scrolls.1.wrapping_add(1);
         }
     }
 
@@ -1059,7 +1067,7 @@ impl Grid {
         if count == 0 {
             return;
         }
-        self.note_region_scroll();
+        self.note_lines_scroll();
         let bottom = self.lines_bottom();
         let between = &mut self.rows
             [usize::from(self.pos.row)..=usize::from(bottom)];
@@ -1076,7 +1084,7 @@ impl Grid {
 
     pub fn delete_lines(&mut self, count: u16, blank: crate::attrs::Attrs) {
         if count > 0 {
-            self.note_region_scroll();
+            self.note_lines_scroll();
         }
         let bottom = self.lines_bottom();
         let between = &mut self.rows

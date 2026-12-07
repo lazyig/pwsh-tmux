@@ -4726,8 +4726,12 @@ impl Server {
                     if let Some(p) = self.panes.get_mut(&pane) {
                         p.parser.process(b"\x1bc");
                     }
-                    // PANE_REDRAW, no redraw flag (cmd-send-keys.c:230-234)
-                    self.mark_window_output(tt.wid.unwrap());
+                    // PANE_REDRAW only (cmd-send-keys.c:230-234), but input_reset's clear
+                    // screen has put bytes in the client's tty by then: server_client_check_redraw
+                    // finds them waiting and turns the pane redraw into CLIENT_REDRAWWINDOW, a
+                    // redraw flag, so the title is evaluated again (as for any pane redraw
+                    // asked for in the event that wrote the pane's bytes)
+                    self.redraw_window(tt.wid.unwrap());
                 }
                 if o.rest.is_empty() && (o.has('N') || o.has('R')) {
                     return Ok(Flow::Next);

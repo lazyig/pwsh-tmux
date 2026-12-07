@@ -52,14 +52,14 @@ pub const KNOWN: &[&str] = &[
 ];
 
 /// A bit for each of KNOWN, then the terminfo colors stand-ins (not features, never
-/// listed) and Setulc (underline colour, which the usstyle feature also gives).
+/// listed) and Setulc and Setulc1 (underline colour, which the usstyle feature also gives).
 const fn bit(f: &str) -> u32 {
     1 << match f.as_bytes() {
         b"256" => 0, b"appesc" => 1, b"bpaste" => 2, b"ccolour" => 3, b"clipboard" => 4, b"hyperlinks" => 5,
         b"cstyle" => 6, b"extkeys" => 7, b"focus" => 8, b"ignorefkeys" => 9, b"margins" => 10, b"mouse" => 11,
         b"osc7" => 12, b"overline" => 13, b"progressbar" => 14, b"rectfill" => 15, b"RGB" => 16, b"sixel" => 17,
         b"strikethrough" => 18, b"sync" => 19, b"title" => 20, b"usstyle" => 21, b"utf8" => 22,
-        b"t256" => 23, b"16" => 24, b"mono" => 25, b"Setulc" => 26,
+        b"t256" => 23, b"16" => 24, b"mono" => 25, b"Setulc" => 26, b"Setulc1" => 27,
         _ => return 0,
     }
 }
@@ -120,7 +120,7 @@ impl Features {
             let Some(known) = KNOWN.iter().find(|k| k.eq_ignore_ascii_case(name)) else { break };
             let b = bit(known);
             // what the feature's capabilities give, until settle
-            let gives = if b == bit("usstyle") { b | bit("Setulc") } else { b };
+            let gives = if b == bit("usstyle") { b | bit("Setulc") | bit("Setulc1") } else { b };
             if remove {
                 self.listed &= !b;
                 self.on &= !gives;
@@ -173,7 +173,7 @@ impl Features {
             ("clipboard", has("Ms")), ("hyperlinks", has("Hls")), ("title", has("tsl") && has("fsl")),
             ("osc7", has("Swd") && has("fsl")), ("sync", has("Sync")), ("progressbar", has("Spb")),
             // tty_attributes, tty_colours_us
-            ("overline", has("Smol")), ("strikethrough", has("smxx")), ("usstyle", has("Smulx")), ("Setulc", has("Setulc")),
+            ("overline", has("Smol")), ("strikethrough", has("smxx")), ("usstyle", has("Smulx")), ("Setulc", has("Setulc")), ("Setulc1", has("Setulc1")),
             // tty_term_apply_overrides: TERM_RGBCOLOURS, TERM_DECSLRM, TERM_DECFRA
             ("RGB", has("setrgbf") && has("setrgbb")), ("margins", has("Cmg") && has("Clmg")), ("rectfill", has("Rect")),
         ] {
@@ -743,7 +743,9 @@ fn apply_overrides(term: &str, table: &[String], features: &mut Features, caps: 
                     _ => features.set_colours("mono"),
                 }
             }
-            let value = decode_capability(&value);
+            // tty_term_override: strunvis, which keeps ^G as two characters (terminfo's own
+            // caret notation is decoded in parse_capabilities)
+            let value = super::terminfo::unvis(&value);
             if caps.get(name) != Some(&value) {
                 caps.insert(name.to_string(), value);
             }

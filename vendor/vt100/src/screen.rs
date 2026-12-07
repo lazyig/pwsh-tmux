@@ -208,11 +208,14 @@ impl Screen {
     #[must_use]
     pub fn alternate_switches(&self) -> u32 { self.alternate_switches }
 
-    /// A count of the scrolls of a region at least half the screen high, on either
-    /// screen (see `Grid::large_scrolls`): a caller drawing the screen somewhere the
+    /// Counts of the scrolls of a region at least half the screen high, on either
+    /// screen: line feeds, RI, SU and SD, then IL and DL (see `Grid::large_scrolls`): a caller drawing the screen somewhere the
     /// terminal cannot scroll it redraws it for these.
     #[must_use]
-    pub fn large_scrolls(&self) -> u32 { self.grid.large_scrolls().wrapping_add(self.alternate_grid.large_scrolls()) }
+    pub fn large_scrolls(&self) -> (u32, u32) {
+        let (a, b) = (self.grid.large_scrolls(), self.alternate_grid.large_scrolls());
+        (a.0.wrapping_add(b.0), a.1.wrapping_add(b.1))
+    }
 
     /// Ends the run of printable characters being written (see `print_run`).
     #[inline]

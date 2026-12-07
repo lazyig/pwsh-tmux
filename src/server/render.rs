@@ -589,16 +589,23 @@ fn fit_style(mut st: Style, f: &super::features::Features) -> Style {
     if !f.has("strikethrough") {
         st.attrs &= !STRIKE;
     }
-    // tty_attributes: underline styles need Smulx, else a plain underline, and colour
-    // Setulc (both from usstyle); overline needs Smol
-    if !f.has("usstyle") && st.attrs & crate::cells::ALL_UNDERLINE != 0 {
-        st.attrs = (st.attrs & !crate::cells::ALL_UNDERLINE) | UNDERLINE;
+    // tty_attributes: underline styles need Smulx, which tty_putcode_i leaves out when
+    // the terminal has none (no underline at all for them: only the plain one is smul)
+    if !f.has("usstyle") {
+        st.attrs &= !(crate::cells::ALL_UNDERLINE & !UNDERLINE);
     }
-    if !f.has("Setulc") {
-        st.us = Color::Default;
-    } else if st.us != Color::Default {
-        st.us = super::features::fit_color(st.us, f);
-    }
+    // tty_check_us and tty_colours_us: a colour that is not RGB goes out with Setulc1, or
+    // with Setulc as the RGB colour tmux converts it to when there is no Setulc1; an RGB
+    // one with Setulc (the RGB flag and the 256 colours do not matter: it is never
+    // downgraded). A terminal with the capability missing gets none.
+    st.us = match st.us {
+        Color::Rgb(..) if f.has("Setulc") => st.us,
+        Color::Idx(_) | Color::Palette(_) if f.has("Setulc1") => st.us,
+        Color::Idx(_) | Color::Palette(_) if f.has("Setulc") => {
+            super::features::colour_force_rgb(st.us).map_or(Color::Default, |(r, g, b)| Color::Rgb(r, g, b))
+        }
+        _ => Color::Default,
+    };
     if !f.has("overline") {
         st.attrs &= !crate::cells::OVERLINE;
     }
@@ -853,6 +860,20 @@ const CSR: &str = "\x1b[%i%p1%d;%p2%dr";
 /// (features::overrides).
 pub(super) fn can_scroll(caps: &std::collections::BTreeMap<String, String>) -> bool {
     caps.get("csr").is_none_or(|v| !v.is_empty())
+}
+
+/// Whether a large region scrolled in an area `w` x `h` at column `x` of the client's
+/// terminal is redrawn instead of scrolled by the terminal (tty_cmd_linefeed,
+/// _reverseindex, _scrollup, _scrolldown, _insertline and _deleteline go to
+/// tty_redraw_region, which redraws a large region later). `scrolled` is what vt100 counted:
+/// line feeds, RI, SU and SD, and IL and DL. The first four use the terminal's margins
+/// (DECSLRM) when the area is narrower than the terminal; IL and DL need the full width. Both
+/// need csr and an area more than one cell wide and high. Not modelled: a terminal with no
+/// bce (tty_fake_bce) and a coloured background, and one that removed ri, rin, il1 or dl1.
+pub(super) fn scroll_redraws(c: &super::Client, x: u16, w: u16, h: u16, scrolled: (bool, bool)) -> bool {
+    let full_width = x == 0 && w >= c.size.0;
+    let basic = !can_scroll(&c.term_caps) || w == 1 || h == 1;
+    (scrolled.0 && (basic || (!full_width && !c.features.has("margins")))) || (scrolled.1 && (basic || !full_width))
 }
 
 /// tsl, Swd or fsl as tty_set_title and tty_set_path find them (tty_term_has): from
@@ -2297,7 +2318,7 @@ impl Server {
         if prev.is_none() {
             out.push_str("\x1b[0m\x1b[H");
         }
-        let hyperlinks = feats.has("hyperlinks") || c.term_caps.contains_key("Hls");
+        let hyperlinks = feats.has("hyperlinks");
         // scroll the rows that moved (csr, then LF at the bottom margin, in the default
         // colours so the lines scrolled in are blank), and diff with what the terminal
         // shows then. Only a terminal that can (tty_cmd_linefeed and tty_cmd_scrollup
@@ -3483,5 +3504,73 @@ mod drawn_over_tests {
         assert_eq!(show(&mut srv, &frames, &mut term).0, 0);
         as_full_redraw(&mut srv, &frames, &term, "changes");
         kill(&mut srv);
+    }
+}
+
+#[cfg(test)]
+mod underline_tests {
+    use super::*;
+    use crate::cells::{CURLY_UNDERLINE, UNDERLINE};
+    use crate::server::{features, terminfo::TestEntries};
+
+    /// The style a cell with `us` and a curly underline is drawn in on a terminal
+    /// with this terminfo (no Smulx or Setulc of its own) after -T and overrides.
+    fn drawn(extra: &str, overrides: &[&str], us: Color, attrs: u16) -> (Color, u16) {
+        let _t = TestEntries::new(&[("xterm-256color", &["colors#0x100", "smul=\\E[4m", "clear=\\E[H\\E[J"])]);
+        let mut f = features::compute("xterm-256color", "", &[], extra);
+        let table: Vec<String> = overrides.iter().map(|s| s.to_string()).collect();
+        features::overrides("xterm-256color", &table, &mut f);
+        assert!(!f.has("RGB"), "the terminal has no RGB flag");
+        let st = fit_style(Style { us, attrs, ..Style::default() }, &f);
+        (st.us, st.attrs & crate::cells::ALL_UNDERLINE)
+    }
+
+    /// tty_check_us and tty_colours_us: a colour that is not RGB uses Setulc1, or Setulc
+    /// (as the RGB colour tmux converts it to) when Setulc1 is missing; an RGB one needs
+    /// Setulc and is never downgraded; a missing capability draws no colour.
+    #[test]
+    fn underline_colours_follow_setulc1_and_setulc() {
+        let (idx, rgb) = (Color::Idx(1), Color::Rgb(10, 20, 30));
+        // usstyle gives both
+        assert_eq!(drawn("usstyle", &[], idx, UNDERLINE).0, idx);
+        assert_eq!(drawn("usstyle", &[], rgb, UNDERLINE).0, rgb);
+        // Setulc@ keeps Setulc1: the indexed colour stays, an RGB one has no capability
+        assert_eq!(drawn("usstyle", &["xterm*:Setulc@"], idx, UNDERLINE).0, idx);
+        assert_eq!(drawn("usstyle", &["xterm*:Setulc@"], rgb, UNDERLINE).0, Color::Default);
+        // Setulc1@ converts the indexed colour (colour 1 is 128,0,0) and keeps RGB
+        assert_eq!(drawn("usstyle", &["xterm*:Setulc1@"], idx, UNDERLINE).0, Color::Rgb(128, 0, 0));
+        assert_eq!(drawn("usstyle", &["xterm*:Setulc1@"], Color::Palette(196), UNDERLINE).0, Color::Rgb(255, 0, 0));
+        assert_eq!(drawn("usstyle", &["xterm*:Setulc1@"], rgb, UNDERLINE).0, rgb);
+        // Setulc alone (an override without the feature) converts too
+        let setulc = "xterm*:Setulc=\\E[58::2::%p1%{65536}%/%d::%p1%{256}%/%{255}%&%d::%p1%{255}%&%d%;m";
+        assert_eq!(drawn("", &[setulc], idx, UNDERLINE).0, Color::Rgb(128, 0, 0));
+        assert_eq!(drawn("", &[setulc], rgb, UNDERLINE).0, rgb);
+        // neither: no colour
+        assert_eq!(drawn("usstyle", &["xterm*:Setulc@:Setulc1@"], idx, UNDERLINE).0, Color::Default);
+        assert_eq!(drawn("", &[], idx, UNDERLINE).0, Color::Default);
+        assert_eq!(drawn("", &[], rgb, UNDERLINE).0, Color::Default);
+    }
+
+    /// tty_attributes puts Smulx with tty_putcode_i, which writes nothing without it.
+    #[test]
+    fn underline_styles_need_smulx_and_have_no_plain_fallback() {
+        assert_eq!(drawn("", &[], Color::Default, CURLY_UNDERLINE).1, 0);
+        assert_eq!(drawn("", &[], Color::Default, UNDERLINE).1, UNDERLINE);
+        assert_eq!(drawn("usstyle", &[], Color::Default, CURLY_UNDERLINE).1, CURLY_UNDERLINE);
+        assert_eq!(drawn("usstyle", &["xterm*:Smulx@"], Color::Default, CURLY_UNDERLINE).1, 0);
+        // the colour has its own capabilities
+        assert_eq!(drawn("usstyle", &["xterm*:Smulx@"], Color::Idx(1), UNDERLINE).0, Color::Idx(1));
+    }
+
+    /// An override value is strunvis'd only: ^G stays two characters (the caret notation
+    /// is terminfo's), unlike an infocmp value.
+    #[test]
+    fn override_values_keep_the_caret() {
+        let _t = TestEntries::new(&[("vt52", &["clear=\\EH\\EJ"])]);
+        let mut f = features::compute("vt52", "", &[], "");
+        let caps = features::overrides("vt52", &["vt52:tsl=\\E]0;:fsl=^G:bel=\\007".to_string()], &mut f);
+        assert_eq!(caps.get("tsl").map(String::as_str), Some("\x1b]0;"));
+        assert_eq!(caps.get("fsl").map(String::as_str), Some("^G"));
+        assert_eq!(caps.get("bel").map(String::as_str), Some("\x07"));
     }
 }
