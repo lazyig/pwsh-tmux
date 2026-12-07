@@ -682,6 +682,9 @@ pub struct Pane {
 pub struct PaneTrack {
     /// The command as given (tmux's argv), for pane_start_command_list.
     pub argv: Vec<String>,
+    /// The shell it was started with (wp->shell).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub shell: String,
     /// When output last arrived (0 before any).
     pub last_output_time: u64,
     /// Counts output reads.
@@ -755,12 +758,18 @@ impl Pane {
 
     /// What the pane runs (osdep_get_name), as #{pane_current_command} and the tree's
     /// search read it: on Unix read now, as tmux does (quick); on Windows, and where it
-    /// cannot be read (a dead pane, an exec not finished), the last name found.
+    /// cannot be read (an exec not finished), the last name found. A dead pane on Unix
+    /// has no pty to ask, so it is the start command, else the shell (format.c:958-978).
     pub fn current_command(&self) -> String {
         #[cfg(unix)]
-        if self.dead.is_none() {
-            if let Some(cmd) = procinfo::pane_program(self.pid, self.fg_pgrp()).filter(|c| !c.is_empty()) {
-                return cmd;
+        {
+            if self.dead.is_none() {
+                if let Some(cmd) = procinfo::pane_program(self.pid, self.fg_pgrp()).filter(|c| !c.is_empty()) {
+                    return cmd;
+                }
+            } else {
+                let cmd = events::stringify_argv(&self.track.argv);
+                return if cmd.is_empty() { self.track.shell.clone() } else { cmd };
             }
         }
         self.current_cmd.clone()
@@ -1602,7 +1611,7 @@ pub enum JobKind {
 pub struct NameState {
     pub time: Option<Instant>,
     pub timer: Option<Instant>,
-    pub seen: Option<(PaneId, Option<std::mem::Discriminant<PaneMode>>, bool)>,
+    pub seen: Option<(PaneId, Option<std::mem::Discriminant<PaneMode>>)>,
     pub auto: bool,
 }
 
@@ -3533,7 +3542,9 @@ impl Server {
         self.name_unknown.retain(|(p, g), _| panes.get(p).is_some_and(|p| p.generation == *g));
         for wid in wids {
             let Some(active) = self.windows.get(&wid).map(|w| w.active) else { continue };
-            let seen = self.panes.get(&active).map(|p| (active, p.mode.as_ref().map(std::mem::discriminant), p.dead.is_some()));
+            // (a pane's exit is not a change: tmux sets PANE_CHANGED only for output, the
+            // active pane and modes, server-fn.c:354-420)
+            let seen = self.panes.get(&active).map(|p| (active, p.mode.as_ref().map(std::mem::discriminant)));
             let auto = self.opt_window_on(Some(wid), "automatic-rename");
             let st = self.name_state.entry(wid).or_default();
             if st.seen != seen || (auto && !st.auto) {
@@ -3785,7 +3796,7 @@ impl Server {
                 current_path: std::cell::RefCell::new(if cfg!(unix) { std::fs::canonicalize(&dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or(dir) } else { dir }),
                 cwd_seq: 0,
                 host_pid,
-                track: PaneTrack { argv: start_argv, ..Default::default() },
+                track: PaneTrack { argv: start_argv, shell: shell.clone(), ..Default::default() },
                 fflags: self.panes.get(&id).map_or(0, |p| p.fflags),
             },
         );

@@ -253,11 +253,16 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
   cut to 15 bytes). On macOS it is the kernel's name for the foreground process group
   and `pane_current_path` its current directory, both from libproc as tmux's
   osdep-darwin.c reads them (so a name is at most 16 bytes and a login shell is `zsh`).
+  A dead pane's `pane_current_command` is parse_window_name of its start command, else
+  of its shell, as in 3.8 (on Windows it stays the last program found).
   `automatic-rename` compares the expanded
   `automatic-rename-format` with the window's name and, when they differ, sets it
   through clean_name again (window_set_name), so a program named `a\b` gives a window
   named `a\\\\b`, and fires `window-renamed` even when that is the name it had. On both,
-  window_set_name makes a `#(` in an automatic name `_(`.
+  window_set_name makes a `#(` in an automatic name `_(`. As in 3.8 the format is
+  expanded with only the window and its active pane (no client, session or winlink, so
+  `#{session_name}` and `#{window_index}` are empty), an empty result is a name too, and
+  a pane's exit is not a change that makes the name be checked.
   Popup titles (`display-popup -T`) and floating-pane titles (`new-pane -T`, as
   `select-pane -T`) go through clean_name only where 3.8 has it: a popup title never, so it
   keeps backslashes on both; a floating pane's title as above. The other escapes (tab,
