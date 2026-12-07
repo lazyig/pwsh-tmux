@@ -1118,6 +1118,32 @@ fn automatic_names_are_compared_as_expanded_and_set_cleaned() {
 }
 
 #[test]
+fn automatic_names_have_no_session_or_winlink_and_may_be_empty() {
+    // format_window_name expands with only the window and its active pane, so session
+    // and winlink formats are empty; check_window_name sets any name that differs, an
+    // empty one too (names.c:93-139)
+    let mut f = fixture();
+    let pane = f.pane;
+    let wid = f.window_of(pane).unwrap();
+    let g = f.panes[&pane].generation;
+    f.name_known.insert((pane, g));
+    run(&mut f, &["set-option", "-w", "automatic-rename-format",
+        "S#{session_name}I#{window_index}A#{window_active}F#{window_flags}X#{window_start_flag}W#{window_format}P#{pane_format}N#{window_panes}#{window_id}"]);
+    f.name_changed.insert(pane);
+    assert!(f.automatic_rename());
+    assert_eq!(f.windows[&wid].name, format!("SIAFXW0P0N1@{wid}"));
+    // the same formats with the session still expand where a winlink is known
+    assert_eq!(f.expand_for_pane(pane, "#{session_name}#{window_active}"), "input1");
+    run(&mut f, &["set-option", "-w", "automatic-rename-format", ""]);
+    f.ev.renamed.clear();
+    std::thread::sleep(NAME_INTERVAL + Duration::from_millis(20));
+    f.name_changed.insert(pane);
+    assert!(f.automatic_rename());
+    assert_eq!(f.windows[&wid].name, "");
+    assert_eq!(f.ev.renamed.get(&wid), Some(&1));
+}
+
+#[test]
 fn keys_of_one_read_wait_behind_the_prompt_one_of_them_opens() {
     // server_client_handle_key0 takes every key of a read before the client's queue runs
     // any: C-b : opens a prompt that waits (CMD_RETURN_WAIT), and the keys read with it

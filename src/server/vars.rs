@@ -109,6 +109,13 @@ impl Server {
         self.expand(self.target_for_pane(pane), None, fmt)
     }
 
+    /// format_window_name: automatic-rename-format expanded with only the window and its
+    /// active pane, no client, session or winlink, and no format type (names.c:123-139).
+    pub fn expand_window_name(&self, wid: WinId, pane: PaneId, fmt: &str) -> String {
+        let t = Target { sid: None, idx: None, wid: Some(wid), pane: Some(pane) };
+        self.expand_extra(t, None, fmt, HashMap::from([(FORMAT_TYPE.to_string(), String::new())]))
+    }
+
     pub fn expand(&self, t: Target, client: Option<ClientId>, fmt: &str) -> String {
         let _widths = self.width_context();
         format::expand(fmt, &VarCtx { srv: self, t, client, extra: HashMap::new() })
@@ -411,8 +418,8 @@ impl Vars for VarCtx<'_> {
             "window_index" => t.idx.map(|i| i.to_string()),
             "window_name" => win.map(|w| w.name.clone()),
             "window_id" => win.map(|w| format!("@{}", w.id)),
-            "window_active" => Some(b(sess.zip(t.idx).is_some_and(|(s, i)| s.active == i))),
-            "window_last_flag" => Some(b(sess.zip(t.idx).is_some_and(|(s, i)| s.last.first() == Some(&i)))),
+            "window_active" => sess.zip(t.idx).map(|(s, i)| b(s.active == i)),
+            "window_last_flag" => sess.zip(t.idx).map(|(s, i)| b(s.last.first() == Some(&i))),
             // window_flags doubles the # so it survives being drawn as a style string
             "window_flags" => t.sid.zip(t.idx).map(|(s, i)| srv.window_flags(s, i).replace('#', "##")),
             "window_raw_flags" => t.sid.zip(t.idx).map(|(s, i)| srv.window_flags(s, i)),
@@ -424,12 +431,12 @@ impl Vars for VarCtx<'_> {
             "window_layout" | "window_visible_layout" => win.and_then(|w| srv.window_layout(w.id, name == "window_visible_layout", self.client)),
             "window_activity" => win.map(|w| w.activity.to_string()),
             "window_created" => win.map(|w| w.created.to_string()),
-            "window_activity_flag" => Some(b(sess.zip(t.idx).is_some_and(|(s, i)| s.alerts.get(&i).is_some_and(|a| a & ALERT_ACTIVITY != 0)))),
-            "window_bell_flag" => Some(b(sess.zip(t.idx).is_some_and(|(s, i)| s.alerts.get(&i).is_some_and(|a| a & ALERT_BELL != 0)))),
-            "window_silence_flag" => Some(b(sess.zip(t.idx).is_some_and(|(s, i)| s.alerts.get(&i).is_some_and(|a| a & ALERT_SILENCE != 0)))),
-            "window_marked_flag" => Some(b(win.is_some_and(|w| srv.marked.is_some_and(|m| w.has_pane(m))))),
-            "window_start_flag" => Some(b(sess.zip(t.idx).is_some_and(|(s, i)| s.links.keys().next() == Some(&i)))),
-            "window_end_flag" => Some(b(sess.zip(t.idx).is_some_and(|(s, i)| s.links.keys().next_back() == Some(&i)))),
+            "window_activity_flag" => sess.zip(t.idx).map(|(s, i)| b(s.alerts.get(&i).is_some_and(|a| a & ALERT_ACTIVITY != 0))),
+            "window_bell_flag" => sess.zip(t.idx).map(|(s, i)| b(s.alerts.get(&i).is_some_and(|a| a & ALERT_BELL != 0))),
+            "window_silence_flag" => sess.zip(t.idx).map(|(s, i)| b(s.alerts.get(&i).is_some_and(|a| a & ALERT_SILENCE != 0))),
+            "window_marked_flag" => win.filter(|_| sess.zip(t.idx).is_some()).map(|w| b(srv.marked.is_some_and(|m| w.has_pane(m)))),
+            "window_start_flag" => sess.zip(t.idx).map(|(s, i)| b(s.links.keys().next() == Some(&i))),
+            "window_end_flag" => sess.zip(t.idx).map(|(s, i)| b(s.links.keys().next_back() == Some(&i))),
             "window_linked" => win.map(|w| b(srv.links_of(w.id).len() > 1)),
             // a session group counts once
             "window_linked_sessions" => win.map(|w| {
@@ -441,13 +448,13 @@ impl Vars for VarCtx<'_> {
             }),
             // the format client's view of its current window (tty_window_offset)
             "window_bigger" => client.map(|c| b(srv.view_offset(c.id).bigger)),
-            "window_active_clients" | "window_active_clients_list" => win.map(|w| {
+            "window_active_clients" | "window_active_clients_list" => win.filter(|_| sess.zip(t.idx).is_some()).map(|w| {
                 let names: Vec<String> = srv.clients.values()
                     .filter(|c| c.attached && c.session.and_then(|s| srv.sessions.get(&s)).is_some_and(|s| s.links.get(&s.active) == Some(&w.id)))
                     .map(|c| c.name()).collect();
                 if name == "window_active_clients" { names.len().to_string() } else { names.join(",") }
             }).filter(|v| !v.is_empty()),
-            "window_active_sessions" | "window_active_sessions_list" => win.map(|w| {
+            "window_active_sessions" | "window_active_sessions_list" => win.filter(|_| sess.zip(t.idx).is_some()).map(|w| {
                 let names: Vec<String> = srv.winlinks_of(w.id).into_iter()
                     .filter(|(s, i)| srv.sessions[s].active == *i).map(|(s, _)| srv.sessions[&s].name.clone()).collect();
                 if name == "window_active_sessions" { names.len().to_string() } else { names.join(",") }
