@@ -254,8 +254,9 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
   and `pane_current_path` its current directory, both from libproc as tmux's
   osdep-darwin.c reads them (so a name is at most 16 bytes and a login shell is `zsh`).
   A dead pane's `pane_current_command` is parse_window_name of its start command, else
-  of its shell, as in 3.8 (on Windows it stays the last program found). The
-  choose-tree search never matches a dead pane by its command, on either.
+  of its shell, as in 3.8 (on Windows it stays the last program found); `respawn-pane`
+  and `respawn-window` keep the pane's shell, as 3.8 does, whatever `default-shell` is
+  now. The choose-tree search never matches a dead pane by its command, on either.
   `automatic-rename` compares the expanded
   `automatic-rename-format` with the window's name and, when they differ, sets it
   through clean_name again (window_set_name), so a program named `a\b` gives a window

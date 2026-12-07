@@ -695,8 +695,7 @@ pub struct Pane {
 pub struct PaneTrack {
     /// The command as given (tmux's argv), for pane_start_command_list.
     pub argv: Vec<String>,
-    /// The shell it was started with (wp->shell).
-    #[cfg_attr(not(unix), allow(dead_code))]
+    /// The shell it was started with (wp->shell), which a respawn keeps.
     pub shell: String,
     /// When output last arrived (0 before any).
     pub last_output_time: u64,
@@ -3738,8 +3737,14 @@ impl Server {
         let empty = cmds::is_empty_pane(cmd);
         let empty_arg = empty && cmd[0] == cmds::EMPTY_PANE_ARG;
         let cmd: &[String] = if empty { &[] } else { cmd };
-        let shell = self.opt_session(sid, "default-shell");
-        let shell = if shell.is_empty() { procinfo::default_shell() } else { shell };
+        // the shell: respawn keeps the pane's own (spawn.c:426-434, SPAWN_RESPAWN)
+        let shell = match self.panes.get(&id).map(|p| p.track.shell.clone()).filter(|s| !s.is_empty()) {
+            Some(old) => old,
+            None => {
+                let shell = self.opt_session(sid, "default-shell");
+                if shell.is_empty() { procinfo::default_shell() } else { shell }
+            }
+        };
         let default_cmd = self.opt_session(sid, "default-command");
         let run = match cmd {
             [] if default_cmd.is_empty() => procinfo::ShellCommand::words(procinfo::interactive(&shell)),

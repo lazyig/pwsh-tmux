@@ -4543,3 +4543,33 @@ fn a_dead_pane_keeps_its_window_name_and_names_its_command() {
     ctx.ok(&["set", "-w", "-t", "d:0", "automatic-rename", "on"]);
     wait_for("renamed", || ctx.fmt("d:0", "#W") == "sh[dead]");
 }
+
+/// respawn-pane keeps the pane's shell (spawn.c:426-434, SPAWN_RESPAWN): it runs it
+/// and a dead pane without a command is named after it, whatever default-shell is now.
+#[cfg(unix)]
+#[test]
+fn respawn_keeps_the_panes_shell() {
+    let ctx = Ctx::new("respawnshell");
+    let dir = std::env::temp_dir().join(format!("{}-shell", ctx.socket));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = dir.join("othersh");
+    std::os::unix::fs::symlink("/bin/sh", &other).unwrap();
+    ctx.ok(&["new-session", "-d", "-s", "keep"]);
+    ctx.ok(&["set", "-g", "remain-on-exit", "on"]);
+    ctx.ok(&["set", "-g", "default-shell", "/bin/sh"]);
+    ctx.ok(&["new-session", "-d", "-s", "r"]);
+    ctx.ok(&["set", "-g", "default-shell", other.to_str().unwrap()]);
+    ctx.ok(&["respawn-pane", "-k", "-t", "r"]);
+    ctx.ok(&["send-keys", "-t", "r", "echo \"S=$SHELL\"", "Enter"]);
+    wait_for("shell", || ctx.ok(&["capture-pane", "-p", "-t", "r"]).lines().any(|l| l.ends_with("S=/bin/sh")));
+    ctx.ok(&["send-keys", "-t", "r", "exit", "Enter"]);
+    wait_for("dead", || ctx.fmt("r", "#{pane_dead}") == "1");
+    assert_eq!(ctx.fmt("r", "#{pane_current_command}"), "sh");
+    // a new pane takes the new default-shell
+    ctx.ok(&["new-window", "-d", "-t", "r:1"]);
+    ctx.ok(&["send-keys", "-t", "r:1", "exit", "Enter"]);
+    wait_for("dead", || ctx.fmt("r:1", "#{pane_dead}") == "1");
+    assert_eq!(ctx.fmt("r:1", "#{pane_current_command}"), "othersh");
+    let _ = std::fs::remove_dir_all(&dir);
+}
