@@ -653,15 +653,21 @@ fn screen_k_renames_the_window_only_with_allow_rename() {
     let before = name(&f);
     // OSC titles never rename the window; ESC k is ignored with allow-rename off
     f.panes.get_mut(&pane).unwrap().options.set("allow-rename", "on".into());
+    f.ev.renamed.clear();
     feed(&mut f, b"\x1bcA\x1b]2;T\x07\x1bkK#(1)\x1b\\B|");
     assert_eq!((title(&f), name(&f), row0(&f)), ("T".to_string(), "K_(1)".to_string(), "AB|".to_string()));
     assert_eq!(f.windows[&wid].options.get("automatic-rename"), Some("off"));
-    // an empty name goes back to automatic-rename's inherited value
+    assert_eq!(f.ev.renamed.get(&wid), Some(&1));
+    // an empty name goes back to automatic-rename's inherited value, and while that is
+    // on nothing is named, so window-renamed does not fire (input.c:2843-2848)
+    f.ev.renamed.clear();
     feed(&mut f, b"\x1bk\x1b\\");
     assert_eq!(f.windows[&wid].options.get("automatic-rename"), None);
     assert_eq!(name(&f), "K_(1)");
+    assert_eq!(f.ev.renamed.get(&wid), None);
     f.opts_window.set("automatic-rename", "off".into());
     feed(&mut f, b"\x1bk\x1b\\"); assert_eq!(name(&f), "");
+    assert_eq!(f.ev.renamed.get(&wid), Some(&1));
     f.panes.get_mut(&pane).unwrap().options.set("allow-rename", "off".into());
     feed(&mut f, b"\x1bkZ\x1b\\"); assert_eq!(name(&f), "");
     let _ = before;
@@ -1236,6 +1242,32 @@ fn automatic_names_are_compared_as_expanded_and_set_cleaned() {
     }
     assert_eq!(renamed, [true, false]);
     assert_eq!(f.windows[&wid].name, "plain");
+    assert_eq!(f.ev.renamed.get(&wid), Some(&1));
+}
+
+#[test]
+fn automatic_names_have_no_session_or_winlink_and_may_be_empty() {
+    // format_window_name expands with only the window and its active pane, so session
+    // and winlink formats are empty; check_window_name sets any name that differs, an
+    // empty one too (names.c:93-139)
+    let mut f = fixture();
+    let pane = f.pane;
+    let wid = f.window_of(pane).unwrap();
+    let g = f.panes[&pane].generation;
+    f.name_known.insert((pane, g));
+    run(&mut f, &["set-option", "-w", "automatic-rename-format",
+        "S#{session_name}I#{window_index}A#{window_active}F#{window_flags}X#{window_start_flag}W#{window_format}P#{pane_format}N#{window_panes}#{window_id}"]);
+    f.name_changed.insert(pane);
+    assert!(f.automatic_rename());
+    assert_eq!(f.windows[&wid].name, format!("SIAFXW0P0N1@{wid}"));
+    // the same formats with the session still expand where a winlink is known
+    assert_eq!(f.expand_for_pane(pane, "#{session_name}#{window_active}"), "input1");
+    run(&mut f, &["set-option", "-w", "automatic-rename-format", ""]);
+    f.ev.renamed.clear();
+    std::thread::sleep(NAME_INTERVAL + Duration::from_millis(20));
+    f.name_changed.insert(pane);
+    assert!(f.automatic_rename());
+    assert_eq!(f.windows[&wid].name, "");
     assert_eq!(f.ev.renamed.get(&wid), Some(&1));
 }
 
