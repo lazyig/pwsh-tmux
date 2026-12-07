@@ -261,8 +261,11 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
   named `a\\\\b`, and fires `window-renamed` even when that is the name it had. On both,
   window_set_name makes a `#(` in an automatic name `_(`. As in 3.8 the format is
   expanded with only the window and its active pane (no client, session or winlink, so
-  `#{session_name}` and `#{window_index}` are empty), an empty result is a name too, and
-  a pane's exit is not a change that makes the name be checked.
+  `#{session_name}`, `#{window_index}` and `#{window_linked}` are empty, and a `#{W:}`
+  loop or `#{N/w:}` there stops the expansion), an empty result is a name too, and a
+  pane's exit is not a change that makes the name be checked. In any format, as in 3.8,
+  a `#{W:}` loop or `#{N/w:}` without a session and a `#{P:}` loop without a window
+  stop the expansion where they are (what came before is kept).
   Popup titles (`display-popup -T`) and floating-pane titles (`new-pane -T`, as
   `select-pane -T`) go through clean_name only where 3.8 has it: a popup title never, so it
   keeps backslashes on both; a floating pane's title as above. The other escapes (tab,
