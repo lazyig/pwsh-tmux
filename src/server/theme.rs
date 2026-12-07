@@ -912,7 +912,7 @@ mod tests {
         let mut srv = server();
         srv.opts_server.set("terminal-overrides[0]", overrides[0].clone().into());
         let c = srv.clients.get_mut(&1).unwrap();
-        c.ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: term.into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true });
+        c.ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: term.into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true, attach_clear: true });
         (c.features, c.term_caps) = (features, caps);
         srv.handle_input(1, b"\x1b[>85;95;0c");
         let c = &srv.clients[&1];
