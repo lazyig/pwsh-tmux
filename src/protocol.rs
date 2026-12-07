@@ -19,9 +19,15 @@ pub const IDENTIFY_CAPS: &str = "+caps:";
 /// The client reads the exit status after a NUL in S_EXIT; an older client prints the
 /// whole payload as the message.
 pub const CAP_EXIT_STATUS: &str = "exit-status";
-/// The client takes a third part in S_ATTACHED, the terminal's clear (tty_start_tty
-/// writes it after smcup); an older client would write it as part of rmcup.
+/// The client takes S_ATTACHED's three-part form, the terminal's smcup, rmcup and clear
+/// written as they are (an empty one is none), and "no-clear" with the clear after a
+/// NUL; an older client would write the clear as part of rmcup.
 pub const CAP_ATTACH_CLEAR: &str = "attach-clear";
+/// The alternate screen and clear a client uses when the server gives none of its
+/// terminal's (an older server, a terminal terminfo does not describe, Windows).
+pub const USUAL_SMCUP: &str = "\x1b[?1049h";
+pub const USUAL_RMCUP: &str = "\x1b[?1049l";
+pub const USUAL_CLEAR: &str = "\x1b[H\x1b[2J";
 /// Client finished a S_SHELL / S_SUSPEND and is back in raw mode.
 pub const C_RESUMED: u8 = 6;
 /// Control mode: one command line typed by the client (empty = detach).
@@ -46,9 +52,11 @@ pub const S_EXIT: u8 = 11;
 pub const CONTROL_WAIT_EXIT: &str = "\x01wait-exit";
 /// Command finished: code byte + text. Ends a non-attached client.
 pub const S_REPLY: u8 = 12;
-/// The client is now attached: enter raw mode and the alternate screen. The payload is
-/// "no-clear" (clear-on-attach off), "\0smcup\0rmcup", with "\0clear" for a client that
-/// sent CAP_ATTACH_CLEAR (an empty part is the usual one), or empty.
+/// The client is now attached: enter raw mode and the alternate screen. To a client that
+/// sent CAP_ATTACH_CLEAR the payload is "\0smcup\0rmcup\0clear", the sequences to write
+/// as they are (an empty one is none), or "no-clear\0clear" (clear-on-attach off: the
+/// clear is for detaching). To an older client it is "no-clear", "\0smcup\0rmcup" or
+/// empty, for the usual alternate screen.
 pub const S_ATTACHED: u8 = 13;
 /// Suspend the client (Unix job control).
 pub const S_SUSPEND: u8 = 14;

@@ -220,15 +220,82 @@ fn split_exit(p: &[u8]) -> (&[u8], i32) {
     }
 }
 
-/// An S_ATTACHED payload's smcup and rmcup (both or neither) and clear, each None for
-/// the usual one: "\0smcup\0rmcup" with "\0clear" from a server that knows
-/// CAP_ATTACH_CLEAR, where an empty part is the usual one, or anything else.
-fn attached_sequences(payload: &[u8]) -> (Option<(&[u8], &[u8])>, Option<&[u8]>) {
-    let Some(rest) = payload.strip_prefix(b"\0") else { return (None, None) };
-    let mut parts = rest.split(|b| *b == 0);
-    let (smcup, rmcup) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
-    let clear = parts.next().filter(|c| !c.is_empty());
-    ((!smcup.is_empty() && !rmcup.is_empty()).then_some((smcup, rmcup)), clear)
+/// How the attached client takes its terminal and gives it back (tty_start_tty and
+/// tty_stop_tty), from S_ATTACHED.
+#[derive(Debug, PartialEq, Eq)]
+struct Screen {
+    /// clear-on-attach: the alternate screen, else the normal one
+    alternate: bool,
+    smcup: Vec<u8>,
+    rmcup: Vec<u8>,
+    clear: Vec<u8>,
+    /// The server gave the terminal's own sequences (CAP_ATTACH_CLEAR), so the clear is
+    /// written as tmux writes it on the alternate screen: after smcup when the client
+    /// comes back from a suspend or shell, and before rmcup.
+    own: bool,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Screen { alternate: true, smcup: USUAL_SMCUP.into(), rmcup: USUAL_RMCUP.into(), clear: USUAL_CLEAR.into(), own: false }
+    }
+}
+
+impl Screen {
+    /// An S_ATTACHED payload: "\0smcup\0rmcup\0clear" or "no-clear\0clear" from a server
+    /// that knows CAP_ATTACH_CLEAR, written as they are (an empty one is none: vt100 has
+    /// no smcup); from an older one "no-clear", "\0smcup\0rmcup", or anything else, with
+    /// the usual sequences for what it does not give.
+    fn from_attached(payload: &[u8]) -> Screen {
+        let mut s = Screen::default();
+        if let Some(rest) = payload.strip_prefix(b"no-clear") {
+            s.alternate = false;
+            if let Some(clear) = rest.strip_prefix(b"\0") {
+                (s.clear, s.own) = (clear.to_vec(), true);
+            }
+            return s;
+        }
+        let Some(rest) = payload.strip_prefix(b"\0") else { return s };
+        match rest.splitn(3, |b| *b == 0).collect::<Vec<_>>()[..] {
+            [smcup, rmcup, clear] => {
+                (s.smcup, s.rmcup, s.clear, s.own) = (smcup.to_vec(), rmcup.to_vec(), clear.to_vec(), true);
+            }
+            [smcup, rmcup] if !smcup.is_empty() && !rmcup.is_empty() => (s.smcup, s.rmcup) = (smcup.to_vec(), rmcup.to_vec()),
+            _ => {}
+        }
+        s
+    }
+
+    /// tty_start_tty with clear-on-attach on: smcup, then clear (tty.c:357-359).
+    fn start(&self, out: &mut impl Write) {
+        let _ = out.write_all(&self.smcup);
+        let _ = out.write_all(&self.clear);
+    }
+
+    /// tty_start_tty again after a suspend or a shell: the alternate screen (and the
+    /// terminal's clear) when clear-on-attach is on.
+    fn resume(&self, out: &mut impl Write) {
+        if self.alternate {
+            let _ = out.write_all(&self.smcup);
+            if self.own {
+                let _ = out.write_all(&self.clear);
+            }
+        }
+    }
+
+    /// tty_stop_tty: sgr0, cnorm, rmkx, clear (when clear-on-attach is on, tty.c:487-488),
+    /// the modes off, then rmcup, or clear when clear-on-attach is off (tty.c:512-515),
+    /// and mode 2031 off.
+    fn stop(&self, out: &mut impl Write) {
+        let _ = out.write_all(b"\x1b[0m\x1b[?25h\x1b[?1l\x1b>");
+        if self.alternate && self.own {
+            let _ = out.write_all(&self.clear);
+        }
+        let _ = out.write_all(b"\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[>4m");
+        let _ = out.write_all(if self.alternate { &self.rmcup } else { &self.clear });
+        let _ = out.write_all(b"\x1b[?2031l");
+        let _ = out.flush();
+    }
 }
 
 /// control_wait_exit: waits for an empty line or the end of the input. `ends` hears of
@@ -333,13 +400,41 @@ mod tests {
 
     #[test]
     fn attached_payload_gives_terminfo_sequences() {
-        assert_eq!(attached_sequences(b""), (None, None));
-        assert_eq!(attached_sequences(b"no-clear"), (None, None));
-        assert_eq!(attached_sequences(b"\0a\0b"), (Some((&b"a"[..], &b"b"[..])), None));
-        assert_eq!(attached_sequences(b"\0a\0b\0\x1b[H\x1b[J"), (Some((&b"a"[..], &b"b"[..])), Some(&b"\x1b[H\x1b[J"[..])));
-        assert_eq!(attached_sequences(b"\0\0\0c"), (None, Some(&b"c"[..])));
-        assert_eq!(attached_sequences(b"\0a\0b\0"), (Some((&b"a"[..], &b"b"[..])), None));
-        assert_eq!(attached_sequences(b"\0a\0"), (None, None));
+        let screen = |alternate: bool, smcup: &str, rmcup: &str, clear: &str, own: bool| Screen { alternate, smcup: smcup.into(), rmcup: rmcup.into(), clear: clear.into(), own };
+        let usual = Screen::default();
+        assert_eq!(usual, screen(true, "\x1b[?1049h", "\x1b[?1049l", "\x1b[H\x1b[2J", false));
+        // from an older server, or to a terminal without terminfo: the usual ones
+        assert_eq!(Screen::from_attached(b""), usual);
+        assert_eq!(Screen::from_attached(b"no-clear"), Screen { alternate: false, ..Screen::default() });
+        assert_eq!(Screen::from_attached(b"\0a\0b"), screen(true, "a", "b", "\x1b[H\x1b[2J", false));
+        assert_eq!(Screen::from_attached(b"\0a\0"), usual);
+        // the terminal's own, as they are: vt100 has no smcup or rmcup
+        assert_eq!(Screen::from_attached(b"\0a\0b\0\x1b[H\x1b[J"), screen(true, "a", "b", "\x1b[H\x1b[J", true));
+        assert_eq!(Screen::from_attached(b"\0\0\0\x1b[H\x1b[J"), screen(true, "", "", "\x1b[H\x1b[J", true));
+        assert_eq!(Screen::from_attached(b"\0a\0b\0"), screen(true, "a", "b", "", true));
+        assert_eq!(Screen::from_attached(b"no-clear\0\x1b[H\x1b[J"), screen(false, "\x1b[?1049h", "\x1b[?1049l", "\x1b[H\x1b[J", true));
+
+        let written = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut out = Vec::new();
+            f(&mut out);
+            String::from_utf8(out).unwrap()
+        };
+        // tty_start_tty and tty_stop_tty for vt100: no smcup or rmcup, clears on both
+        let vt100 = Screen::from_attached(b"\0\0\0\x1b[H\x1b[J");
+        assert_eq!(written(&|o| vt100.start(o)), "\x1b[H\x1b[J");
+        assert_eq!(written(&|o| vt100.resume(o)), "\x1b[H\x1b[J");
+        let stop = written(&|o| vt100.stop(o));
+        assert!(stop.starts_with("\x1b[0m\x1b[?25h\x1b[?1l\x1b>\x1b[H\x1b[J\x1b[?2004l") && stop.ends_with("\x1b[>4m\x1b[?2031l"), "{stop:?}");
+        // the usual ones keep what the client always wrote
+        assert_eq!(written(&|o| usual.start(o)), "\x1b[?1049h\x1b[H\x1b[2J");
+        assert_eq!(written(&|o| usual.resume(o)), "\x1b[?1049h");
+        assert_eq!(
+            written(&|o| usual.stop(o)),
+            "\x1b[0m\x1b[?25h\x1b[?1l\x1b>\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[>4m\x1b[?1049l\x1b[?2031l"
+        );
+        let off = Screen::from_attached(b"no-clear\0\x1b[H\x1b[J");
+        assert_eq!(written(&|o| off.resume(o)), "");
+        assert!(written(&|o| off.stop(o)).ends_with("\x1b[>4m\x1b[H\x1b[J\x1b[?2031l"));
     }
 
     #[test]
@@ -486,13 +581,9 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
     let mut control_started = false;
     // what the control client's input thread says: an empty line or the end of input
     let mut input_ends: Option<std::sync::mpsc::Receiver<()>> = None;
-    let mut alternate = true;
-    // smcup and rmcup: what the server found in the terminal's terminfo entry (S_ATTACHED),
-    // else the usual alternate screen. xterm's push and pop the window title as well.
-    let mut smcup = b"\x1b[?1049h".to_vec();
-    let mut rmcup = b"\x1b[?1049l".to_vec();
-    // tty_start_tty clears with terminfo's clear after smcup (S_ATTACHED)
-    let mut clear = b"\x1b[H\x1b[2J".to_vec();
+    // smcup, rmcup and clear: what the server found in the terminal's terminfo entry
+    // (S_ATTACHED), else the usual ones. xterm's push and pop the window title as well.
+    let mut screen = Screen::default();
     // Set while a lock command or a suspended shell owns the terminal.
     let paused = Arc::new(term::Pause::new());
     let mut size_watch: Option<term::SizeWatch> = None;
@@ -500,13 +591,6 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
     // a copy of the terminal output for the tests: on Windows ConPTY re-renders what the
     // client writes and keeps some sequences (OSC 52 queries) from the terminal
     let mut output_copy = std::env::var_os(OUTPUT_COPY).and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
-    let restore = |out: &mut std::io::Stdout, alternate: bool, rmcup: &[u8]| {
-        // (tty_stop_tty: rmkx, ..., rmcup or clear, then mode 2031 off)
-        let _ = out.write_all(b"\x1b[0m\x1b[?25h\x1b[?1l\x1b>\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[>4m");
-        let _ = out.write_all(if alternate { rmcup } else { b"\x1b[H\x1b[2J" });
-        let _ = out.write_all(b"\x1b[?2031l");
-        let _ = out.flush();
-    };
     // Only this loop reads the stream until it returns (wait_closed then only waits
     // for the end, so frames left in this buffer do not matter).
     let mut reader = BufReader::with_capacity(READ_BUFFER, &*stream);
@@ -541,7 +625,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                     if code != 0 {
                         // attach failed after we went raw
                         drop(raw.take());
-                        restore(&mut out, alternate, &rmcup);
+                        screen.stop(&mut out);
                         eprintln!("{text}");
                         return 1;
                     }
@@ -595,17 +679,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                     attached = true;
                     hangup.set_attached();
                 }
-                alternate = payload != b"no-clear";
-                // "\0smcup\0rmcup\0clear" from a server that has them (an older one sends
-                // no clear, or nothing)
-                let (screen, cleared) = attached_sequences(&payload);
-                if let Some((s, r)) = screen {
-                    smcup = s.to_vec();
-                    rmcup = r.to_vec();
-                }
-                if let Some(c) = cleared {
-                    clear = c.to_vec();
-                }
+                screen = Screen::from_attached(&payload);
                 if raw.is_none() {
                     match term::RawMode::enter() {
                         Ok(r) => raw = Some(r),
@@ -615,7 +689,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                         }
                     }
                     // the server sends the theme and colour queries (VT100-like terminals only)
-                    if alternate { let _ = out.write_all(&smcup); let _ = out.write_all(&clear); }
+                    if screen.alternate { screen.start(&mut out); }
                     else {
                         // Scroll the previous terminal contents into scrollback (tmux scrolls
                         // sy + 1 lines with indn, which the terminal caps at its height).
@@ -684,7 +758,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
             Ok((S_EXEC, p)) => {
                 // detach-client -E: the shell command replaces the client
                 drop(raw.take());
-                restore(&mut out, alternate, &rmcup);
+                screen.stop(&mut out);
                 let p = String::from_utf8_lossy(&p).into_owned();
                 let (cmd, shell) = p.split_once('\0').unwrap_or((p.as_str(), ""));
                 let shell = if shell.is_empty() { crate::server::procinfo::default_shell() } else { shell.to_string() };
@@ -702,7 +776,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
             }
             Ok((S_EXIT, p)) => {
                 drop(raw.take());
-                restore(&mut out, alternate, &rmcup);
+                screen.stop(&mut out);
                 let (msg, code) = split_exit(&p);
                 println!("{}", String::from_utf8_lossy(msg));
                 // The input thread is blocked in a terminal read; exit without joining it.
@@ -711,7 +785,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
             Ok((S_SUSPEND, _)) => {
                 paused.set(true);
                 drop(raw.take());
-                restore(&mut out, alternate, &rmcup);
+                screen.stop(&mut out);
                 #[cfg(unix)]
                 unsafe {
                     hangup.set_suspended(true);
@@ -719,7 +793,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                     hangup.set_suspended(false);
                 }
                 raw = term::RawMode::enter().ok();
-                if alternate { let _ = out.write_all(&smcup); }
+                screen.resume(&mut out);
                 let _ = out.flush();
                 let (c, r) = term::size();
                 post(C_RESIZE, &encode_size(c, r));
@@ -741,11 +815,11 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 // give the reader a moment to leave its wait
                 thread::sleep(Duration::from_millis(150));
                 drop(raw.take());
-                restore(&mut out, alternate, &rmcup);
+                screen.stop(&mut out);
                 let cmd = String::from_utf8_lossy(&p).into_owned();
                 let _ = crate::server::procinfo::shell_command(&cmd).status();
                 raw = term::RawMode::enter().ok();
-                if alternate { let _ = out.write_all(&smcup); }
+                screen.resume(&mut out);
                 let _ = out.flush();
                 paused.set(false);
                 if let Some(watch) = size_watch {
@@ -764,7 +838,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 // ends the client with the same status.
                 if attached {
                     drop(raw.take());
-                    restore(&mut out, alternate, &rmcup);
+                    screen.stop(&mut out);
                     match hangup.ending() {
                         Some(term::Ending::LostTty) => { let _ = writeln!(out, "[lost tty]"); }
                         Some(term::Ending::Terminated) => { let _ = writeln!(out, "[terminated]"); }
@@ -787,7 +861,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 let was_attached = raw.is_some();
                 drop(raw.take());
                 if was_attached {
-                    restore(&mut out, alternate, &rmcup);
+                    screen.stop(&mut out);
                     println!("[server exited unexpectedly]");
                 } else if g.control > 0 {
                     let _ = out.write_all(b"%exit server exited unexpectedly\n");

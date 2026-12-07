@@ -135,12 +135,19 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
     a client. A Windows named pipe keeps the buffer it was created with.
   - `#{client_written}` counts terminal output as it is queued, as tmux does, and is 0
     for control clients, which have no tty.
-  - No client is disconnected for being slow. An attached terminal client has no write
+  - No attached terminal client is disconnected for being slow. It has no write
     deadline: a paused terminal, a console selection (Windows QuickEdit) or a stopped
     client is kept for as long as it stays paused, as tmux keeps it. A client that has
-    not identified, a command client and a control client (whose pause-after and "too
-    far behind" rules are unchanged) must still take each frame within 10 seconds, so a
-    peer that is not an attached terminal cannot hold a connection by not reading. The
+    not identified, a command client and a control client must still take each frame
+    within 10 seconds, so a peer that is not an attached terminal cannot hold a
+    connection by not reading. A control client that stops reading is therefore
+    disconnected once a frame has waited 10 seconds to be written (or 8 MiB of output is
+    queued for it), and its client process prints `%exit server exited unexpectedly`.
+    pwsh-tmux has no "too far behind" rule. tmux 3.8 keeps such a client much longer
+    and ends it with `%exit too far behind`: when a pane's oldest output it has not
+    taken is 300 seconds old (CONTROL_MAXIMUM_AGE, control_check_age, control.c:584-613;
+    with `pause-after` the pane is paused instead, as in pwsh-tmux), or when 64 MiB of
+    replies are buffered for it (control_check_reply_buffer, control.c:428-449). The
     8 MiB limit on queued output stays for every client as a memory bound. Each frame
     counts as its bytes, its 5-byte header and 64 bytes for its allocation and its slot
     in the writer's channel (about 60 bytes measured for a bell), so the limit bounds
@@ -471,6 +478,14 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
   Windows console (no TERM) gets a list of modern VT features, and a removal in `-T`
   (`-T mouse@`) turns these off for the client, where tmux's `-T` removes only from its
   own list.
+  Attaching and detaching write the terminal's own `smcup`, `clear` and `rmcup` (after
+  terminal-overrides, with terminfo's `$<..>` padding removed) where tmux writes them, so
+  a terminal without `smcup` and `rmcup` (vt100, vt220, linux, ansi) stays on its one
+  screen and is cleared on attach and on detach, and `clear=` writes no clear. A
+  terminal terminfo does not describe (any Windows console) gets `\e[?1049h`,
+  `\e[H\e[2J` and `\e[?1049l` where terminal-overrides give none. A client of 0.5.6 or
+  earlier keeps those usual sequences, with the terminal's `smcup` and `rmcup` when it
+  has both, and does not clear before `rmcup`.
 - **Tests.** The `grid_metadata` tests run on Unix only, because their panes run `printf`.
 - **Server shutdown on Windows.** On Unix the server unlinks its socket before the last
   reply, so a new client starts a fresh server. On Windows a client connecting to a named

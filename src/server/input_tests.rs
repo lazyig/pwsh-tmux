@@ -251,19 +251,43 @@ fn input_option_lock_history_default_command_alias_and_clear_attach() {
     f.opts_server.set("clear-on-attach", "off".into()); f.output.try_iter().for_each(drop); f.attach_client(1, sid);
     assert!(f.output.try_iter().any(|frame| frame[0] == S_ATTACHED && frame.ends_with(b"no-clear")));
     // tty_start_tty: smcup, then terminfo's clear (screen-256color's is \e[H\e[J), for a
-    // client that takes the clear (CAP_ATTACH_CLEAR)
+    // client that takes the terminal's own (CAP_ATTACH_CLEAR)
     let c = f.clients.get_mut(&1).unwrap();
     c.ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "screen-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true, attach_clear: false });
-    c.term_caps.insert("smcup".into(), "\x1b[?1049h".into());
-    c.term_caps.insert("rmcup".into(), "\x1b[?1049l".into());
-    c.term_caps.insert("clear".into(), "\x1b[H\x1b[J".into());
-    assert_eq!(c.alternate_screen(), b"\0\x1b[?1049h\0\x1b[?1049l");
+    c.term_caps = features::Caps::from_infocmp("screen-256color|GNU Screen with 256 colors,\n\tclear=\\E[H\\E[J,\n\trmcup=\\E[?1049l,\n\tsmcup=\\E[?1049h,\n");
+    // a client of an older release: the terminal's smcup and rmcup, or the usual ones
+    assert_eq!(c.attached_payload(true), b"\0\x1b[?1049h\0\x1b[?1049l");
+    assert_eq!(c.attached_payload(false), b"no-clear");
     c.ident.as_mut().unwrap().attach_clear = true;
-    assert_eq!(c.alternate_screen(), b"\0\x1b[?1049h\0\x1b[?1049l\0\x1b[H\x1b[J");
-    c.term_caps.remove("rmcup");
-    assert_eq!(c.alternate_screen(), b"\0\0\0\x1b[H\x1b[J");
-    c.term_caps.remove("clear");
-    assert_eq!(c.alternate_screen(), b"");
+    assert_eq!(c.attached_payload(true), b"\0\x1b[?1049h\0\x1b[?1049l\0\x1b[H\x1b[J");
+    assert_eq!(c.attached_payload(false), b"no-clear\0\x1b[H\x1b[J");
+    // vt100 has no smcup or rmcup and pads its clear: tmux writes neither and strips the
+    // padding (tty_term_strip), so "$<50>" never reaches the terminal
+    c.term_caps = features::Caps::from_infocmp("vt100|vt100-am|DEC VT100 (w/advanced video),\n\tam,\n\tclear=\\E[H\\E[J$<50>,\n\tcup=\\E[%i%p1%d;%p2%dH$<5>,\n");
+    assert_eq!(c.attached_payload(true), b"\0\0\0\x1b[H\x1b[J");
+    assert_eq!(c.attached_payload(false), b"no-clear\0\x1b[H\x1b[J");
+    c.ident.as_mut().unwrap().attach_clear = false;
+    assert_eq!(c.attached_payload(true), b"");
+    // terminal-overrides removing a capability (or "clear=") leave it empty: none is written
+    c.ident.as_mut().unwrap().attach_clear = true;
+    c.term_caps = features::Caps::from_infocmp("x|y,\n\tclear=\\E[H\\E[2J,\n\trmcup=\\E[?1049l,\n\tsmcup=\\E[?1049h,\n");
+    c.term_caps.insert("smcup".into(), String::new());
+    c.term_caps.insert("clear".into(), String::new());
+    assert_eq!(c.attached_payload(true), b"\0\0\x1b[?1049l\0");
+    // no terminfo entry (Windows consoles): the usual ones, unless terminal-overrides give them
+    c.term_caps = Default::default();
+    assert_eq!(c.attached_payload(true), b"\0\x1b[?1049h\0\x1b[?1049l\0\x1b[H\x1b[2J");
+    assert_eq!(c.attached_payload(false), b"no-clear\0\x1b[H\x1b[2J");
+    c.term_caps.insert("clear".into(), "\x1b[2J".into());
+    c.term_caps.insert("smcup".into(), "S".into());
+    assert_eq!(c.attached_payload(true), b"\0\x1b[?1049h\0\x1b[?1049l\0\x1b[2J");
+    c.term_caps.insert("rmcup".into(), "R".into());
+    assert_eq!(c.attached_payload(true), b"\0S\0R\0\x1b[2J");
+    c.term_caps.insert("clear".into(), String::new());
+    assert_eq!(c.attached_payload(true), b"\0S\0R\0\x1b[H\x1b[2J");
+    // control clients have no terminal
+    c.control = 1;
+    assert_eq!((c.attached_payload(true), c.attached_payload(false)), (Vec::new(), b"no-clear".to_vec()));
 }
 
 #[test]

@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 /// A client's terminal capabilities: terminfo's with terminal-overrides applied
 /// (overrides). Clients whose terminal and overrides give the same capabilities as
-/// terminfo share one copy of them; a change makes the client its own.
+/// terminfo share one copy of them; a change makes the client its own. The flag says
+/// terminfo describes the terminal (no Windows console is).
 #[derive(Clone, Debug, Default)]
-pub struct Caps(Arc<BTreeMap<String, String>>);
+pub struct Caps(Arc<BTreeMap<String, String>>, bool);
 
 impl std::ops::Deref for Caps {
     type Target = BTreeMap<String, String>;
@@ -25,6 +26,22 @@ impl Caps {
     #[cfg(test)]
     pub fn remove(&mut self, name: &str) -> Option<String> {
         Arc::make_mut(&mut self.0).remove(name)
+    }
+
+    /// The terminal has a terminfo entry: what it lacks is not there (an empty value is
+    /// a capability it lacks or terminal-overrides removed), rather than left to the
+    /// client's usual sequences.
+    pub fn from_terminfo(&self) -> bool {
+        self.1
+    }
+
+    /// The capabilities of a terminal whose `infocmp -1 -x` output is `text`, without
+    /// reading the local terminfo database.
+    #[cfg(test)]
+    pub fn from_infocmp(text: &str) -> Caps {
+        let caps = parse_capabilities(text);
+        let known = !caps.is_empty();
+        Caps(Arc::new(caps), known)
     }
 }
 
@@ -405,6 +422,23 @@ mod tests {
             ("rxvt-unicode-256color", RXVT), ("vt52", VT52), ("dumb", &[])])
     }
 
+    /// tty_term_create strips $<..> padding from every string capability (tty-term.c:599);
+    /// this is vt100's entry as infocmp -1 -x prints it.
+    #[test]
+    fn terminfo_strings_lose_their_padding() {
+        let info = "#\tReconstructed via infocmp from file: /usr/share/terminfo/v/vt100\nvt100|vt100-am|DEC VT100 (w/advanced video),\n\tam,\n\tcols#80,\n\tclear=\\E[H\\E[J$<50>,\n\tcsr=\\E[%i%p1%d;%p2%dr,\n\tcup=\\E[%i%p1%d;%p2%dH$<5>,\n\tel=\\E[K$<3>,\n\trev=\\E[7m$<2>,\n\tsgr0=\\E[m\\017$<2>,\n";
+        let caps = parse_capabilities(info);
+        assert_eq!(caps.get("clear").map(String::as_str), Some("\x1b[H\x1b[J"));
+        assert_eq!(caps.get("cup").map(String::as_str), Some("\x1b[%i%p1%d;%p2%dH"));
+        assert_eq!(caps.get("sgr0").map(String::as_str), Some("\x1b[m\x0f"));
+        assert_eq!(caps.get("csr").map(String::as_str), Some("\x1b[%i%p1%d;%p2%dr"));
+        assert!(!caps.contains_key("smcup") && !caps.contains_key("cols") && !caps.contains_key("am"));
+        assert!(!caps.values().any(|v| v.contains("$<")));
+        // no csr: kept as removed (can_scroll)
+        assert_eq!(parse_capabilities("x|y,\n\tclear=\\E[H\\E[J,\n").get("csr").map(String::as_str), Some(""));
+        assert!(parse_capabilities("").is_empty());
+    }
+
     #[test]
     fn computes_features() {
         let table = vec!["xterm*:clipboard:ccolour:cstyle:focus:title".to_string(), "screen*:title".to_string()];
@@ -650,7 +684,9 @@ pub fn update(term: &str, table: &[String], features: &mut Features) -> Caps {
 }
 
 fn capabilities(term: &str, table: &[String], features: &mut Features, create: bool) -> Caps {
-    let mut caps = Caps(terminfo_capabilities(term));
+    let terminfo = terminfo_capabilities(term);
+    let known = !terminfo.is_empty();
+    let mut caps = Caps(terminfo, known);
     apply_overrides(term, table, features, &mut caps);
     if create {
         // tty-term.c:662-677: a VT100-like terminal (XT, or clear starting with CSI) has these
@@ -804,14 +840,16 @@ fn terminfo_capabilities(term: &str) -> Arc<BTreeMap<String, String>> {
     caps
 }
 
-/// The string capabilities of `infocmp -1 -x` output.
+/// The string capabilities in `infocmp -1 -x` output, without their $<..> padding, as
+/// tty_term_create reads them (tty-term.c:599, tty_term_strip): vt100's clear is
+/// \E[H\E[J$<50>, which would otherwise reach the terminal as text.
 #[cfg_attr(all(windows, not(test)), allow(dead_code))]
 fn parse_capabilities(text: &str) -> BTreeMap<String, String> {
     let mut caps = BTreeMap::new();
     for line in text.lines() {
         let line = line.trim().trim_end_matches(',');
         if let Some((name, value)) = line.split_once('=') {
-            caps.insert(name.to_string(), decode_capability(value));
+            caps.insert(name.to_string(), super::terminfo::strip_padding(&decode_capability(value)));
         }
     }
     // a terminfo entry without csr cannot scroll a region (render.rs, can_scroll); kept

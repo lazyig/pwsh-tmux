@@ -1012,7 +1012,8 @@ pub struct Identity {
     /// The client reads an exit status in S_EXIT (CAP_EXIT_STATUS): one of an older
     /// release would print it with the message.
     pub exit_status: bool,
-    /// The client takes the terminal's clear in S_ATTACHED (CAP_ATTACH_CLEAR).
+    /// The client takes the terminal's own smcup, rmcup and clear in S_ATTACHED
+    /// (CAP_ATTACH_CLEAR).
     pub attach_clear: bool,
 }
 
@@ -1417,27 +1418,44 @@ impl Client {
         }
     }
 
-    /// S_ATTACHED's payload when the client uses the alternate screen: "\0smcup\0rmcup"
-    /// from the terminal's terminfo entry (tty_start_tty and tty_stop_tty send those;
-    /// xterm's also push and pop the window title), then "\0clear" for a client that
-    /// takes it (tty_start_tty clears with it: screen's is \e[H\e[J), or nothing, for
-    /// the client's usual alternate screen and clear. An empty part is the usual one. A
-    /// client of an older release takes any payload but "no-clear" for the usual
-    /// alternate screen.
-    pub fn alternate_screen(&self) -> Vec<u8> {
+    /// S_ATTACHED's payload. tty_start_tty writes smcup and clear when clear-on-attach is
+    /// on (tty.c:357-359), and tty_stop_tty clear and then rmcup, or only clear when it
+    /// is off (tty.c:487-488, 512-515). A client that takes them (CAP_ATTACH_CLEAR) is
+    /// sent "\0smcup\0rmcup\0clear", or "no-clear\0clear": for a terminal terminfo
+    /// describes they are its own, one it lacks being empty, so nothing is written (vt100
+    /// and linux have no smcup; xterm's also push and pop the window title); a terminal
+    /// with no terminfo entry (a Windows console) gets the usual ones where
+    /// terminal-overrides give none. A client of an older release is sent "no-clear", or
+    /// the terminal's "\0smcup\0rmcup" when it has both, or nothing, and takes any
+    /// payload but "no-clear" for the usual alternate screen.
+    pub fn attached_payload(&self, clear_on_attach: bool) -> Vec<u8> {
         if self.control != 0 {
-            return Vec::new();
+            return if clear_on_attach { Vec::new() } else { b"no-clear".to_vec() };
         }
         let cap = |name: &str| self.term_caps.get(name).filter(|v| !v.is_empty() && !v.contains('\0'));
-        let (smcup, rmcup) = match (cap("smcup"), cap("rmcup")) {
-            (Some(smcup), Some(rmcup)) => (smcup.as_str(), rmcup.as_str()),
-            _ => ("", ""),
+        let pair = match (cap("smcup"), cap("rmcup")) {
+            (Some(smcup), Some(rmcup)) => Some((smcup.as_str(), rmcup.as_str())),
+            _ => None,
         };
-        let clear = cap("clear").filter(|_| self.ident.as_ref().is_some_and(|i| i.attach_clear));
-        match clear {
-            Some(clear) => format!("\0{smcup}\0{rmcup}\0{clear}").into_bytes(),
-            None if !smcup.is_empty() => format!("\0{smcup}\0{rmcup}").into_bytes(),
-            None => Vec::new(),
+        if !self.ident.as_ref().is_some_and(|i| i.attach_clear) {
+            return match pair {
+                _ if !clear_on_attach => b"no-clear".to_vec(),
+                Some((smcup, rmcup)) => format!("\0{smcup}\0{rmcup}").into_bytes(),
+                None => Vec::new(),
+            };
+        }
+        let (smcup, rmcup, clear) = if self.term_caps.from_terminfo() {
+            // tty_putcode writes a string up to its NUL, and nothing for one it lacks
+            let exact = |name: &str| self.term_caps.get(name).map_or("", |v| v.split('\0').next().unwrap_or_default());
+            (exact("smcup"), exact("rmcup"), exact("clear"))
+        } else {
+            let (smcup, rmcup) = pair.unwrap_or((USUAL_SMCUP, USUAL_RMCUP));
+            (smcup, rmcup, cap("clear").map_or(USUAL_CLEAR, String::as_str))
+        };
+        if clear_on_attach {
+            format!("\0{smcup}\0{rmcup}\0{clear}").into_bytes()
+        } else {
+            format!("no-clear\0{clear}").into_bytes()
         }
     }
 
@@ -4239,7 +4257,7 @@ impl Server {
         c.dirty = true;
         c.set_key_table(&default_table);
         if !was_attached {
-            let payload = if clear { c.alternate_screen() } else { b"no-clear".to_vec() };
+            let payload = c.attached_payload(clear);
             c.send(S_ATTACHED, &payload);
             self.start_terminal_queries(cid);
         }
