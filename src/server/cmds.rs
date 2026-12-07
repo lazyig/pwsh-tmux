@@ -1701,7 +1701,10 @@ impl Server {
         self.update_session_size(sid);
     }
 
-    pub fn select_pane(&mut self, wid: WinId, pane: PaneId) {
+    /// window_set_active_pane after window_push_zoom: whether the pane became active.
+    /// A change redraws the window (set_active_pane); an unchanged one redraws nothing,
+    /// what the caller does about that is its own (cmd_select_pane_redraw).
+    pub fn select_pane(&mut self, wid: WinId, pane: PaneId) -> bool {
         let w = &self.windows[&wid];
         // a modal pane keeps the focus
         if w.active != pane && w.modal.is_none_or(|m| m == pane) {
@@ -1710,9 +1713,9 @@ impl Server {
             if self.zoomed_pane(wid).is_some() && !self.pane_visible(wid, pane) {
                 self.unzoom_window(wid);
             }
-            self.set_active_pane(wid, pane);
+            return self.set_active_pane(wid, pane);
         }
-        self.mark_window_dirty(wid);
+        false
     }
 
     fn select_dir(&mut self, t: Target, dir: Dir) -> Result<(), String> {
@@ -1739,8 +1742,11 @@ impl Server {
             }
             (cur != pane).then_some(cur)
         });
-        if let Some(n) = n {
+        // cmd_select_pane_exec: nothing for the active pane (cmd-select-pane.c:274), else
+        // cmd_select_pane_redraw even when a modal pane keeps the focus
+        if let Some(n) = n.filter(|n| *n != self.windows[&wid].active) {
             self.select_pane(wid, n);
+            self.mark_window_dirty(wid);
         }
         Ok(())
     }
@@ -2759,9 +2765,12 @@ impl Server {
                 let keys: Vec<u32> = s.links.keys().copied().collect();
                 let pos = keys.iter().position(|k| *k == s.active).unwrap_or(0);
                 let alert_only = o.has('a');
+                // session_next/previous: the window after (before) the current one, around
+                // to the first (last); the current window itself is an error
+                // (session_set_current returns 1)
                 let step = |dir: i64| -> Option<u32> {
                     let n = keys.len() as i64;
-                    for k in 1..=n {
+                    for k in 1..n {
                         let i = keys[((pos as i64 + dir * k).rem_euclid(n)) as usize];
                         if !alert_only || s.alerts.get(&i).is_some_and(|a| *a != 0) {
                             return Some(i);
@@ -2776,16 +2785,16 @@ impl Server {
                     _ if o.has('n') => step(1).ok_or("no next window")?,
                     _ if o.has('p') => step(-1).ok_or("no previous window")?,
                     _ if o.has('l') => s.last.first().copied().ok_or("no last window")?,
-                    _ => {
-                        let idx = wt.idx.unwrap();
-                        if o.has('T') && s.active == idx {
-                            s.last.first().copied().unwrap_or(idx)
-                        } else {
-                            idx
-                        }
-                    }
+                    // -T on the current window: session_last, an error without a last window
+                    _ if o.has('T') && s.active == wt.idx.unwrap() => s.last.first().copied().ok_or("no last window")?,
+                    _ => wt.idx.unwrap(),
                 };
-                self.select_window(sid, idx);
+                // session_select on the current window changes nothing and redraws nothing
+                // (cmd-select-window.c:136); recalculate_sizes still runs
+                let unchanged = s.active == idx;
+                if !unchanged {
+                    self.select_window(sid, idx);
+                }
                 if let Some(c) = ctx.client {
                     if self.client_session(c) != Some(sid) && cmd == "select-window" && t.is_some() && ctx.from_key {
                         self.switch_client(c, sid);
@@ -2794,13 +2803,18 @@ impl Server {
                     // which a latest-sized window then follows
                     if self.client_session(c).is_some() {
                         if let Some((_, wid)) = self.session_window(sid) {
-                            if self.ev.latest.insert(wid, c) != Some(c) {
+                            if self.ev.latest.insert(wid, c) != Some(c) && !unchanged {
                                 self.update_session_size(sid);
                             }
                         }
                     }
                 }
-                self.select_window_latest(ctx, sid);
+                if unchanged {
+                    // recalculate_sizes alone redraws only what it resizes
+                    self.recalculate_sizes(sid);
+                } else {
+                    self.select_window_latest(ctx, sid);
+                }
                 Ok(Flow::Next)
             }
             "find-window" => {
@@ -3080,8 +3094,14 @@ impl Server {
                 if o.has('m') || o.has('M') {
                     let last = self.marked.filter(|p| self.panes.contains_key(p));
                     self.marked = if o.has('M') || self.marked == Some(pane) { None } else { Some(pane) };
-                    self.mark_all_dirty();
                     self.fire_marked_changed(pane, last);
+                    // cmd_select_pane_marked_pane: the windows of the old and the new marked
+                    // pane are redrawn, no others
+                    for p in [last, self.marked].into_iter().flatten() {
+                        if let Some(w) = self.window_of(p) {
+                            self.mark_window_dirty(w);
+                        }
+                    }
                     return Ok(Flow::Next);
                 }
                 if let Some(title) = o.get('T') {
@@ -3098,18 +3118,21 @@ impl Server {
                     return Ok(Flow::Next);
                 }
                 if o.has('d') || o.has('e') {
-                    // input disable/enable: stored as a pane option
+                    // input disable/enable: stored as a pane option; the borders and
+                    // status are redrawn
                     let v = if o.has('d') { "on" } else { "off" };
                     self.panes.get_mut(&pane).unwrap().options.set("@input-disabled", v.into());
+                    self.mark_window_dirty(wid);
                     return Ok(Flow::Next);
                 }
                 if let Some(style) = o.get('P') {
-                    // deprecated -P: the pane's window-style and window-active-style
+                    // deprecated -P: the pane's window-style and window-active-style, a
+                    // pane redraw only (PANE_REDRAW, no redraw flag)
                     let v = options::validate("window-style", Some(style), None).map_err(|_| format!("bad style: {style}"))?;
                     let p = self.panes.get_mut(&pane).unwrap();
                     p.options.set("window-style", v.clone());
                     p.options.set("window-active-style", v);
-                    self.mark_window_dirty(wid);
+                    self.mark_window_output(wid);
                 }
                 if o.has('g') {
                     ctx.out.push_str(self.opt_pane_str(pane, "window-style"));
@@ -3130,17 +3153,23 @@ impl Server {
                     return Ok(Flow::Next);
                 }
                 if o.has('l') {
+                    // a redraw only when the last pane became active (window_set_active_pane)
                     let last = self.last_pane_of(wid).ok_or("no last pane")?;
                     self.select_pane(wid, last);
                     ctx.pane = Some(last);
                     return Ok(Flow::Next);
                 }
                 // the pane becomes active in its window; the session's current window
-                // stays (cmd-select-pane.c selects no window)
+                // stays (cmd-select-pane.c selects no window). The active pane is left
+                // alone with no redraw (cmd-select-pane.c:274); any other is redrawn even
+                // when a modal pane keeps the focus (cmd_select_pane_redraw)
                 if self.windows.get(&wid).is_some_and(|w| w.has_pane(pane)) {
                     ctx.skip_after = self.windows[&wid].active == pane;
                     let zoomed = self.windows[&wid].zoomed && !ctx.skip_after;
-                    self.select_pane(wid, pane);
+                    if !ctx.skip_after {
+                        self.select_pane(wid, pane);
+                        self.mark_window_dirty(wid);
+                    }
                     ctx.pane = Some(pane);
                     if o.has('Z') && zoomed {
                         self.flush_active_pane(wid);
@@ -3157,6 +3186,7 @@ impl Server {
                 if o.has('d') || o.has('e') {
                     let v = if o.has('d') { "on" } else { "off" };
                     self.panes.get_mut(&last).unwrap().options.set("@input-disabled", v.into());
+                    self.mark_window_dirty(wid);
                     return Ok(Flow::Next);
                 }
                 let zoomed = self.windows[&wid].zoomed;
@@ -3210,6 +3240,8 @@ impl Server {
                         self.apply_layout(wid);
                         self.mark_window_dirty(wid);
                     }
+                    // server_redraw_window whether or not anything zoomed (one pane)
+                    self.redraw_window(wid);
                     return Ok(Flow::Next);
                 }
                 if self.windows[&wid].is_floating(pane) && self.zoomed_pane(wid) != Some(pane) {
@@ -3738,12 +3770,19 @@ impl Server {
             }
             "clear-history" => {
                 let tt = self.resolve_pane(ctx, t)?;
-                if let Some(p) = self.panes.get_mut(&tt.pane.unwrap()) {
+                let pane = tt.pane.unwrap();
+                // window_pane_reset_mode_all first, then server_redraw_window
+                // (cmd-capture-pane.c:425-430)
+                self.exit_all_modes(pane);
+                if let Some(p) = self.panes.get_mut(&pane) {
                     p.parser.screen_mut().clear_scrollback();
                     // -H: screen_reset_hyperlinks, the links of the screen too
                     if o.has('H') {
                         p.parser.screen_mut().reset_hyperlinks();
                     }
+                }
+                if let Some(wid) = self.window_of(pane) {
+                    self.redraw_window(wid);
                 }
                 Ok(Flow::Next)
             }
@@ -3860,7 +3899,9 @@ impl Server {
                 if o.has('u') || o.has('d') || o.has('S') {
                     self.show_scrollbar(pane);
                 }
-                if let Some(w) = tt.wid { self.mark_window_dirty(w); }
+                // entering the mode redrew the window (window_pane_set_mode); a pane already
+                // in copy mode is only drawn again (window_copy_pageup and the others)
+                if let Some(w) = self.window_of(pane) { self.mark_window_output(w); }
                 Ok(Flow::Next)
             }
             "clock-mode" => {
@@ -4685,7 +4726,8 @@ impl Server {
                     if let Some(p) = self.panes.get_mut(&pane) {
                         p.parser.process(b"\x1bc");
                     }
-                    self.mark_window_dirty(tt.wid.unwrap());
+                    // PANE_REDRAW, no redraw flag (cmd-send-keys.c:230-234)
+                    self.mark_window_output(tt.wid.unwrap());
                 }
                 if o.rest.is_empty() && (o.has('N') || o.has('R')) {
                     return Ok(Flow::Next);

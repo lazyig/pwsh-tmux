@@ -851,7 +851,7 @@ const CSR: &str = "\x1b[%i%p1%d;%p2%dr";
 /// Whether the terminal can scroll a region, tty_term_has(TTYC_CSR): not when its terminfo
 /// has no csr or terminal-overrides removes it (`csr@`), both kept as an empty value
 /// (features::overrides).
-fn can_scroll(caps: &std::collections::BTreeMap<String, String>) -> bool {
+pub(super) fn can_scroll(caps: &std::collections::BTreeMap<String, String>) -> bool {
     caps.get("csr").is_none_or(|v| !v.is_empty())
 }
 

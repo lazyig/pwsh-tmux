@@ -829,7 +829,12 @@ impl Server {
                         if let Some(y) = m.y.checked_sub(offset) {
                             if let Some((pane, _)) = self.rects(wid).0.iter().find(|(_, r)| {
                                 let r = self.content_rect(wid, *r); m.x >= r.x && m.x < r.right() && y >= r.y && y < r.bottom()
-                            }).copied() { self.select_pane(wid, pane); }
+                            }).copied().filter(|(p, _)| *p != self.windows[&wid].active) {
+                                // server_client_check_mouse: a pane other than the active one,
+                                // then the borders and status (server-client.c:1185-1192)
+                                self.select_pane(wid, pane);
+                                self.mark_window_dirty(wid);
+                            }
                         }
                     }
                 }

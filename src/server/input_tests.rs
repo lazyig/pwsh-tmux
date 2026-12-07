@@ -2242,3 +2242,147 @@ fn the_output_of_a_pane_typed_into_ends_the_burst() {
     f.destroy_pane(pane);
     assert!(f.echo.waiting().is_empty());
 }
+
+/// Whether running `args` (as client 1) set client 1's redraw flag.
+fn sets_flag(f: &mut Fixture, args: &[&str]) -> bool {
+    f.clients.get_mut(&1).unwrap().dirty = false;
+    run(f, args);
+    f.clients[&1].dirty
+}
+
+#[test]
+fn a_bell_or_activity_in_the_current_window_sets_no_redraw_flag() {
+    // alerts_check_bell/activity: the current window of an attached session gets no
+    // winlink flag and no server_status_session (alerts.c:199-202); alerts_set_message
+    // only rings with visual-* off (alerts.c:313-316), a message redraws
+    let mut f = titles_fixture("Y#{cursor_y}", "title");
+    drawn(&mut f);
+    f.output.try_iter().for_each(drop);
+    feed(&mut f, b"\r\n\x07");
+    assert!(!f.clients[&1].dirty && f.clients[&1].pane_dirty);
+    assert!(frames(&f, S_OUTPUT).contains(&7), "the bell is rung");
+    assert!(!drawn(&mut f).contains("\x1b]0;"));
+    run(&mut f, &["set-option", "-g", "visual-bell", "on"]);
+    drawn(&mut f);
+    feed(&mut f, b"\x07");
+    assert!(f.clients[&1].dirty && f.clients[&1].message.is_some());
+    f.clients.get_mut(&1).unwrap().message = None;
+    drawn(&mut f);
+    run(&mut f, &["set-option", "-g", "monitor-activity", "on"]);
+    run(&mut f, &["set-option", "-g", "activity-action", "any"]);
+    drawn(&mut f);
+    feed(&mut f, b"x");
+    assert!(!f.clients[&1].dirty);
+    run(&mut f, &["set-option", "-g", "visual-activity", "on"]);
+    drawn(&mut f);
+    let wid = f.window_of(f.pane).unwrap();
+    f.windows.get_mut(&wid).unwrap().alerts = 0;
+    let sid = f.sid;
+    f.sessions.get_mut(&sid).unwrap().alerts.clear();
+    feed(&mut f, b"y");
+    assert!(f.clients[&1].dirty && f.clients[&1].message.is_some());
+}
+
+#[test]
+fn popup_output_sets_no_redraw_flag_unless_the_terminal_cannot_draw_it() {
+    // popup_job_update_cb parses with no redraw flag; popup_redraw_cb sets
+    // CLIENT_REDRAWOVERLAY for the alternate screen and a large region scroll, which a
+    // popup narrower than the terminal cannot do with csr (tty_redraw_region)
+    let mut f = titles_fixture("T", "title");
+    run(&mut f, &["display-popup", "cat"]);
+    let (popup, _input) = popup_input(&mut f);
+    drawn(&mut f);
+    let data = |f: &mut Fixture, d: &[u8]| {
+        f.clients.get_mut(&1).unwrap().dirty = false;
+        f.clients.get_mut(&1).unwrap().pane_dirty = false;
+        let g = f.panes[&popup].generation;
+        f.pane_data(popup, g, d);
+        (f.clients[&1].dirty, f.clients[&1].pane_dirty)
+    };
+    assert_eq!(data(&mut f, b"x"), (false, true));
+    // titles and names have no pane to go to
+    assert_eq!(data(&mut f, b"\x1b]2;t\x07\x1bknm\x1b\\"), (false, true));
+    assert_eq!(data(&mut f, b"\x1b[?1049h\x1b[?1049l"), (true, false));
+    // line feeds that do not scroll, then one at the bottom of the screen that does
+    assert_eq!(data(&mut f, b"\r\n"), (false, true));
+    assert_eq!(data(&mut f, &b"\r\n".repeat(30)), (true, false));
+    // a small region (less than half the screen) is drawn by the terminal
+    assert_eq!(data(&mut f, b"\x1b[1;2r\x1b[2H\r\n\r\n\x1b[r"), (false, true));
+}
+
+#[test]
+fn alternate_screen_on_and_off_in_one_read_set_a_redraw_flag() {
+    // screen_write_alternateon and alternateoff each call server_redraw_window_borders
+    let mut f = titles_fixture("T", "title");
+    drawn(&mut f);
+    feed(&mut f, b"\x1b[?1049hA\x1b[?1049l");
+    assert!(f.clients[&1].dirty);
+    drawn(&mut f);
+    // 1049l outside the alternate screen does nothing (screen_alternate_off returns 0)
+    feed(&mut f, b"\x1b[?1049l");
+    assert!(!f.clients[&1].dirty);
+}
+
+#[test]
+fn title_pop_sets_a_redraw_flag_whatever_allow_set_title_is() {
+    // input_csi_dispatch_winops: CSI 23;0 t pops and redraws without checking
+    // allow-set-title (input.c:2198-2211)
+    let mut f = titles_fixture("#{pane_title}", "title");
+    feed(&mut f, b"\x1b]2;AAA\x07\x1b[22;0t\x1b]2;BBB\x07");
+    assert!(drawn(&mut f).contains("\x1b]0;BBB\x07"));
+    run(&mut f, &["set-option", "-p", "allow-set-title", "off"]);
+    drawn(&mut f);
+    feed(&mut f, b"\x1b]2;CCC\x07");
+    assert!(!f.clients[&1].dirty);
+    feed(&mut f, b"\x1b[23;0t");
+    assert!(f.clients[&1].dirty);
+    assert!(drawn(&mut f).contains("\x1b]0;AAA\x07"));
+}
+
+#[test]
+fn commands_set_a_redraw_flag_where_tmux_does() {
+    let mut f = titles_fixture("T", "title");
+    drawn(&mut f);
+    // the active pane and the current window: nothing (cmd-select-pane.c:274,
+    // cmd-select-window.c:136)
+    assert!(!sets_flag(&mut f, &["select-pane"]));
+    assert!(!sets_flag(&mut f, &["select-window"]));
+    // -P is a pane redraw; -d and -e redraw the borders and status
+    assert!(!sets_flag(&mut f, &["select-pane", "-P", "bg=red"]));
+    assert!(sets_flag(&mut f, &["select-pane", "-d"]));
+    assert!(sets_flag(&mut f, &["select-pane", "-e"]));
+    assert!(sets_flag(&mut f, &["select-pane", "-m"]));
+    assert!(sets_flag(&mut f, &["select-pane", "-M"]));
+    // send-keys -R: PANE_REDRAW only
+    assert!(!sets_flag(&mut f, &["send-keys", "-R"]));
+    // copy-mode redraws when it enters the mode, not when the pane is already in it
+    assert!(sets_flag(&mut f, &["copy-mode"]));
+    assert!(!sets_flag(&mut f, &["copy-mode", "-u"]));
+    assert!(f.clients[&1].pane_dirty);
+    // clear-history ends the modes, then server_redraw_window (cmd-capture-pane.c:425-430)
+    assert!(sets_flag(&mut f, &["clear-history"]));
+    assert!(f.panes[&f.pane].mode.is_none());
+    assert!(sets_flag(&mut f, &["clear-history"]));
+    // resize-pane -Z redraws even when a lone pane does not zoom
+    assert!(sets_flag(&mut f, &["resize-pane", "-Z"]));
+    // another pane: redrawn; it again: nothing; the last pane: redrawn
+    run(&mut f, &["split-window", "-d"]);
+    let other = *f.windows[&f.window_of(f.pane).unwrap()].panes().iter().find(|p| **p != f.pane).unwrap();
+    let other = format!("%{other}");
+    assert!(sets_flag(&mut f, &["select-pane", "-t", &other]));
+    assert!(!sets_flag(&mut f, &["select-pane", "-t", &other]));
+    assert!(sets_flag(&mut f, &["select-pane", "-l"]));
+    // next-window and previous-window with one window, select-window -T without a last
+    // window: errors, no redraw (session_set_current returns 1)
+    f.clients.get_mut(&1).unwrap().dirty = false;
+    for (args, e) in [(&["next-window"][..], "no next window"), (&["previous-window"], "no previous window"), (&["select-window", "-T"], "no last window")] {
+        let argv = args.iter().map(|s| s.to_string()).collect();
+        assert_eq!(f.exec(argv, &mut Ctx::default()).err().as_deref(), Some(e));
+    }
+    assert!(!f.clients[&1].dirty);
+    // a second window: selected, it redraws; it again, nothing
+    run(&mut f, &["new-window", "-d"]);
+    assert!(sets_flag(&mut f, &["next-window"]));
+    assert!(!sets_flag(&mut f, &["select-window", "-t", ":1"]));
+    assert!(sets_flag(&mut f, &["select-window", "-T"]));
+}

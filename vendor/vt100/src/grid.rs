@@ -22,6 +22,11 @@ pub struct Grid {
     /// The current time (seconds since the epoch, 0 = unknown) given to rows as
     /// they enter the history.
     now: u64,
+    /// Region scrolls (line feeds and RI that scroll, IL, DL, SU, SD) in a scroll
+    /// region at least half the screen high: what tmux redraws instead of drawing
+    /// when the terminal cannot scroll the area itself (tty_redraw_region with
+    /// tty_large_region).
+    large_scrolls: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +69,24 @@ impl Grid {
             history_counters: (0, 0, 0),
             lines_dropped: 0,
             now: 0,
+            large_scrolls: 0,
+        }
+    }
+
+    /// The count of large region scrolls so far (see `large_scrolls`).
+    pub fn large_scrolls(&self) -> u32 {
+        self.large_scrolls
+    }
+
+    pub(crate) fn set_large_scrolls(&mut self, n: u32) {
+        self.large_scrolls = n;
+    }
+
+    /// A scroll of the region happened: counted when the region is large
+    /// (tty_large_region, orlower - orupper >= sy / 2).
+    pub fn note_region_scroll(&mut self) {
+        if self.scroll_bottom.saturating_sub(self.scroll_top) >= self.size.rows() / 2 {
+            self.large_scrolls = self.large_scrolls.wrapping_add(1);
         }
     }
 
@@ -1036,6 +1059,7 @@ impl Grid {
         if count == 0 {
             return;
         }
+        self.note_region_scroll();
         let bottom = self.lines_bottom();
         let between = &mut self.rows
             [usize::from(self.pos.row)..=usize::from(bottom)];
@@ -1051,6 +1075,9 @@ impl Grid {
     }
 
     pub fn delete_lines(&mut self, count: u16, blank: crate::attrs::Attrs) {
+        if count > 0 {
+            self.note_region_scroll();
+        }
         let bottom = self.lines_bottom();
         let between = &mut self.rows
             [usize::from(self.pos.row)..=usize::from(bottom)];
@@ -1270,6 +1297,9 @@ impl Grid {
         let lines = self.row_clamp_bottom(in_scroll_region);
         if in_scroll_region {
             self.scroll_up_blank(lines, on_row, blank);
+            if lines > 0 {
+                self.note_region_scroll();
+            }
             lines
         } else {
             0
@@ -1288,6 +1318,7 @@ impl Grid {
     pub fn reverse_index(&mut self, blank: crate::attrs::Attrs) {
         if self.pos.row == self.scroll_top {
             self.scroll_down(1, blank);
+            self.note_region_scroll();
         } else if self.pos.row > 0 {
             self.pos.row -= 1;
         }

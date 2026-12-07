@@ -2308,6 +2308,15 @@ impl Server {
         }
     }
 
+    /// server_redraw_window: the clients whose current window it is (not the other
+    /// sessions it is linked to, as mark_window_dirty does).
+    pub fn redraw_window(&mut self, wid: WinId) {
+        let shown: Vec<SessId> = self.links_of(wid).into_iter().filter(|(s, i)| self.sessions.get(s).is_some_and(|s| s.active == *i)).map(|(s, _)| s).collect();
+        for sid in shown {
+            self.mark_session_dirty(sid);
+        }
+    }
+
     /// Pane output to draw for the window's clients, without a redraw flag.
     pub fn mark_window_output(&mut self, wid: WinId) {
         for (sid, _) in self.links_of(wid) {
@@ -2837,7 +2846,8 @@ impl Server {
         p.parser.screen_mut().set_alternate_screen_allowed(alternate);
         p.parser.screen_mut().set_codepoint_widths(widths, variation_wide);
         p.parser.callbacks_mut().colours.update(colours);
-        let was_alternate = p.screen().alternate_screen();
+        let was_alternate = (p.screen().alternate_screen(), p.screen().alternate_switches());
+        let scrolls = p.screen().large_scrolls();
         p.parser.screen_mut().set_scroll_on_clear(scroll_on_clear);
         // capture-pane -I: rows entering the history record when
         p.parser.screen_mut().set_time(now_secs());
@@ -2909,17 +2919,34 @@ impl Server {
                 }
             }
         }
+        // screen_write_alternateon/off: each switch redraws (server_redraw_window_borders,
+        // or popup_redraw_cb), so a 1049h and 1049l in one read still do
+        let screen = self.panes[&id].screen();
+        let switched = was_alternate != (screen.alternate_screen(), screen.alternate_switches());
+        let scrolled = scrolls != screen.large_scrolls();
         let Some(wid) = self.window_of(id) else {
-            // popup pane
+            // popup pane: popup_job_update_cb parses the output with no redraw flag (titles,
+            // names and the path have no pane to go to); only a redraw the terminal cannot
+            // do itself sets CLIENT_REDRAWOVERLAY (popup.c:464-483, popup_redraw_cb): the
+            // alternate screen's, and a large region scrolled in a popup narrower than the
+            // terminal or on one with no csr (tty_cmd_scrollup and the others,
+            // tty_redraw_region)
             for c in self.clients.values_mut() {
-                if matches!(&c.overlay, Some(Overlay::Popup(pp)) if pp.pane == id) {
+                let Some(Overlay::Popup(pp)) = &c.overlay else { continue };
+                if pp.pane != id {
+                    continue;
+                }
+                let (x, _, w, _) = pp.inner();
+                let full_width = x == 0 && w >= c.size.0 && render::can_scroll(&c.term_caps);
+                if switched || (scrolled && !full_width) {
                     c.dirty = true;
+                } else {
+                    c.pane_dirty = true;
                 }
             }
             return;
         };
-        // screen_write_alternateon/off: server_redraw_window_borders
-        if was_alternate != self.panes[&id].screen().alternate_screen() {
+        if switched {
             redraw = true;
             if self.opt_window_str(Some(wid), "pane-scrollbars") == "on" {
                 self.apply_layout(wid);
@@ -3017,7 +3044,9 @@ impl Server {
                 continue;
             }
             alerted.push(sid);
-            // alerts_set_message: off rings, on shows a message instead, both does both
+            // alerts_set_message: off rings, on shows a message instead, both does both.
+            // Only the message redraws (status_message_set): a bell rung in the current
+            // window of an attached session sets no redraw flag (alerts.c:199-202, 313-316)
             let vis = self.opt_session(Some(sid), visual);
             let msg = if current { format!("{what} in current window") } else { format!("{what} in window {idx}") };
             let cids: Vec<ClientId> = self.clients.values().filter(|c| c.attached && c.session == Some(sid) && c.control == 0).map(|c| c.id).collect();
@@ -3032,7 +3061,6 @@ impl Server {
                     self.set_message(cid, &msg);
                 }
             }
-            self.mark_session_dirty(sid);
         }
     }
 
@@ -4460,16 +4488,22 @@ impl Server {
     /// sized for itself from the clients that show it. The session's own size is picked
     /// from its clients.
     pub fn update_session_size(&mut self, sid: SessId) {
-        self.recalculate_session_sizes(sid, false);
+        self.recalculate_session_sizes(sid, false, true);
+    }
+
+    /// recalculate_sizes as tmux has it: only a window that changes size is redrawn
+    /// (resize_window), so the session's clients are not marked for nothing.
+    pub fn recalculate_sizes(&mut self, sid: SessId) {
+        self.recalculate_session_sizes(sid, false, false);
     }
 
     /// recalculate_sizes_now(1) (refresh-client -C): windows no attached session shows
     /// are resized at once too.
     pub fn update_session_size_now(&mut self, sid: SessId) {
-        self.recalculate_session_sizes(sid, true);
+        self.recalculate_session_sizes(sid, true, true);
     }
 
-    fn recalculate_session_sizes(&mut self, sid: SessId, now: bool) {
+    fn recalculate_session_sizes(&mut self, sid: SessId, now: bool, mark: bool) {
         let clients = self.sizing_clients();
         let wids: Vec<WinId> = self.windows.keys().copied().collect();
         for wid in wids {
@@ -4488,11 +4522,15 @@ impl Server {
             "smallest" => own.iter().map(|c| c.1).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1))),
             _ => own.iter().max_by_key(|c| c.0).map(|c| c.1),
         };
+        let mut changed = false;
         if let (Some((c, r)), Some(s)) = (size, self.sessions.get_mut(&sid)) {
+            changed = (s.cols, s.rows) != (c, r.saturating_add(status));
             s.cols = c;
             s.rows = r.saturating_add(status);
         }
-        self.mark_session_dirty(sid);
+        if mark || changed {
+            self.mark_session_dirty(sid);
+        }
     }
 
     /// recalculate_size: a new size is applied at once with `now` or for a manual size,

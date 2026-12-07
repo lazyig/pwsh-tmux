@@ -137,6 +137,9 @@ pub struct Screen {
     /// saved_cx/saved_cy), as (row, col).
     alternate_saved: Option<(u16, u16)>,
     alternate_saved_attrs: crate::attrs::Attrs,
+    /// How many times the alternate screen was entered or left (each a
+    /// screen_write_alternateon/off that did something); kept by RIS.
+    alternate_switches: u32,
     /// Tab stops when changed by HTS/TBC; None means one every 8 columns.
     tabs: Option<Vec<bool>>,
     /// The OSC 8 link of new text, the one DECSC saved, and named links by
@@ -191,6 +194,7 @@ impl Screen {
 
             alternate_saved: None,
             alternate_saved_attrs: crate::attrs::Attrs::default(),
+            alternate_switches: 0,
             tabs: None, hyperlink: None, saved_hyperlink: None, hyperlinks: Default::default(), hyperlinks_sweep: 5000, empty_sgr: false,
         }
     }
@@ -198,6 +202,17 @@ impl Screen {
     /// Preserve cleared normal-screen rows in history, as tmux does.
     /// Pane policy for DEC alternate-screen modes.
     pub fn set_alternate_screen_allowed(&mut self, enabled: bool) { self.allow_alternate = enabled; }
+
+    /// A count of the alternate screen switches so far: one for each time it was
+    /// entered or left, so a caller sees a 1049h and 1049l that came together.
+    #[must_use]
+    pub fn alternate_switches(&self) -> u32 { self.alternate_switches }
+
+    /// A count of the scrolls of a region at least half the screen high, on either
+    /// screen (see `Grid::large_scrolls`): a caller drawing the screen somewhere the
+    /// terminal cannot scroll it redraws it for these.
+    #[must_use]
+    pub fn large_scrolls(&self) -> u32 { self.grid.large_scrolls().wrapping_add(self.alternate_grid.large_scrolls()) }
 
     /// Ends the run of printable characters being written (see `print_run`).
     #[inline]
@@ -1162,6 +1177,7 @@ impl Screen {
         self.alternate_grid.take_screen_state(&self.grid);
         self.alternate_grid.set_pos_abs(pos);
         self.set_mode(MODE_ALTERNATE_SCREEN);
+        self.alternate_switches = self.alternate_switches.wrapping_add(1);
     }
 
     /// screen_write_alternateoff: DECRST 47, 1047 and 1049 (`cursor`). With
@@ -1177,6 +1193,7 @@ impl Screen {
         }
         if self.mode(MODE_ALTERNATE_SCREEN) {
             self.grid.take_screen_state(&self.alternate_grid);
+            self.alternate_switches = self.alternate_switches.wrapping_add(1);
         }
         self.clear_mode(MODE_ALTERNATE_SCREEN);
         self.grid.set_pos_abs(pos);
@@ -1824,6 +1841,8 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
     pub fn ris(&mut self) {
         let scroll_on_clear = self.screen.scroll_on_clear;
         let allow_alternate = self.screen.allow_alternate;
+        let alternate_switches = self.screen.alternate_switches;
+        let large_scrolls = (self.screen.grid.large_scrolls(), self.screen.alternate_grid.large_scrolls());
         let widths = core::mem::take(&mut self.screen.widths);
         let variation_wide = self.screen.variation_wide;
         // screen_write_reset keeps the cursor shape (only the mode bits are reset)
@@ -1845,6 +1864,9 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         );
         self.screen.scroll_on_clear = scroll_on_clear;
         self.screen.allow_alternate = allow_alternate;
+        self.screen.alternate_switches = alternate_switches;
+        self.screen.grid.set_large_scrolls(large_scrolls.0);
+        self.screen.alternate_grid.set_large_scrolls(large_scrolls.1);
         self.screen.widths = widths;
         self.screen.variation_wide = variation_wide;
         self.screen.cursor_style = cursor_style;
@@ -2059,12 +2081,18 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         let blank = self.screen.attrs.blank();
         let on_row = Self::on_row(&self.screen, &mut self.callbacks);
         self.screen.grid_mut().scroll_up_blank(count, on_row, blank);
+        if count > 0 {
+            self.screen.grid_mut().note_region_scroll();
+        }
     }
 
     // CSI T
     pub fn sd(&mut self, count: u16) {
         let blank = self.screen.attrs.blank();
         self.screen.grid_mut().scroll_down(count, blank);
+        if count > 0 {
+            self.screen.grid_mut().note_region_scroll();
+        }
     }
 
     // CSI X
