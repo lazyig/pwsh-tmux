@@ -4365,7 +4365,7 @@ impl Server {
                         // colours, margins (DECSLRM), rectfill (DECFRA); the output is
                         // always VT100-like
                         let f = |name: &str, bit: u32| if c.features.has(name) { bit } else { 0 };
-                        let flags = f("256", 0x1) | f("margins", 0x4) | f("rectfill", 0x8) | f("RGB", 0x11) | 0x20;
+                        let flags = f("256", 0x1) | f("margins", 0x4) | f("rectfill", 0x8) | f("RGB", 0x10) | 0x20;
                         // tmux names a client by its tty
                         let tty = c.ident.as_ref().filter(|i| i.tty).and_then(|i| super::terminfo::tty_path(i.pid)).unwrap_or_else(|| c.name());
                         ctx.out.push_str(&format!("Terminal {n}: {term} for {tty}, flags=0x{flags:x}:\n"));

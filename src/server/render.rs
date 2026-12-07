@@ -589,12 +589,12 @@ fn fit_style(mut st: Style, f: &super::features::Features) -> Style {
     if !f.has("strikethrough") {
         st.attrs &= !STRIKE;
     }
-    // tty_attributes: underline styles and colour need Smulx and Setulc (usstyle), else a
-    // plain underline; overline needs Smol
-    if !f.has("usstyle") {
-        if st.attrs & crate::cells::ALL_UNDERLINE != 0 {
-            st.attrs = (st.attrs & !crate::cells::ALL_UNDERLINE) | UNDERLINE;
-        }
+    // tty_attributes: underline styles need Smulx, else a plain underline, and colour
+    // Setulc (both from usstyle); overline needs Smol
+    if !f.has("usstyle") && st.attrs & crate::cells::ALL_UNDERLINE != 0 {
+        st.attrs = (st.attrs & !crate::cells::ALL_UNDERLINE) | UNDERLINE;
+    }
+    if !f.has("Setulc") {
         st.us = Color::Default;
     } else if st.us != Color::Default {
         st.us = super::features::fit_color(st.us, f);

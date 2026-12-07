@@ -118,8 +118,13 @@ pub fn missing_required(term: &str, overrides: &[String], features: &Features) -
 /// The capabilities of `term` after tty_term_create: terminfo (what tty_term_read_list
 /// sends), terminal-overrides, the features' capabilities, terminal-overrides again.
 pub fn describe(term: &str, overrides: &[String], features: &Features) -> Vec<Value> {
+    describe_with(terminfo(term), term, overrides, features)
+}
+
+/// describe from the given terminfo capabilities.
+pub(super) fn describe_with(info: Vec<(String, Value)>, term: &str, overrides: &[String], features: &Features) -> Vec<Value> {
     let mut codes = vec![Value::Missing; CODES.len()];
-    for (name, value) in terminfo(term) {
+    for (name, value) in info {
         if let Some(i) = CODES.iter().position(|c| c.0 == name) {
             codes[i] = match (CODES[i].1, value) {
                 (S, Value::Str(s)) => Value::Str(strip_padding(&s)),
@@ -137,7 +142,7 @@ pub fn describe(term: &str, overrides: &[String], features: &Features) -> Vec<Va
         }
     };
     apply_overrides(&mut codes);
-    for f in KNOWN.iter().filter(|f| features.0.contains(**f)) {
+    for f in KNOWN.iter().filter(|f| features.listed(f)) {
         let caps: Vec<String> = feature_capabilities(f).iter().map(|c| override_tokens(c).concat()).collect();
         apply(&mut codes, &caps, *f == "cstyle");
     }
@@ -265,11 +270,21 @@ pub fn infocmp() -> &'static str {
     "infocmp"
 }
 
-/// A terminfo entry's capabilities (infocmp -1 -x), cached per terminal name.
+/// The position of a capability in CODES.
+pub(super) fn code(name: &str) -> Option<usize> {
+    CODES.iter().position(|c| c.0 == name)
+}
+
+/// A terminfo entry's capabilities (infocmp -1 -x), cached per terminal name; empty when
+/// the database has no entry for it.
 #[cfg(unix)]
-fn terminfo(term: &str) -> Vec<(String, Value)> {
+pub(super) fn terminfo(term: &str) -> Vec<(String, Value)> {
     use std::collections::BTreeMap;
     use std::sync::{Mutex, OnceLock};
+    #[cfg(test)]
+    if let Some(text) = test_entry(term) {
+        return parse_infocmp(&text);
+    }
     static CACHE: OnceLock<Mutex<BTreeMap<String, Vec<(String, Value)>>>> = OnceLock::new();
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
     if let Some(caps) = cache.get(term) {
@@ -291,12 +306,58 @@ fn terminfo(term: &str) -> Vec<(String, Value)> {
 
 /// Windows consoles have no terminfo database: only features and overrides apply.
 #[cfg(windows)]
-fn terminfo(_: &str) -> Vec<(String, Value)> {
+pub(super) fn terminfo(_term: &str) -> Vec<(String, Value)> {
+    #[cfg(test)]
+    if let Some(text) = test_entry(_term) {
+        return parse_infocmp(&text);
+    }
     Vec::new()
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_ENTRIES: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests: terminfo entries (`infocmp -1 -x` text, empty for no entry) that this thread
+/// reads in place of the database, so a test does not depend on the terminfo installed;
+/// they go when the guard is dropped.
+#[cfg(test)]
+pub(super) struct TestEntries;
+
+#[cfg(test)]
+impl TestEntries {
+    /// Each `(term, capabilities)`: the capabilities as infocmp prints them (`kmous=\\E[M`),
+    /// none for a terminal the database does not have.
+    pub(super) fn new(entries: &[(&str, &[&str])]) -> TestEntries {
+        TEST_ENTRIES.with(|t| {
+            let mut t = t.borrow_mut();
+            for (term, caps) in entries {
+                let text = if caps.is_empty() { String::new() } else {
+                    caps.iter().fold(format!("{term}|test entry,\n"), |text, cap| text + "\t" + cap + ",\n")
+                };
+                t.retain(|(n, _)| n != term);
+                t.push((term.to_string(), text));
+            }
+        });
+        TestEntries
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestEntries {
+    fn drop(&mut self) {
+        TEST_ENTRIES.with(|t| t.borrow_mut().clear());
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_entry(term: &str) -> Option<String> {
+    TEST_ENTRIES.with(|t| t.borrow().iter().find(|(n, _)| n == term).map(|(_, text)| text.clone()))
+}
+
 /// The capability lines of `infocmp -1` output (each indented, ending in ",").
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(all(windows, not(test)), allow(dead_code))]
 fn parse_infocmp(text: &str) -> Vec<(String, Value)> {
     let mut caps = Vec::new();
     for line in text.lines().filter(|l| l.starts_with([' ', '\t'])) {
@@ -323,7 +384,7 @@ fn parse_infocmp(text: &str) -> Vec<(String, Value)> {
 }
 
 /// terminfo(5) string escapes as infocmp prints them.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(all(windows, not(test)), allow(dead_code))]
 fn decode_terminfo(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars().peekable();
