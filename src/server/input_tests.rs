@@ -600,6 +600,12 @@ fn control_strings_end_and_dispatch_as_tmux_does() {
     let pane = f.pane;
     f.panes.get_mut(&pane).unwrap().options.set("allow-set-title", "off".into());
     feed(&mut f, b"\x1b_other\x1b\\\x1b]2;other\x07"); assert_eq!(title(&f), "apctitle");
+    // CSI 22/23 t push and pop the title whatever allow-set-title is (input.c:2187-2212)
+    f.panes.get_mut(&pane).unwrap().options.set("allow-set-title", "on".into());
+    feed(&mut f, b"\x1b]2;AAA\x07\x1b[22;0t\x1b]2;BBB\x07"); assert_eq!(title(&f), "BBB");
+    f.panes.get_mut(&pane).unwrap().options.set("allow-set-title", "off".into());
+    feed(&mut f, b"\x1b[22;2t\x1b]2;CCC\x07\x1b[23;2t"); assert_eq!(title(&f), "BBB");
+    feed(&mut f, b"\x1b[23;0t"); assert_eq!(title(&f), "AAA");
     // a DCS keeps CAN once its data started; only ESC \ ends it, and ESC x keeps x
     feed(&mut f, b"\x1bcA\x1bPzz\x18B|"); assert_eq!(row0(&f), "A");
     feed(&mut f, b"\x1b\\C"); assert_eq!(row0(&f), "AC");

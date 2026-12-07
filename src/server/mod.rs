@@ -541,6 +541,8 @@ impl vt100::Callbacks for PaneCb {
                                     }
                                     self.title_stack.push_back(self.current_title.clone());
                                 }
+                                // screen_pop_title, whatever allow-set-title is
+                                // (input.c:2198-2211)
                                 Some(0 | 2) => {
                                     if let Some(title) = self.title_stack.pop_back() {
                                         self.current_title = title;
@@ -2829,7 +2831,9 @@ impl Server {
         }
         p.send(replies);
         let clip_set = self.pane_input_requests(id, queries, sets, passthrough);
-        if let Some(t) = title.filter(|_| options::is_on(self.opt_pane_str(id, "allow-set-title"))) {
+        // allow-set-title already kept OSC and APC titles out (suppress_title); CSI 23 t
+        // pops the title whatever it is (input.c:2198-2211)
+        if let Some(t) = title {
             self.panes.get_mut(&id).unwrap().title = t;
         }
         // allow-rename covers only ESC k (input_exit_rename); an empty name goes back to
