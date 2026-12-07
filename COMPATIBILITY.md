@@ -459,6 +459,13 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
   terminfo database does not know is accepted on every platform, where tmux 3.8 refuses it
   with "missing or unsuitable terminal". A terminal terminfo does know is refused without
   `clear` or `cup`; Windows console clients have no terminfo, so this happens on Unix only.
+  With terminfo, what is drawn follows the capabilities as in tmux (mouse with `kmous`,
+  strikethrough with `smxx`, bracketed paste with `Enbp`, RGB colour with `setrgbf` and
+  `setrgbb`, after `terminal-features` and `terminal-overrides`). Without it the TERM name
+  stands in: every TERM but `dumb`, `linux` and `vt1xx` gets mouse and strikethrough, a
+  Windows console (no TERM) gets a list of modern VT features, and a removal in `-T`
+  (`-T mouse@`) turns these off for the client, where tmux's `-T` removes only from its
+  own list.
 - **Tests.** The `grid_metadata` tests run on Unix only, because their panes run `printf`.
 - **Server shutdown on Windows.** On Unix the server unlinks its socket before the last
   reply, so a new client starts a fresh server. On Windows a client connecting to a named

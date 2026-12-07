@@ -92,7 +92,7 @@ fn input_option_paste_guessing_and_partial_end_delay() {
     f.handle_input(1, b"abx");
     assert_eq!(f.opts_session.get("@bound"), Some("yes")); // bpaste disables guessing
     f.opts_session.unset("@bound");
-    f.clients.get_mut(&1).unwrap().features.0.remove("bpaste");
+    f.clients.get_mut(&1).unwrap().features.remove("bpaste");
     f.handle_input(1, b"abx");
     assert!(f.opts_session.get("@bound").is_none());
     f.opts_session.set("assume-paste-time", "0".into());
@@ -205,7 +205,7 @@ fn input_option_cursor_styles_prompt_keypad_and_focus_following() {
 #[test]
 fn input_option_clipboard_request_buffer_and_off() {
     let mut f = fixture(); let pane = f.pane; let generation = f.panes[&pane].generation;
-    f.clients.get_mut(&1).unwrap().features.0.insert("clipboard".into());
+    f.clients.get_mut(&1).unwrap().features.add("clipboard");
     f.opts_server.set("set-clipboard", "on".into());
     f.add_buffer(None, b"stored".to_vec(), false);
     f.pane_data(pane, generation, b"\x1b]52;c;?\x07");
@@ -402,7 +402,8 @@ fn input_remain_on_exit_key_closes_before_bindings() {
 #[test]
 fn input_terminal_features_parse_like_tty_parse_features() {
     let f = features::compute("xterm-256color", "", &["xterm*:@mouse:bogus:sync".into()], "");
-    assert!(f.has("mouse") && !f.has("bogus") && !f.has("sync"));
+    // "@mouse" is not a feature, so it ends the list
+    assert!(f.list().is_empty() && !f.has("bogus") && !f.has("sync"));
     let f = features::compute("xterm-256color", "", &["xterm*:title@".into(), "xterm*:title".into()], "");
     assert!(!f.has("title"));
     // RGB alone is not the 256 feature, and terminfo colors#256 is not either (tty_get_features)
@@ -433,9 +434,9 @@ fn input_client_utf8_comes_from_the_client_and_draws_underscores() {
     let out = String::from_utf8_lossy(&frames(&f, S_OUTPUT)).into_owned();
     assert!(out.contains("a_b__c"), "{out:?}");
     // the utf8 feature turns UTF-8 on; utf8@ never turns it off
-    f.clients.get_mut(&1).unwrap().features.0.insert("utf8".into());
+    f.clients.get_mut(&1).unwrap().features.add("utf8");
     assert_eq!(f.expand(Default::default(), Some(1), "#{client_utf8}"), "1");
-    f.clients.get_mut(&1).unwrap().features.0.remove("utf8");
+    f.clients.get_mut(&1).unwrap().features.remove("utf8");
     f.clients.get_mut(&1).unwrap().ident.as_mut().unwrap().utf8 = true;
     f.clients.get_mut(&1).unwrap().prev = None; f.output.try_iter().for_each(drop); f.render(1);
     assert!(String::from_utf8_lossy(&frames(&f, S_OUTPUT)).contains("a\u{e9}b\u{4e2d}c"));
@@ -444,7 +445,7 @@ fn input_client_utf8_comes_from_the_client_and_draws_underscores() {
 #[test]
 fn input_osc_52_buffer_replies_sets_and_selection_writes() {
     let mut f = fixture(); let pane = f.pane; let generation = f.panes[&pane].generation;
-    f.clients.get_mut(&1).unwrap().features.0.insert("clipboard".into());
+    f.clients.get_mut(&1).unwrap().features.add("clipboard");
     f.opts_server.set("set-clipboard", "on".into());
     f.opts_server.set("get-clipboard", "buffer".into());
     run(&mut f, &["set-buffer", "-b", "named", "namedval"]);
@@ -971,7 +972,7 @@ fn attach_asks_for_synchronized_output() {
     assert!(f.clients[&1].features.has("sync"));
     assert!(f.pane_input.try_recv().is_err()); // the reply is not typed into the pane
     // tty_keys_sync: only the first reply is read (TTY_HAVESYNC)
-    f.clients.get_mut(&1).unwrap().features.0.remove("sync");
+    f.clients.get_mut(&1).unwrap().features.remove("sync");
     f.handle_input(1, b"\x1b[?2026;2$y");
     assert!(!f.clients[&1].features.has("sync"));
 }
@@ -985,7 +986,7 @@ fn attach_asks_for_primary_device_attributes() {
     f.clients.get_mut(&1).unwrap().attached = false;
     f.clients.get_mut(&1).unwrap().terminal.vt100 = true;
     for feat in ["margins", "rectfill", "sixel"] {
-        f.clients.get_mut(&1).unwrap().features.0.remove(feat);
+        f.clients.get_mut(&1).unwrap().features.remove(feat);
     }
     f.output.try_iter().for_each(drop); f.attach_client(1, sid);
     let out = frames(&f, S_OUTPUT);
@@ -1006,7 +1007,7 @@ fn readonly_clients_read_terminal_replies() {
     f.clients.get_mut(&1).unwrap().terminal.vt100 = true;
     f.attach_client(1, sid);
     f.clients.get_mut(&1).unwrap().readonly = true;
-    f.clients.get_mut(&1).unwrap().features.0.remove("sync");
+    f.clients.get_mut(&1).unwrap().features.remove("sync");
     f.handle_input(1, b"\x1b[?2026;1$y");
     assert!(f.clients[&1].features.has("sync"));
 }
@@ -1014,7 +1015,7 @@ fn readonly_clients_read_terminal_replies() {
 #[test]
 fn pasted_input_never_reaches_a_pane_in_a_mode() {
     let mut f = fixture(); let pane = f.pane;
-    f.clients.get_mut(&1).unwrap().features.0.remove("bpaste");
+    f.clients.get_mut(&1).unwrap().features.remove("bpaste");
     f.opts_session.set("assume-paste-time", "1000".into());
     run(&mut f, &["copy-mode"]);
     f.pane_input.try_iter().for_each(drop);
@@ -1095,7 +1096,7 @@ fn clipboard_request_goes_to_the_most_recent_usable_client() {
     c2.features = features::compute("xterm-256color", "", &[], "clipboard");
     f.clients.insert(2, c2);
     f.attach_client(2, sid);
-    f.clients.get_mut(&1).unwrap().features.0.insert("clipboard".into());
+    f.clients.get_mut(&1).unwrap().features.add("clipboard");
     f.clients.get_mut(&1).unwrap().activity = 1;
     f.clients.get_mut(&2).unwrap().activity = now_secs();
     f.output.try_iter().for_each(drop); out2.try_iter().for_each(drop);
@@ -1638,7 +1639,7 @@ fn a_reply_after_one_that_settled_its_request_is_still_read() {
     // the DA1 reply coming after the others (out of order): once they settled DA1 an
     // Escape does not wait, but a DA1 reply in two reads still waits 500ms and is read
     let mut f = attach_vt100();
-    f.clients.get_mut(&1).unwrap().features.0.remove("margins");
+    f.clients.get_mut(&1).unwrap().features.remove("margins");
     f.handle_input(1, b"\x1b[>0;10;1c\x1b[?2026;2$y\x1b]10;rgb:cccc/cccc/cccc\x1b\\\x1b]11;rgb:0c0c/0c0c/0c0c\x1b\\");
     assert!(escape_delay(&mut f) <= Duration::from_millis(100));
     f.handle_input(1, b"\x1b[?64;2");
@@ -1670,7 +1671,7 @@ fn a_late_reply_split_after_two_bytes_or_after_an_escape_is_still_read() {
     // it holds back as a possible Meta prefix (ESC ESC [): both are read as replies
     for (first, typed) in [(&b"\x1b["[..], false), (b"\x1b", true)] {
         let mut f = attach_vt100();
-        f.clients.get_mut(&1).unwrap().features.0.remove("margins");
+        f.clients.get_mut(&1).unwrap().features.remove("margins");
         f.handle_input(1, b"\x1b[>0;10;1c\x1bP>|XTerm(400)\x1b\\\x1b[?2026;2$y\x1b]10;rgb:cccc/cccc/cccc\x1b\\\x1b]11;rgb:0c0c/0c0c/0c0c\x1b\\");
         f.handle_input(1, first);
         if typed {

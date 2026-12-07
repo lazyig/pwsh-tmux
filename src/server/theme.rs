@@ -530,10 +530,11 @@ impl PaneColours {
     }
 }
 
-/// tty_update_features: the new features' capabilities, then terminal-overrides again.
+/// tty_update_features: the new features' capabilities, then terminal-overrides again (not
+/// the VT100-like features, which tty_term_create alone adds).
 fn features_changed(c: &mut Client, overrides: Vec<String>) {
     if let Some(term) = c.ident.as_ref().map(|i| i.term.clone()) {
-        c.term_caps = features::overrides(&term, &overrides, &mut c.features);
+        c.term_caps = features::update(&term, &overrides, &mut c.features);
     }
     c.term_overrides = Some(overrides);
     c.prev = None;
@@ -575,7 +576,7 @@ impl Server {
             // tty_keys_sync: the DECRPM reply to DECRQM 2026
             if let Some(status) = raw.strip_prefix(b"\x1b[?2026;").and_then(|r| r.strip_suffix(b"$y")).filter(|r| r.len() == 1 && (b'0'..=b'4').contains(&r[0])) {
                 if c.terminal.waiting(HAVE_SYNC) {
-                    if matches!(status[0], b'1'..=b'3') && !c.features.has("sync") {
+                    if matches!(status[0], b'1'..=b'3') && !c.features.listed("sync") {
                         c.features.parse("sync", &[',']);
                         features_changed(c, overrides);
                     }
@@ -901,22 +902,22 @@ mod tests {
     #[test]
     fn device_report_features_replace_terminfo_capabilities() {
         let term = "rxvt-unicode-256color";
-        // not VT100-like here, so no title until the reply
+        let _t = super::super::terminfo::TestEntries::new(&[(term, &["clear=\\E[H\\E[2J", "cup=\\E[%i%p1%d;%p2%dH", "kmous=\\E[M", "tsl=\\E]2;", "fsl=^G"])]);
+        // not VT100-like here, so no title feature until the reply
         let overrides = vec!["rxvt*:XT@:clear=\\EH\\EJ".to_string()];
         let mut features = features::compute(term, "", &[], "");
         let caps = features::overrides(term, &overrides, &mut features);
-        if caps.get("tsl").is_none_or(|v| v != "\x1b]2;") {
-            return; // no terminfo entry here
-        }
-        assert!(!features.has("title"));
+        assert_eq!(caps.get("tsl").map(String::as_str), Some("\x1b]2;"));
+        assert!(!features.listed("title") && !features.listed("focus"));
         let mut srv = server();
-        srv.opts_server.set("terminal-overrides[0]", overrides[0].clone().into());
+        // VT100-like now, but tty_update_features does not ask again (only tty_term_create)
+        srv.opts_server.set("terminal-overrides[0]", "".into());
         let c = srv.clients.get_mut(&1).unwrap();
         c.ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: term.into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true, attach_clear: true });
         (c.features, c.term_caps) = (features, caps);
         srv.handle_input(1, b"\x1b[>85;95;0c");
         let c = &srv.clients[&1];
-        assert!(c.features.has("title"));
+        assert_eq!(c.features.list(), "256,bpaste,ccolour,cstyle,ignorefkeys,mouse,title");
         assert_eq!(c.term_caps.get("tsl").map(String::as_str), Some("\x1b]0;"));
     }
 
@@ -950,8 +951,20 @@ mod tests {
     }
     #[test]
     fn queries_obey_overrides_and_resize_request_limit() {
-        assert!(!vt100_like("dumb", &[]));
+        // terminfo XT, or a clear that starts with CSI, after terminal-overrides
+        let cup = "cup=\\E[%i%p1%d;%p2%dH";
+        let t = super::super::terminfo::TestEntries::new(&[("xterm", &["XT", "clear=\\E[H\\E[2J", cup]), ("linux", &["clear=\\E[H\\E[J", cup]), ("vt52", &["clear=\\EH\\EJ", cup])]);
+        assert!(vt100_like("xterm", &[]) && vt100_like("linux", &[]) && !vt100_like("vt52", &[]));
+        assert!(vt100_like("xterm", &["xterm*:clear@".into()]) && vt100_like("xterm", &["xterm*:XT@".into()]));
         assert!(!vt100_like("xterm", &["xterm*:XT@:clear@".into()]));
+        assert!(vt100_like("vt52", &["vt52:XT".into()]) && vt100_like("vt52", &["vt52:clear=\\E[H".into()]));
+        assert!(!vt100_like("linux", &["linux:clear=\\EH".into()]));
+        drop(t);
+        // without terminfo, the name: XT for xterm-like names, clear for all but dumb
+        let _t = super::super::terminfo::TestEntries::new(&[("dumb", &[]), ("xterm", &[]), ("linux", &[]), ("vt52", &[])]);
+        assert!(!vt100_like("dumb", &[]) && vt100_like("linux", &[]) && vt100_like("vt52", &[]));
+        assert!(!vt100_like("xterm", &["xterm*:XT@:clear@".into()]));
+        assert!(!vt100_like("linux", &["linux:clear=\\EH".into()]));
         assert!(vt100_like("dumb", &["dumb:XT".into()]));
         assert!(vt100_like("xterm", &["xterm:XT@:clear=\\E[H".into()]));
         let mut t = Terminal { vt100: false, ..Default::default() };

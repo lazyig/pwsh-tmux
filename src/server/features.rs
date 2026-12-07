@@ -1,7 +1,7 @@
 //! Terminal features of a client's outer terminal (tmux `terminal-features` / `-T`):
 //! what the renderer may send it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// A client's terminal capabilities: terminfo's with terminal-overrides applied
@@ -34,31 +34,48 @@ pub const KNOWN: &[&str] = &[
     "overline", "progressbar", "rectfill", "RGB", "sixel", "strikethrough", "sync", "title", "usstyle", "utf8",
 ];
 
-/// Enabled features and the ones removed with `feature@` (term_features / term_nofeatures),
-/// then what tmux reads from capabilities rather than features: features the terminal has
-/// the capabilities for (terminfo kmous and smxx, a terminal-overrides value) and those a
-/// terminal-overrides entry removed the capabilities of. Only the first is listed.
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
-pub struct Features(pub BTreeSet<String>, pub BTreeSet<String>, BTreeSet<&'static str>, BTreeSet<&'static str>);
+/// A bit for each of KNOWN, then the terminfo colors stand-ins (not features, never
+/// listed) and Setulc (underline colour, which the usstyle feature also gives).
+const fn bit(f: &str) -> u32 {
+    1 << match f.as_bytes() {
+        b"256" => 0, b"appesc" => 1, b"bpaste" => 2, b"ccolour" => 3, b"clipboard" => 4, b"hyperlinks" => 5,
+        b"cstyle" => 6, b"extkeys" => 7, b"focus" => 8, b"ignorefkeys" => 9, b"margins" => 10, b"mouse" => 11,
+        b"osc7" => 12, b"overline" => 13, b"progressbar" => 14, b"rectfill" => 15, b"RGB" => 16, b"sixel" => 17,
+        b"strikethrough" => 18, b"sync" => 19, b"title" => 20, b"usstyle" => 21, b"utf8" => 22,
+        b"t256" => 23, b"16" => 24, b"mono" => 25, b"Setulc" => 26,
+        _ => return 0,
+    }
+}
+
+const COLOURS: u32 = bit("t256") | bit("16") | bit("mono");
+
+/// A client's terminal features: those enabled and those removed with `feature@`
+/// (term_features and term_nofeatures), and what the terminal can do with the
+/// capabilities it ends up with (`on`, what has() answers).
+///
+/// tmux decides most things from capabilities, not features: a feature adds its
+/// capabilities (tty_apply_features) and terminal-overrides can add or remove any one of
+/// them, so Tc@ with the RGB feature still leaves setrgbf and RGB colours. settle works
+/// `on` out from the capabilities after tty_term_create; until then a listed feature is on.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Features {
+    listed: u32,
+    removed: u32,
+    on: u32,
+}
 
 impl Features {
+    /// What the terminal can do: a feature's capabilities are there (or, for 256, utf8,
+    /// ignorefkeys and sixel, the feature is listed), or a colors stand-in. Runs for every
+    /// style drawn, so a bit test.
+    #[inline]
     pub fn has(&self, f: &str) -> bool {
-        // RGB implies 256 colours (TERM_256COLOURS) without listing the 256 feature
-        (self.0.contains(f) || self.2.contains(f) || (f == "256" && self.has("RGB"))) && !self.3.contains(f)
+        self.on & bit(f) != 0
     }
 
-    /// A feature the terminal's capabilities give without listing it, unless `feature@` removed it.
-    fn assume(&mut self, f: &'static str) {
-        if !self.1.contains(f) {
-            self.2.insert(f);
-            self.3.remove(f);
-        }
-    }
-
-    /// A feature whose capabilities an override removed: off, but still listed (tty_term_apply).
-    fn mask(&mut self, f: &'static str) {
-        self.2.remove(f);
-        self.3.insert(f);
+    /// Whether `feature` is in the list (term_features, client_termfeatures).
+    pub fn listed(&self, f: &str) -> bool {
+        self.listed & bit(f) != 0
     }
 
     pub(super) fn add(&mut self, list: &str) {
@@ -67,7 +84,7 @@ impl Features {
 
     /// The terminfo colors stand-ins ("t256", "16", "mono"): not features, so never listed.
     fn set_colours(&mut self, cap: &str) {
-        self.0.insert(cap.to_string());
+        self.on |= bit(cap);
     }
 
     /// tty_parse_features: a trailing `@` removes a feature and keeps later lists from adding it
@@ -84,14 +101,70 @@ impl Features {
             // pwsh-tmux aliases for RGB and 256
             let name = match name { "Tc" | "24bit" | "truecolor" => "RGB", "256color" => "256", other => other };
             let Some(known) = KNOWN.iter().find(|k| k.eq_ignore_ascii_case(name)) else { break };
+            let b = bit(known);
+            // what the feature's capabilities give, until settle
+            let gives = if b == bit("usstyle") { b | bit("Setulc") } else { b };
             if remove {
-                self.0.remove(*known);
-                self.2.remove(*known);
-                if track { self.1.insert(known.to_string()); }
-            } else if !self.1.contains(*known) {
-                self.0.insert(known.to_string());
+                self.listed &= !b;
+                self.on &= !gives;
+                if track { self.removed |= b; }
+            } else if self.removed & b == 0 {
+                self.listed |= b;
+                self.on |= gives;
+            }
+            // TERM_256COLOURS comes with the 256 and RGB features
+            self.on = (self.on & !bit("256")) | if self.listed & (bit("256") | bit("RGB")) != 0 { bit("256") } else { 0 };
+        }
+    }
+
+    /// Tests: a feature out of the list, as if it had never been added.
+    #[cfg(test)]
+    pub fn remove(&mut self, f: &str) {
+        self.listed &= !bit(f);
+        self.on &= !bit(f);
+    }
+
+    /// tty_term_create and tty_update_features: what the terminal can do with the
+    /// capabilities it has once terminfo, terminal-overrides and the listed features are
+    /// applied (tty_term_has where tmux writes or tests a capability).
+    fn settle(&mut self, term: &str, table: &[String]) {
+        use super::terminfo::{code, describe_with, terminfo, Value};
+        let mut info = terminfo(term);
+        // no terminfo (Windows, or a TERM the database lacks): kmous and smxx for any TERM
+        // but dumb, linux and vt1xx, unless terminal-features or -T removed mouse or
+        // strikethrough
+        if info.is_empty() && !term.is_empty() && term != "dumb" && term != "linux" && !term.starts_with("vt1") {
+            for (name, value, f) in [("kmous", "\x1b[M", "mouse"), ("smxx", "\x1b[9m", "strikethrough")] {
+                if self.removed & bit(f) == 0 {
+                    info.push((name.into(), Value::Str(value.into())));
+                }
             }
         }
+        let codes = describe_with(info, term, table, self);
+        let has = |name: &str| code(name).is_some_and(|i| codes[i] != Value::Missing);
+        let mut on = (self.on & COLOURS) | (self.listed & (bit("ignorefkeys") | bit("sixel") | bit("utf8")));
+        if self.listed & (bit("256") | bit("RGB")) != 0 {
+            on |= bit("256");
+        }
+        for (f, present) in [
+            // tty_start_tty, tty_update_features, tty_update_mode
+            ("appesc", has("Enesc")), ("bpaste", has("Enbp")), ("extkeys", has("Eneks")), ("focus", has("Enfcs")),
+            ("mouse", has("kmous")),
+            // tty_force_cursor_colour, tty_update_cursor
+            ("ccolour", has("Cs") || has("Cr")), ("cstyle", has("Ss") || has("Se")),
+            // tty_set_selection, tty_hyperlink, tty_set_title, tty_set_path, tty_sync_start
+            ("clipboard", has("Ms")), ("hyperlinks", has("Hls")), ("title", has("tsl") && has("fsl")),
+            ("osc7", has("Swd") && has("fsl")), ("sync", has("Sync")), ("progressbar", has("Spb")),
+            // tty_attributes, tty_colours_us
+            ("overline", has("Smol")), ("strikethrough", has("smxx")), ("usstyle", has("Smulx")), ("Setulc", has("Setulc")),
+            // tty_term_apply_overrides: TERM_RGBCOLOURS, TERM_DECSLRM, TERM_DECFRA
+            ("RGB", has("setrgbf") && has("setrgbb")), ("margins", has("Cmg") && has("Clmg")), ("rectfill", has("Rect")),
+        ] {
+            if present {
+                on |= bit(f);
+            }
+        }
+        self.on = on;
     }
 
     /// tty_keys_device_attributes2 / tty_keys_extended_device_attributes.
@@ -115,18 +188,19 @@ impl Features {
     /// client_colours (format_cb_client_colours): only the RGB and 256 features count as
     /// more than 16 colours; otherwise terminfo colors, which is capped at 16.
     pub fn colours(&self) -> u32 {
-        if self.has("RGB") { 16777216 } else if self.has("256") { 256 }
-        else if self.has("16") || self.has("t256") { 16 } else if self.has("mono") { 2 } else { 8 }
+        let on = |f: &str| self.on & bit(f) != 0;
+        if on("RGB") { 16777216 } else if on("256") { 256 }
+        else if on("16") || on("t256") { 16 } else if on("mono") { 2 } else { 8 }
     }
 
-    /// Whether 256-colour cells can be drawn: the 256 feature or terminfo colors#256
+    /// Whether 256-colour cells can be drawn: TERM_256COLOURS or terminfo colors#256
     /// (tty_check_fg/tty_check_bg).
     pub fn render_256(&self) -> bool {
-        self.has("256") || self.has("t256")
+        self.on & (bit("256") | bit("t256")) != 0
     }
 
     pub fn list(&self) -> String {
-        KNOWN.iter().filter(|f| self.0.contains(**f)).copied().collect::<Vec<_>>().join(",")
+        KNOWN.iter().filter(|f| self.listed(f)).copied().collect::<Vec<_>>().join(",")
     }
 }
 
@@ -172,9 +246,13 @@ pub fn compute(term: &str, colorterm: &str, table: &[String], extra: &str) -> Fe
 
 pub fn compute_named(term: &str, program: &str, colorterm: &str, table: &[String], extra: &str) -> Features {
     // tmux order: -T, terminal-features, COLORTERM, then what the terminal is known to support;
-    // a `feature@` removal keeps the later additions out.
+    // a `feature@` removal keeps the later additions out. A removal in -T does not (tmux.c
+    // parses it with no disabled set), except without terminfo (a Windows console, which has
+    // no TERM, or a TERM the database lacks), where the features below and the kmous and
+    // smxx stand-ins (Features::settle) come from pwsh-tmux and -T is the one way to turn
+    // them off for a client.
     let mut f = Features::default();
-    f.parse_tracking(extra, &[':', ','], false);
+    f.parse_tracking(extra, &[':', ','], super::terminfo::terminfo(term).is_empty());
     for entry in table {
         // the pattern is read like an override (`::` is a colon), the features split at `:`
         let pat = override_tokens(entry).swap_remove(0);
@@ -196,12 +274,8 @@ pub fn compute_named(term: &str, program: &str, colorterm: &str, table: &[String
         // Windows console / Windows Terminal: a modern VT implementation
         f.add("RGB,mouse,bpaste,title,ccolour,cstyle,focus,clipboard,strikethrough,sync,usstyle,overline,hyperlinks");
     } else if term != "dumb" {
-        // stand-ins for terminfo kmous and smxx, which tmux uses without listing the features
-        // (bpaste, focus and title come with a VT100-like terminal: overrides)
-        if term != "linux" && !term.starts_with("vt1") {
-            f.assume("mouse");
-            f.assume("strikethrough");
-        }
+        // (mouse and strikethrough come from kmous and smxx, bpaste, focus and title with a
+        // VT100-like terminal: overrides)
         if term.contains("256col") || term.contains("direct") || term.starts_with("tmux") || term.starts_with("alacritty") || term.starts_with("xterm-kitty") || term.starts_with("foot") || term.starts_with("wezterm") || term.starts_with("xterm-ghostty") {
             f.set_colours("t256");
         }
@@ -315,12 +389,28 @@ pub fn fit_color(c: vt100::Color, f: &Features) -> vt100::Color {
 mod tests {
     use super::*;
 
+    use super::super::terminfo::TestEntries;
+
+    /// Entries like the terminfo database's (only what these tests read).
+    const CUP: &str = "cup=\\E[%i%p1%d;%p2%dH";
+    const XTERM: &[&str] = &["XT", "clear=\\E[H\\E[2J", CUP, "colors#0x100", "kmous=\\E[<", "smxx=\\E[9m", "Ss=\\E[%p1%d q", "Se=\\E[2 q",
+        "Cs=\\E]12;%p1%s\\007", "Cr=\\E]112\\007", "Ms=\\E]52;%p1%s;%p2%s\\007"];
+    const LINUX: &[&str] = &["clear=\\E[H\\E[J", CUP, "colors#8", "kmous=\\E[M"];
+    const SCREEN: &[&str] = &["clear=\\E[H\\E[J", CUP, "colors#8", "kmous=\\E[M"];
+    const RXVT: &[&str] = &["clear=\\E[H\\E[2J", CUP, "colors#0x100", "kmous=\\E[M", "tsl=\\E]2;", "fsl=^G"];
+    const VT52: &[&str] = &["clear=\\EH\\EJ", "cup=\\EY%p1%' '%+%c%p2%' '%+%c"];
+
+    fn entries() -> TestEntries {
+        TestEntries::new(&[("xterm-256color", XTERM), ("tmux-256color", XTERM), ("linux", LINUX), ("screen", SCREEN),
+            ("rxvt-unicode-256color", RXVT), ("vt52", VT52), ("dumb", &[])])
+    }
+
     #[test]
     fn computes_features() {
         let table = vec!["xterm*:clipboard:ccolour:cstyle:focus:title".to_string(), "screen*:title".to_string()];
         let x = compute("xterm-256color", "", &table, "");
         // terminfo colors#256 draws 256 colours but is not the 256 feature
-        assert!(x.render_256() && !x.has("256") && x.has("clipboard") && x.has("mouse") && !x.has("RGB"));
+        assert!(x.render_256() && !x.has("256") && x.has("clipboard") && !x.has("RGB"));
         assert_eq!((x.colours(), x.list().contains("256")), (16, false));
         assert_eq!(compute("xterm-256color", "rxvt-256color", &table, "").colours(), 256);
         assert_eq!(compute("xterm", "TrueColor", &table, "").colours(), 16777216);
@@ -330,12 +420,17 @@ mod tests {
             assert_eq!(compute(term, "", &table, "").colours(), n, "{term}");
         }
         assert!(compute("xterm-256color", "truecolor", &table, "").has("RGB"));
-        let l = compute("linux", "", &table, "");
-        assert!(!l.has("256") && !l.has("mouse"));
+        assert!(!compute("linux", "", &table, "").has("256"));
         assert!(compute("linux", "", &table, "RGB,sync").has("sync"));
         let w = compute("", "", &table, "");
         assert!(w.has("RGB") && w.has("sync"));
         assert!(compute("screen", "", &table, "Tc").has("RGB"));
+    }
+
+    fn settled(term: &str, colorterm: &str, features: &[&str], overrides: &[&str], extra: &str) -> (Features, Caps) {
+        let mut f = compute(term, colorterm, &features.iter().map(|s| s.to_string()).collect::<Vec<_>>(), extra);
+        let caps = overrides_for(term, overrides, &mut f);
+        (f, caps)
     }
 
     /// client_termfeatures as tmux 3.8 lists it (no device attributes reply): the default
@@ -343,56 +438,143 @@ mod tests {
     /// (tty-term.c:662-677). kmous and smxx are capabilities, not listed features.
     #[test]
     fn vt100_like_terminals_list_bpaste_focus_title() {
-        let table: Vec<String> = ["xterm*:clipboard:ccolour:cstyle:focus:title", "screen*:title", "rxvt*:ignorefkeys"].map(String::from).into();
-        let listed = |term: &str, overrides: &[&str], extra: &str| {
-            let mut f = compute(term, "", &table, extra);
-            overrides_for(term, overrides, &mut f);
-            f
-        };
+        let _t = entries();
+        let table = ["xterm*:clipboard:ccolour:cstyle:focus:title", "screen*:title", "rxvt*:ignorefkeys"];
+        let listed = |term: &str, overrides: &[&str], extra: &str| settled(term, "", &table, overrides, extra).0;
         for (term, list) in [
             ("linux", "bpaste,focus,title"), ("tmux-256color", "bpaste,focus,title"), ("screen", "bpaste,focus,title"),
             ("rxvt-unicode-256color", "bpaste,focus,ignorefkeys,title"), ("xterm-256color", "bpaste,ccolour,clipboard,cstyle,focus,title"),
-            ("dumb", ""),
+            // vt52's clear is not CSI and it has no XT
+            ("vt52", ""),
         ] {
             assert_eq!(listed(term, &[], "").list(), list, "{term}");
         }
         let x = listed("xterm-256color", &[], "");
         assert!(x.has("mouse") && x.has("strikethrough") && x.has("title"));
-        assert!(!listed("linux", &[], "").has("mouse"));
         // XT is only the VT100-like flag: XT@ leaves xterm's title (clear is still CSI), XT
         // gives a terminal all three
         assert_eq!(listed("xterm-256color", &["xterm*:XT@"], "").list(), "bpaste,ccolour,clipboard,cstyle,focus,title");
-        assert_eq!(listed("dumb", &["dumb:XT"], "").list(), "bpaste,focus,title");
+        assert_eq!(listed("vt52", &["vt52:XT"], "").list(), "bpaste,focus,title");
         // a terminal-features removal keeps them out; one in -T does not (tmux.c parses -T
         // with no disabled set)
-        let mut f = compute("xterm-256color", "", &["xterm*:title@".into()], "");
-        overrides_for("xterm-256color", &[], &mut f);
-        assert_eq!(f.list(), "bpaste,focus");
+        assert_eq!(settled("xterm-256color", "", &["xterm*:title@"], &[], "").0.list(), "bpaste,focus");
         assert_eq!(listed("linux", &[], "title@").list(), "bpaste,focus,title");
-        // an override that removes a capability turns its feature off but leaves it listed
+        // an override that removes a capability turns off what needs it, and leaves the
+        // feature listed
         let m = listed("xterm-256color", &["xterm*:Ms@:Enbp@:Tc"], "");
         assert_eq!(m.list(), "bpaste,ccolour,clipboard,cstyle,focus,RGB,title");
         assert!(!m.has("clipboard") && !m.has("bpaste") && m.has("RGB"));
-        // with terminfo, vt52's clear is not CSI and it has no XT
-        if !terminfo_capabilities("vt52").is_empty() {
-            assert_eq!(listed("vt52", &[], "").list(), "");
-            assert_eq!(listed("vt52", &["vt52:XT"], "").list(), "bpaste,focus,title");
-        }
+        // without terminfo the TERM name decides (theme::vt100_like): clear is CSI but for dumb
+        assert_eq!(listed("dumb", &[], "").list(), "");
+        assert_eq!(listed("dumb", &["dumb:XT"], "").list(), "bpaste,focus,title");
+        assert_eq!(listed("no-such-terminal", &[], "").list(), "bpaste,focus,title");
+    }
+
+    /// tty_start_tty and tty_update_mode send the mouse modes when the terminal has kmous,
+    /// whatever its features: terminfo linux has it and vt52 does not. Without terminfo
+    /// (Windows) the TERM name stands in for kmous and smxx.
+    #[test]
+    fn mouse_and_strikethrough_follow_kmous_and_smxx() {
+        let _t = entries();
+        let on = |term: &str, overrides: &[&str], extra: &str| {
+            let f = settled(term, "", &[], overrides, extra).0;
+            (f.has("mouse"), f.has("strikethrough"))
+        };
+        assert_eq!(on("linux", &[], ""), (true, false));
+        assert_eq!(on("screen", &[], ""), (true, false));
+        assert_eq!(on("vt52", &[], ""), (false, false));
+        assert_eq!(on("xterm-256color", &[], ""), (true, true));
+        // -T removes the listed feature only; terminal-overrides remove the capability
+        assert_eq!(on("xterm-256color", &[], "mouse@,strikethrough@"), (true, true));
+        assert_eq!(on("xterm-256color", &["xterm*:kmous@:smxx@"], ""), (false, false));
+        assert_eq!(on("vt52", &["vt52:kmous=\\E[M"], ""), (true, false));
+        assert_eq!(on("vt52", &[], "mouse,strikethrough"), (true, true));
+        // no terminfo entry: not for linux, vt1xx or dumb; terminal-features mouse@ removes it
+        let _t = TestEntries::new(&[("linux", &[]), ("vt52", &[]), ("vt100", &[]), ("xterm-256color", &[])]);
+        assert_eq!(on("linux", &[], ""), (false, false));
+        assert_eq!(on("vt100", &[], ""), (false, false));
+        assert_eq!(on("dumb", &[], ""), (false, false));
+        assert_eq!(on("vt52", &[], ""), (true, true));
+        assert_eq!(on("xterm-256color", &[], ""), (true, true));
+        assert_eq!(on("xterm-256color", &["xterm*:kmous@"], ""), (false, true));
+        let f = settled("xterm-256color", "", &["xterm*:mouse@"], &[], "").0;
+        assert!(!f.has("mouse") && f.has("strikethrough"));
+        assert_eq!(on("xterm-256color", &[], "mouse@"), (false, true));
+    }
+
+    /// tty_term_create: terminal-overrides, the features' capabilities, terminal-overrides
+    /// again. Removing one capability removes only that one: what the feature gave and the
+    /// override did not remove still works.
+    #[test]
+    fn an_override_removes_one_capability_not_the_feature() {
+        let _t = entries();
+        let x = |colorterm: &str, features: &[&str], overrides: &[&str]| settled("xterm-256color", colorterm, features, overrides, "");
+        // setrgbf and setrgbb come from the RGB feature, so RGB colours stay (TERM_RGBCOLOURS)
+        let (f, _) = x("truecolor", &[], &["xterm*:Tc@"]);
+        assert!(f.has("RGB") && f.listed("RGB") && f.colours() == 16777216);
+        assert_eq!(x("", &["xterm*:RGB"], &["xterm*:Tc@:RGB@"]).0.colours(), 16777216);
+        // without setrgbf there is no RGB colour, but the feature's TERM_256COLOURS stays
+        let (f, _) = x("truecolor", &[], &["xterm*:setrgbf@"]);
+        assert!(!f.has("RGB") && f.has("256") && f.colours() == 256);
+        // Dsbp@ leaves Enbp, Se@ leaves Ss (the default cursor is then Ss 0)
+        let (f, caps) = x("", &["xterm*:cstyle"], &["xterm*:Dsbp@:Se@"]);
+        assert!(f.has("bpaste") && f.has("cstyle"));
+        assert_eq!((cursor_sequence(&caps, 0).as_str(), cursor_sequence(&caps, 5).as_str()), ("\x1b[0 q", "\x1b[5 q"));
+        let (f, _) = x("", &["xterm*:cstyle:ccolour"], &["xterm*:Ss@:Cs@"]);
+        assert!(f.has("cstyle") && f.has("ccolour"));
+        let (f, _) = x("", &["xterm*:cstyle:ccolour"], &["xterm*:Ss@:Se@:Cs@:Cr@:Enbp@"]);
+        assert!(!f.has("cstyle") && !f.has("ccolour") && !f.has("bpaste") && f.listed("bpaste"));
+        // a capability an override adds works without the feature
+        let (f, _) = x("", &[], &["xterm*:Sync=\\E[?2026%?%p1%{1}%-%tl%eh%;:Smol=\\E[53m"]);
+        assert!(f.has("sync") && f.has("overline") && !f.listed("sync"));
+        // the same without terminfo (Windows)
+        let _t = TestEntries::new(&[("xterm-256color", &[])]);
+        let (f, _) = x("truecolor", &["xterm*:clipboard"], &["xterm*:Tc@:Ms@"]);
+        assert!(f.has("RGB") && !f.has("clipboard"));
+    }
+
+    /// A Windows console (no TERM) is given a list of features after -T, so a removal in
+    /// -T keeps them out (tmux has no such client). With terminfo, -T is tmux's.
+    #[test]
+    fn console_features_can_be_removed_with_t() {
+        let f = settled("", "", &[], &[], "mouse@,RGB@").0;
+        assert!(!f.has("mouse") && !f.has("RGB") && f.has("bpaste") && f.has("strikethrough"));
+        assert!(!f.list().split(',').any(|f| f == "mouse" || f == "RGB"));
+        let f = settled("", "", &[], &[], "").0;
+        assert!(f.has("mouse") && f.has("RGB") && f.colours() == 16777216);
+        // a later reply does not bring them back
+        let mut f = settled("", "", &[], &[], "mouse@").0;
+        assert!(f.device_report(b"\x1bP>|XTerm(400)\x1b\\"));
+        update("", &[], &mut f);
+        assert!(!f.has("mouse") && f.has("extkeys"));
+    }
+
+    /// tty_term_create alone decides TERM_VT100LIKE and the RGB feature from Tc/RGB; a
+    /// later reply (tty_update_features) applies the features and the overrides only.
+    #[test]
+    fn vt100_features_are_added_once() {
+        let _t = entries();
+        let mut f = compute("vt52", "", &[], "");
+        overrides_for("vt52", &[], &mut f);
+        assert_eq!(f.list(), "");
+        update("vt52", &["vt52:XT:Tc".into()], &mut f);
+        assert_eq!(f.list(), "");
+        overrides_for("vt52", &["vt52:XT:Tc"], &mut f);
+        assert_eq!(f.list(), "bpaste,focus,RGB,title");
     }
 
     /// tty_apply_features: the title feature's tsl replaces terminfo's (rxvt-unicode has
     /// OSC 2); an override still wins.
     #[test]
     fn feature_capabilities_replace_terminfo() {
-        let caps = |term: &str, overrides: &[&str]| {
-            let mut f = compute(term, "", &[], "title,cstyle");
-            overrides_for(term, overrides, &mut f)
-        };
-        if terminfo_capabilities("rxvt-unicode-256color").get("tsl").is_some_and(|v| v == "\x1b]2;") {
-            let c = caps("rxvt-unicode-256color", &[]);
-            assert_eq!((c["tsl"].as_str(), c["fsl"].as_str()), ("\x1b]0;", "\x07"));
-            assert_eq!(caps("rxvt-unicode-256color", &["rxvt*:tsl=\\E]2;"])["tsl"], "\x1b]2;");
-        }
+        let _t = entries();
+        let caps = |term: &str, overrides: &[&str]| settled(term, "", &[], overrides, "title,cstyle").1;
+        let c = caps("rxvt-unicode-256color", &[]);
+        assert_eq!((c["tsl"].as_str(), c["fsl"].as_str()), ("\x1b]0;", "\x07"));
+        assert_eq!(caps("rxvt-unicode-256color", &["rxvt*:tsl=\\E]2;"])["tsl"], "\x1b]2;");
+        // not listed, the title is terminfo's (tty_set_title needs only tsl and fsl)
+        let (f, c) = settled("rxvt-unicode-256color", "", &[], &["rxvt*:XT@:clear=\\EH\\EJ"], "");
+        assert!(f.has("title") && !f.listed("title") && c["tsl"] == "\x1b]2;");
         // nothing to replace without terminfo: the renderer's defaults are the features'
         assert!(caps("no-such-terminal-here", &[]).get("tsl").is_none());
     }
@@ -457,16 +639,37 @@ mod tests {
 /// terminfo's capabilities are shared with the other clients of the same terminal and
 /// copied only once an override or a feature changes them.
 pub fn overrides(term: &str, table: &[String], features: &mut Features) -> Caps {
+    capabilities(term, table, features, true)
+}
+
+/// tty_update_features, when a terminal's reply adds features: their capabilities, then
+/// terminal-overrides again. Whether the terminal is VT100-like, and the RGB feature from
+/// Tc or RGB, were decided when it was created.
+pub fn update(term: &str, table: &[String], features: &mut Features) -> Caps {
+    capabilities(term, table, features, false)
+}
+
+fn capabilities(term: &str, table: &[String], features: &mut Features, create: bool) -> Caps {
     let mut caps = Caps(terminfo_capabilities(term));
     apply_overrides(term, table, features, &mut caps);
-    // tty-term.c:662-677: a VT100-like terminal (XT, or clear starting with CSI) has these
-    if super::theme::vt100_like(term, table) {
-        features.add("bpaste,focus,title");
+    if create {
+        // tty-term.c:662-677: a VT100-like terminal (XT, or clear starting with CSI) has these
+        if super::theme::vt100_like(term, table) {
+            features.add("bpaste,focus,title");
+        }
+        // tty-term.c:679-683: Tc or RGB without setrgbf and setrgbb is the RGB feature
+        use super::terminfo::{code, describe, Value};
+        let codes = describe(term, table, &Features::default());
+        let at = |name: &str| code(name).map(|i| &codes[i]);
+        let has = |name: &str| at(name).is_some_and(|v| *v != Value::Missing);
+        if (at("Tc") == Some(&Value::Flag(true)) || has("RGB")) && !(has("setrgbf") && has("setrgbb")) {
+            features.add("RGB");
+        }
     }
     // tty_apply_features: a feature's capabilities replace terminfo's, except cstyle's
     // (TERM_NOREPLACE). Those terminfo lacks are left to the renderer's defaults, which are
     // the features' own; flags are not kept here.
-    for f in KNOWN.iter().filter(|f| **f != "cstyle" && features.0.contains(**f)) {
+    for f in KNOWN.iter().filter(|f| **f != "cstyle" && features.listed(f)) {
         for cap in super::terminfo::feature_capabilities(f) {
             let cap = override_tokens(cap).concat();
             let (name, value) = match cap.split_once('=') {
@@ -480,10 +683,11 @@ pub fn overrides(term: &str, table: &[String], features: &mut Features) -> Caps 
         }
     }
     apply_overrides(term, table, features, &mut caps);
+    features.settle(term, table);
     caps
 }
 
-/// tty_term_apply_overrides; the capabilities that stand for features turn them on or off.
+/// tty_term_apply_overrides; `colors` stands for terminfo colours.
 fn apply_overrides(term: &str, table: &[String], features: &mut Features, caps: &mut Caps) {
     for entry in table {
         let parts = override_tokens(entry);
@@ -495,28 +699,13 @@ fn apply_overrides(term: &str, table: &[String], features: &mut Features, caps: 
             if name == "colors" {
                 // terminfo colors, not the 256 feature: what tty_check_fg/bg and client_colours
                 // read when neither 256 nor RGB is set
-                for c in ["t256", "16", "mono"] { features.0.remove(c); }
+                features.on &= !COLOURS;
                 match value.parse::<u32>().unwrap_or(0) {
                     n if n >= 256 => features.set_colours("t256"),
                     n if n >= 16 => features.set_colours("16"),
                     n if n >= 8 => {}
                     _ => features.set_colours("mono"),
                 }
-            }
-            // Tc or RGB adds the RGB feature (tty-term.c:679-683); the others are capabilities
-            // tmux uses without listing a feature. XT is only TERM_VT100LIKE (theme::vt100_like)
-            let feature = match name {
-                "Tc" | "RGB" => "RGB", "Ss" | "Se" => "cstyle", "Cs" | "Cr" => "ccolour",
-                "Ms" => "clipboard", "Enbp" | "Dsbp" => "bpaste", "Dsfcs" | "Enfcs" => "focus",
-                _ => "",
-            };
-            if value.is_empty() && !feature.is_empty() {
-                features.mask(feature);
-            } else if feature == "RGB" {
-                features.3.remove("RGB");
-                features.add("RGB");
-            } else if !feature.is_empty() {
-                features.assume(feature);
             }
             let value = decode_capability(&value);
             if caps.get(name) != Some(&value) {
@@ -562,8 +751,10 @@ pub fn cursor_style(s: &str) -> u8 {
     match s { "blinking-block" => 1, "block" => 2, "blinking-underline" => 3, "underline" => 4, "blinking-bar" => 5, "bar" => 6, _ => 0 }
 }
 
+/// tty_update_cursor: the default cursor is Se, or Ss 0 when Se is missing (an override
+/// that removes it leaves it empty).
 pub fn cursor_sequence(caps: &std::collections::BTreeMap<String, String>, style: u8) -> String {
-    if style == 0 { if let Some(se) = caps.get("Se") { return se.clone(); } }
+    if style == 0 { if let Some(se) = caps.get("Se").filter(|se| !se.is_empty()) { return se.clone(); } }
     string_capability(caps, "Ss", "\x1b[%p1%d q", &[&style.to_string()])
 }
 
@@ -582,11 +773,21 @@ pub fn codepoint_widths(entries: &[String]) -> Vec<(u32, u32, u16)> {
 
 /// Windows consoles have no terminfo database; use their native VT capabilities.
 #[cfg(windows)]
-fn terminfo_capabilities(_: &str) -> Arc<BTreeMap<String, String>> { Default::default() }
+fn terminfo_capabilities(_term: &str) -> Arc<BTreeMap<String, String>> {
+    #[cfg(test)]
+    if let Some(text) = super::terminfo::test_entry(_term) {
+        return Arc::new(parse_capabilities(&text));
+    }
+    Default::default()
+}
 
 #[cfg(unix)]
 fn terminfo_capabilities(term: &str) -> Arc<BTreeMap<String, String>> {
     use std::sync::{Mutex, OnceLock};
+    #[cfg(test)]
+    if let Some(text) = super::terminfo::test_entry(term) {
+        return Arc::new(parse_capabilities(&text));
+    }
     static CACHE: OnceLock<Mutex<BTreeMap<String, Arc<BTreeMap<String, String>>>>> = OnceLock::new();
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
     if let Some(caps) = cache.get(term) { return caps.clone(); }
@@ -594,13 +795,23 @@ fn terminfo_capabilities(term: &str) -> Arc<BTreeMap<String, String>> {
     if !term.is_empty() && !term.starts_with('-') {
         if let Ok(output) = std::process::Command::new(super::terminfo::infocmp()).args(["-1", "-x", term]).output() {
             if output.status.success() {
-                for line in String::from_utf8_lossy(&output.stdout).lines() {
-                    let line = line.trim().trim_end_matches(',');
-                    if let Some((name, value)) = line.split_once('=') {
-                        caps.insert(name.to_string(), decode_capability(value));
-                    }
-                }
+                caps = parse_capabilities(&String::from_utf8_lossy(&output.stdout));
             }
+        }
+    }
+    let caps = Arc::new(caps);
+    if cache.len() < 128 { cache.insert(term.to_string(), caps.clone()); }
+    caps
+}
+
+/// The string capabilities of `infocmp -1 -x` output.
+#[cfg_attr(all(windows, not(test)), allow(dead_code))]
+fn parse_capabilities(text: &str) -> BTreeMap<String, String> {
+    let mut caps = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim().trim_end_matches(',');
+        if let Some((name, value)) = line.split_once('=') {
+            caps.insert(name.to_string(), decode_capability(value));
         }
     }
     // a terminfo entry without csr cannot scroll a region (render.rs, can_scroll); kept
@@ -608,8 +819,6 @@ fn terminfo_capabilities(term: &str) -> Arc<BTreeMap<String, String>> {
     if !caps.is_empty() {
         caps.entry("csr".into()).or_default();
     }
-    let caps = Arc::new(caps);
-    if cache.len() < 128 { cache.insert(term.to_string(), caps.clone()); }
     caps
 }
 
