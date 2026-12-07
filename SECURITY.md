@@ -45,11 +45,17 @@ client, TTY_NOBLOCK) can still fill it to the limit, which then disconnects the 
 A control client keeps those limits: it reads its connection whatever its stdout
 does and holds the output stdout has not taken itself. The server counts what such a
 client has been sent and has not written (it acknowledges what it writes) and ends it
-as "too far behind", as tmux does, at 64 MiB or when its oldest pane output is 300
-seconds old (without pause-after), and sends it nothing more. The client stops
-reading its connection when it holds more than 65 MiB, so a server that does not end
-it cannot make it grow without limit; that server then drops it at its write
-deadline.
+as "too far behind", as tmux does, when 64 MiB of replies and notifications are not
+written or its oldest pane output is 300 seconds old (without pause-after), and sends
+it nothing more. A pane whose control clients cannot take more is not read (the
+program blocks, as in tmux), so a slow stdout does not make the server hold output;
+for the cases where the pane is read anyway (a terminal client shows it too) the
+client holds at most 32 MiB of pane output (past it the pane is paused, with
+pause-after, or the client is ended), and the server's record of it is bounded (1024
+entries a pane and for replies). The client stops reading its connection when it holds
+more than 97 MiB, so a server that does not end it cannot make it grow without limit;
+that server then drops it at its write deadline. A client can only affect its own
+record by acknowledging more or less than it wrote (clamped to what was sent).
 Command replies have a 4 MiB aggregate limit, including multi-command requests.
 A connection over the 64-connection limit (tmux has none) is closed at once with the
 reply "server has too many clients (limit is 64)", which the client prints to stderr

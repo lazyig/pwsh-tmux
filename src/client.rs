@@ -29,17 +29,22 @@ fn output_frame_buffered(buffered: &[u8]) -> bool {
 
 /// A control client that queues its output (CAP_CONTROL_ACK) holds no more than this
 /// before it stops reading the connection: the server ends it as too far behind at
-/// CONTROL_MAX_UNWRITTEN, so this is only reached by a server that does not (it then
-/// drops the connection at its write deadline, as before).
-const CONTROL_QUEUE_LIMIT: usize = CONTROL_MAX_UNWRITTEN as usize + (1 << 20);
+/// CONTROL_MAX_UNWRITTEN (replies) plus CONTROL_MAX_OUTPUT_UNWRITTEN (pane output), so this
+/// is only reached by a server that does not (it then drops the connection at its write
+/// deadline, as before).
+const CONTROL_QUEUE_LIMIT: usize = (CONTROL_MAX_UNWRITTEN + CONTROL_MAX_OUTPUT_UNWRITTEN) as usize + (1 << 20);
 
-/// How much the control output thread writes to stdout at once (and acknowledges).
-const CONTROL_WRITE_BATCH: usize = 64 * 1024;
+/// How much the control output thread writes to stdout at once (and acknowledges): tmux's
+/// CONTROL_BUFFER_HIGH, the most its server puts in the stdout buffer. A frame larger than
+/// this is written in parts, so the output not written yet is held (and ages) as tmux's
+/// pane blocks do.
+const CONTROL_WRITE_BATCH: usize = 8192;
 
 #[derive(Default)]
 struct ControlQueue {
-    /// Frames to write, and whether each is S_OUTPUT (counted by C_ACK).
-    frames: std::collections::VecDeque<(Vec<u8>, bool)>,
+    /// Frames to write, whether each is S_OUTPUT (counted by C_ACK), and how much of it
+    /// is written.
+    frames: std::collections::VecDeque<(Vec<u8>, bool, usize)>,
     /// Bytes queued or being written.
     bytes: usize,
     /// S_OUTPUT payload bytes written to stdout or dropped (C_ACK).
@@ -75,14 +80,15 @@ impl ControlOut {
                     }
                     let mut counted = 0;
                     while batch.len() < CONTROL_WRITE_BATCH {
-                        let Some((frame, output)) = q.frames.pop_front() else { break };
-                        if output {
-                            counted += frame.len() as u64;
+                        let Some((frame, output, start)) = q.frames.front_mut() else { break };
+                        let take = (frame.len() - *start).min(CONTROL_WRITE_BATCH - batch.len());
+                        batch.extend_from_slice(&frame[*start..*start + take]);
+                        if *output {
+                            counted += take as u64;
                         }
-                        if batch.is_empty() {
-                            batch = frame;
-                        } else {
-                            batch.extend_from_slice(&frame);
+                        *start += take;
+                        if *start == frame.len() {
+                            q.frames.pop_front();
                         }
                     }
                     q.busy = true;
@@ -102,9 +108,6 @@ impl ControlOut {
                     q.done
                 };
                 batch.clear();
-                if batch.capacity() > CONTROL_WRITE_BATCH * 2 {
-                    batch = Vec::new();
-                }
                 post(C_ACK, &done.to_le_bytes());
             }
         });
@@ -118,7 +121,7 @@ impl ControlOut {
             q = self.changed.wait(q).unwrap();
         }
         q.bytes += data.len();
-        q.frames.push_back((data, output));
+        q.frames.push_back((data, output, 0));
         self.changed.notify_all();
     }
 
@@ -126,11 +129,11 @@ impl ControlOut {
     fn discard(&self) {
         let mut q = self.queue.lock().unwrap();
         let q = &mut *q;
-        for (frame, output) in q.frames.drain(..) {
+        for (frame, output, start) in q.frames.drain(..) {
             if output {
-                q.done += frame.len() as u64;
+                q.done += (frame.len() - start) as u64;
             }
-            q.bytes -= frame.len();
+            q.bytes -= frame.len() - start;
         }
         self.changed.notify_all();
     }

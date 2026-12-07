@@ -30,9 +30,16 @@ pub const CAP_ATTACH_CLEAR: &str = "attach-clear";
 /// and with an older server, the client writes each frame as it reads it.
 pub const CAP_CONTROL_ACK: &str = "control-ack";
 /// What a control client that queues its output (CAP_CONTROL_ACK) may have sent to it
-/// and not yet written, in S_OUTPUT payload bytes: tmux's CONTROL_MAXIMUM_REPLY_BUFFER.
+/// and not yet written, in S_OUTPUT payload bytes of replies and notifications (%output is
+/// not counted): tmux's CONTROL_MAXIMUM_REPLY_BUFFER.
 /// Over it the server ends the client as too far behind.
 pub const CONTROL_MAX_UNWRITTEN: u64 = 64 << 20;
+/// The most %output a control client that queues its output may have sent to it and not
+/// yet written. tmux has no such limit (it stops reading the pane, and when a terminal
+/// client shows the pane too its buffer grows until the output is 300 s old); this bounds
+/// the memory of the client and of the server. Over it a client with pause-after has the
+/// pane paused, any other is too far behind.
+pub const CONTROL_MAX_OUTPUT_UNWRITTEN: u64 = 32 << 20;
 /// Client finished a S_SHELL / S_SUSPEND and is back in raw mode.
 pub const C_RESUMED: u8 = 6;
 /// Control mode: one command line typed by the client (empty = detach).

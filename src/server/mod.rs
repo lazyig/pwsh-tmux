@@ -1326,6 +1326,16 @@ impl Client {
     }
 
     pub fn send(&self, kind: u8, payload: &[u8]) {
+        self.send_frame(kind, payload, false);
+    }
+
+    /// The %output (or %extended-output) line of a pane for a control client. The caller
+    /// has looked at the limit on what the client holds (control_output).
+    pub fn send_pane_output(&self, payload: &[u8]) {
+        self.send_frame(S_OUTPUT, payload, true);
+    }
+
+    fn send_frame(&self, kind: u8, payload: &[u8], pane_output: bool) {
         use std::sync::atomic::Ordering;
         if kind == S_REPLY || kind == S_EXIT {
             self.io.exit_sent.store(true, Ordering::SeqCst);
@@ -1334,11 +1344,18 @@ impl Client {
         // tty_add counts terminal output; a control client has no tty
         let terminal = if kind == S_OUTPUT && self.control == 0 { payload.len() as u64 } else { 0 };
         // a control client that queues its output may hold no more than
-        // CONTROL_MAX_UNWRITTEN of it (control_check_reply_buffer)
+        // CONTROL_MAX_UNWRITTEN of replies (control_check_reply_buffer); pane output is
+        // held back by not reading the pane (control_throttle) and bounded by
+        // CONTROL_MAX_OUTPUT_UNWRITTEN
         if kind == S_OUTPUT && self.control > 0 && self.ctl.ack && !self.closed.is_closed() {
+            self.backlog_sync(Instant::now());
             let mut b = self.ctl.backlog.borrow_mut();
-            b.ack(self.io.output_acked.load(Ordering::SeqCst));
-            if !b.admit(payload.len(), CONTROL_MAX_UNWRITTEN) {
+            if pane_output {
+                if b.behind() {
+                    return;
+                }
+                b.count_output(payload.len());
+            } else if !b.admit_reply(payload.len(), CONTROL_MAX_UNWRITTEN) {
                 drop(b);
                 self.too_far_behind();
                 return;
@@ -1455,6 +1472,25 @@ impl Client {
         if !self.ctl.exiting.get() {
             self.ctl.deferred_exit.borrow_mut().get_or_insert_with(|| "too far behind".to_string());
         }
+    }
+
+    /// Whether a control client has output it cannot take more of: CONTROL_BUFFER_LOW
+    /// bytes or more not written to its stdout (control_pane_offset). Only a client that
+    /// acknowledges what it writes (CAP_CONTROL_ACK) reports it: the server does not know
+    /// what the stdout of another has taken.
+    pub fn control_full(&self) -> bool {
+        if !self.ctl.ack {
+            return false;
+        }
+        self.backlog_sync(Instant::now());
+        self.ctl.backlog.borrow().unwritten() >= control::CONTROL_THROTTLE
+    }
+
+    /// Applies what the client has written (its C_ACKs, counted by the connection's reader)
+    /// to the Backlog, as of `now`.
+    pub fn backlog_sync(&self, now: Instant) {
+        let limit = self.ctl.pause_after.unwrap_or(control::CONTROL_MAXIMUM_AGE);
+        self.ctl.backlog.borrow_mut().ack(self.io.output_acked.load(std::sync::atomic::Ordering::SeqCst), now, limit);
     }
 
     /// Sends a control client's deferred exit.
@@ -1914,7 +1950,7 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
         let mut output_only = true;
         match rx.recv_timeout(timeout) {
             Ok(ev) => {
-                output_only &= matches!(ev, Event::PaneData(..) | Event::Drained);
+                output_only &= matches!(ev, Event::PaneData(..) | Event::Drained | Event::ClientMsg(_, C_ACK, _));
                 srv.echo.start_turn();
                 srv.handle(ev);
                 // Coalesce bursts of output into one render; the echo of typed input
@@ -1928,7 +1964,7 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
                         None => {}
                     }
                     let Some(ev) = next_in_burst(&rx, &srv.backlog, deadline) else { break };
-                    output_only &= matches!(ev, Event::PaneData(..) | Event::Drained);
+                    output_only &= matches!(ev, Event::PaneData(..) | Event::Drained | Event::ClientMsg(_, C_ACK, _));
                     srv.handle(ev);
                     if Instant::now() > deadline {
                         break;
@@ -1953,6 +1989,7 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
         again = srv.automatic_rename();
         srv.ev.activity.clear();
         srv.control_notify();
+        srv.control_throttle();
         srv.render_all();
         srv.echo.rendered(|| srv.clients.values().any(|c| c.block.deferred));
         // server_loop: the server goes only once every client has gone (here: has its

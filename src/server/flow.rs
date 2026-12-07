@@ -20,6 +20,10 @@ use std::time::{Duration, Instant};
 /// Chunks (up to 64 KiB each) a pane may have queued to the main loop.
 const CREDITS: usize = 4;
 
+/// How long [`Flow::settle`] waits for a paused pane's output on Windows, where it cannot
+/// tell whether the terminal holds any.
+const PAUSED_WAIT_WINDOWS: Duration = Duration::from_secs(5);
+
 /// How long [`Flow::settle`] waits for a pane's output once its process has exited.
 #[derive(Clone, Copy)]
 struct Timing {
@@ -53,6 +57,10 @@ struct State {
     eof: bool,
     /// The pane is gone: the reader discards what it reads.
     closed: bool,
+    /// The reader does not read: control clients cannot take more of the pane's output
+    /// (tmux's EV_READ off, server_client_check_pane_buffer), so the program writing to
+    /// the terminal blocks when its buffer is full.
+    paused: bool,
     /// Threads waiting for a change: a change wakes them (only then, as a wake-up is a
     /// system call and there is one per chunk otherwise).
     waiting: usize,
@@ -100,6 +108,27 @@ impl Flow {
         self.lock().reading = reading;
     }
 
+    /// Stops or resumes the reader (see `State::paused`). A chunk it has read is still
+    /// queued.
+    fn set_paused(&self, paused: bool) {
+        if self.lock().paused != paused {
+            self.update(|s| s.paused = paused);
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.lock().paused
+    }
+
+    /// Waits while the reader is paused. False once the pane is gone.
+    fn wait_unpaused(&self) -> bool {
+        let mut s = self.lock();
+        while s.paused && !s.closed {
+            s = self.wait(s, None);
+        }
+        !s.closed
+    }
+
     /// Waits, holding a chunk just read, until [`CREDITS`] or fewer chunks are queued
     /// before it. False once the pane is gone.
     fn wait_credit(&self) -> bool {
@@ -139,17 +168,37 @@ impl Flow {
     }
 
     fn settle_with(&self, mut pending: impl FnMut() -> bool, t: Timing) {
-        let start = Instant::now();
+        let mut start = Instant::now();
         let mut s = self.lock();
         let mut seen = (s.reads, s.in_flight);
         let mut progress = start;
         // since when (and as of which read) the reader has looked idle
         let mut idle: Option<(Instant, u64)> = None;
+        let mut paused_since: Option<Instant> = None;
         loop {
             if s.closed || (s.eof && s.in_flight == 0) {
                 return;
             }
             let now = Instant::now();
+            if s.paused {
+                // The reader is stopped, as tmux's is while control clients cannot take
+                // more: what the terminal holds is read once they can (tmux waits for
+                // that before it destroys the pane), and the exit follows it. Nothing
+                // left to read (Unix knows), or on Windows (which cannot tell) a few
+                // seconds, and it goes at once.
+                if s.in_flight == 0 && !pending() && cfg!(unix) {
+                    return;
+                }
+                if now.duration_since(*paused_since.get_or_insert(now)) >= PAUSED_WAIT_WINDOWS && cfg!(windows) {
+                    return;
+                }
+                progress = now;
+                start = now;
+                idle = None;
+                s = self.wait(s, Some(Duration::from_millis(20)));
+                continue;
+            }
+            paused_since = None;
             if (s.reads, s.in_flight) != seen {
                 seen = (s.reads, s.in_flight);
                 progress = now;
@@ -201,6 +250,16 @@ impl Output {
     pub fn close(&self) {
         self.0.close();
     }
+
+    /// Stops the reader from reading the terminal, or lets it go on: control clients that
+    /// cannot take more of the output (Server::control_throttle).
+    pub fn set_paused(&self, paused: bool) {
+        self.0.set_paused(paused);
+    }
+
+    pub fn paused(&self) -> bool {
+        self.0.is_paused()
+    }
 }
 
 impl Drop for Output {
@@ -238,7 +297,14 @@ impl Drop for Held<'_> {
 pub fn read_pane(mut reader: Box<dyn Read + Send>, more: Pending, flow: Arc<Flow>, backlog: Backlog, tx: SyncSender<Event>, id: PaneId, generation: u32) {
     let mut buf = vec![0u8; 64 * 1024];
     let mut held = None;
-    while flow.begin_read() {
+    loop {
+        // (let go of what the main loop would wait for, as the reader waits)
+        if flow.is_paused() {
+            held = None;
+        }
+        if !flow.wait_unpaused() || !flow.begin_read() {
+            break;
+        }
         more.wait_output(&flow, &mut held);
         let n = match reader.read(&mut buf) {
             Ok(n) if n > 0 => n,
@@ -478,6 +544,109 @@ mod tests {
         assert!(rx.try_recv().is_err(), "nothing sent once the pane is gone");
         assert!(!backlog.any());
         drop(got);
+    }
+
+    /// A source of `n` chunks of 64 KiB, counting what is read.
+    struct Chunks(usize, Arc<std::sync::atomic::AtomicUsize>);
+    impl Read for Chunks {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Ok(0);
+            }
+            self.0 -= 1;
+            self.1.fetch_add(1, Ordering::SeqCst);
+            buf[..64 * 1024].fill(b'x');
+            Ok(64 * 1024)
+        }
+    }
+
+    fn no_pending() -> Pending {
+        Pending {
+            #[cfg(unix)]
+            fd: None,
+        }
+    }
+
+    #[test]
+    fn a_paused_reader_does_not_read_until_it_is_resumed() {
+        let (out, flow) = Output::new();
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let src = Chunks(8, reads.clone());
+        let (f, r) = (flow.clone(), no_pending());
+        out.set_paused(true);
+        assert!(out.paused());
+        let reader = thread::spawn(move || read_pane(Box::new(src), r, f, Backlog::default(), tx, 1, 0));
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "a paused pane is not read");
+        assert!(rx.try_recv().is_err());
+        out.set_paused(false);
+        // all eight chunks come, the main loop handling each (a credit is given back)
+        for _ in 0..8 {
+            let Ok(Event::PaneData(_, _, data, _credit)) = rx.recv_timeout(Duration::from_secs(5)) else { panic!("no output") };
+            assert_eq!(data.len(), 64 * 1024);
+        }
+        reader.join().unwrap();
+        drop(out);
+    }
+
+    #[test]
+    fn a_reader_paused_after_a_chunk_stops_there_and_ends_with_the_pane() {
+        let (out, flow) = Output::new();
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let src = Chunks(100, reads.clone());
+        let (f, r) = (flow.clone(), no_pending());
+        let reader = thread::spawn(move || read_pane(Box::new(src), r, f, Backlog::default(), tx, 1, 0));
+        let Ok(Event::PaneData(_, _, _, first)) = rx.recv_timeout(Duration::from_secs(5)) else { panic!("no output") };
+        out.set_paused(true);
+        drop(first);
+        // at most one more chunk was already on its way
+        thread::sleep(Duration::from_millis(150));
+        let n = reads.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(reads.load(Ordering::SeqCst), n);
+        assert!(n < 100);
+        // the pane goes while paused: the reader drains the terminal and ends
+        drop(out);
+        reader.join().unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 100);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settle_of_a_paused_pane_waits_for_the_output_the_terminal_holds() {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        // SAFETY: two descriptors
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: just opened, owned here
+        let (r, mut w) = unsafe { (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) };
+        let pending = Pending { fd: Some(Arc::new(r)) };
+        let (_out, flow) = Output::new();
+        // the pane's program has exited, the reader is paused with a read behind it
+        w.write_all(b"unread").unwrap();
+        flow.set_paused(true);
+        let short = Timing { quiet: Duration::from_millis(2), stall: Duration::from_millis(100), cap: Duration::from_millis(300) };
+        let (f, p) = (flow.clone(), pending.clone());
+        let start = Instant::now();
+        let waiter = thread::spawn(move || {
+            f.settle_with(|| p.any(), short);
+            Instant::now()
+        });
+        // well past the stall and the cap: still waiting, as tmux waits for the terminal
+        thread::sleep(Duration::from_millis(700));
+        assert!(!waiter.is_finished(), "settled with output unread");
+        // the terminal is read (the pane resumed and its reader took it)
+        let mut buf = [0u8; 16];
+        assert_eq!(std::io::Read::read(&mut &*pending.fd.clone().unwrap(), &mut buf).unwrap(), 6);
+        let settled = waiter.join().unwrap();
+        assert!(settled - start >= Duration::from_millis(700) && settled - start < Duration::from_secs(5));
+        // and with nothing in the terminal a paused pane settles at once
+        let begun = Instant::now();
+        flow.settle_with(|| pending.any(), SLOW);
+        assert!(begun.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
