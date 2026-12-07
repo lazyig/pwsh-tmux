@@ -27,6 +27,126 @@ fn output_frame_buffered(buffered: &[u8]) -> bool {
     }
 }
 
+/// A control client that queues its output (CAP_CONTROL_ACK) holds no more than this
+/// before it stops reading the connection: the server ends it as too far behind at
+/// CONTROL_MAX_UNWRITTEN (replies) plus CONTROL_MAX_OUTPUT_UNWRITTEN (pane output), so this
+/// is only reached by a server that does not (it then drops the connection at its write
+/// deadline, as before).
+const CONTROL_QUEUE_LIMIT: usize = (CONTROL_MAX_UNWRITTEN + CONTROL_MAX_OUTPUT_UNWRITTEN) as usize + (1 << 20);
+
+/// How much the control output thread writes to stdout at once (and acknowledges): tmux's
+/// CONTROL_BUFFER_HIGH, the most its server puts in the stdout buffer. A frame larger than
+/// this is written in parts, so the output not written yet is held (and ages) as tmux's
+/// pane blocks do.
+const CONTROL_WRITE_BATCH: usize = 8192;
+
+#[derive(Default)]
+struct ControlQueue {
+    /// Frames to write, whether each is S_OUTPUT (counted by C_ACK), and how much of it
+    /// is written.
+    frames: std::collections::VecDeque<(Vec<u8>, bool, usize)>,
+    /// Bytes queued or being written.
+    bytes: usize,
+    /// S_OUTPUT payload bytes written to stdout or dropped (C_ACK).
+    done: u64,
+    /// The thread is writing what it took from `frames`.
+    busy: bool,
+}
+
+/// Control mode with a server that knows CAP_CONTROL_ACK: the connection is read on,
+/// whatever stdout takes, and a thread writes the output to stdout. tmux's server
+/// writes to the client's stdout itself and keeps what it cannot write yet; here the
+/// client keeps it and tells the server how much it has written, so the server can
+/// apply tmux's rules (control_check_age) to it.
+struct ControlOut {
+    queue: Mutex<ControlQueue>,
+    changed: std::sync::Condvar,
+}
+
+impl ControlOut {
+    /// Starts the thread that writes to stdout; `done` S_OUTPUT bytes were written
+    /// before, as they were read. It acknowledges with `post`.
+    fn start(done: u64, post: impl Fn(u8, &[u8]) -> bool + Send + 'static) -> Arc<ControlOut> {
+        let out = Arc::new(ControlOut { queue: Mutex::new(ControlQueue { done, ..Default::default() }), changed: std::sync::Condvar::new() });
+        let writer = out.clone();
+        post(C_ACK, &done.to_le_bytes());
+        thread::spawn(move || {
+            let mut batch = Vec::new();
+            loop {
+                let counted = {
+                    let mut q = writer.queue.lock().unwrap();
+                    while q.frames.is_empty() {
+                        q = writer.changed.wait(q).unwrap();
+                    }
+                    let mut counted = 0;
+                    while batch.len() < CONTROL_WRITE_BATCH {
+                        let Some((frame, output, start)) = q.frames.front_mut() else { break };
+                        let take = (frame.len() - *start).min(CONTROL_WRITE_BATCH - batch.len());
+                        batch.extend_from_slice(&frame[*start..*start + take]);
+                        if *output {
+                            counted += take as u64;
+                        }
+                        *start += take;
+                        if *start == frame.len() {
+                            q.frames.pop_front();
+                        }
+                    }
+                    q.busy = true;
+                    counted
+                };
+                // a stdout that is gone takes nothing more: what is left is dropped
+                // as it comes, so the client can still leave
+                let mut stdout = std::io::stdout().lock();
+                let _ = stdout.write_all(&batch).and_then(|_| stdout.flush());
+                drop(stdout);
+                let done = {
+                    let mut q = writer.queue.lock().unwrap();
+                    q.done += counted;
+                    q.bytes -= batch.len();
+                    q.busy = false;
+                    writer.changed.notify_all();
+                    q.done
+                };
+                batch.clear();
+                post(C_ACK, &done.to_le_bytes());
+            }
+        });
+        out
+    }
+
+    /// Queues a frame's payload (`output`: S_OUTPUT), waiting while the queue is full.
+    fn push(&self, data: Vec<u8>, output: bool) {
+        let mut q = self.queue.lock().unwrap();
+        while q.bytes > 0 && q.bytes + data.len() > CONTROL_QUEUE_LIMIT {
+            q = self.changed.wait(q).unwrap();
+        }
+        q.bytes += data.len();
+        q.frames.push_back((data, output, 0));
+        self.changed.notify_all();
+    }
+
+    /// S_DISCARD: drops what is queued (what is being written is still written).
+    fn discard(&self) {
+        let mut q = self.queue.lock().unwrap();
+        let q = &mut *q;
+        for (frame, output, start) in q.frames.drain(..) {
+            if output {
+                q.done += (frame.len() - start) as u64;
+            }
+            q.bytes -= frame.len() - start;
+        }
+        self.changed.notify_all();
+    }
+
+    /// Waits until everything queued has been written.
+    fn drain(&self) {
+        let mut q = self.queue.lock().unwrap();
+        while !q.frames.is_empty() || q.busy {
+            q = self.changed.wait(q).unwrap();
+        }
+    }
+}
+
 pub struct Global {
     pub config: Option<String>,
     pub no_start: bool,
@@ -539,7 +659,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
         g.control.to_string(),
         g.features.clone(),
         if client_utf8(g.utf8) { "1".into() } else { "0".into() },
-        format!("{IDENTIFY_CAPS}{CAP_EXIT_STATUS},{CAP_ATTACH_CLEAR}"),
+        format!("{IDENTIFY_CAPS}{CAP_EXIT_STATUS},{CAP_ATTACH_CLEAR},{CAP_CONTROL_ACK}"),
     ];
     ident.extend(std::env::vars().map(|(k, v)| format!("{k}={v}")));
     let stream = Arc::new(stream);
@@ -596,9 +716,24 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
     let mut reader = BufReader::with_capacity(READ_BUFFER, &*stream);
     // S_OUTPUT payload bytes written to the terminal (C_ACK)
     let mut output_done: u64 = 0;
+    // control mode with a server that knows CAP_CONTROL_ACK: stdout is written from a
+    // queue
+    let mut control_out: Option<Arc<ControlOut>> = None;
     loop {
         let frame = read_frame(&mut reader);
         match frame {
+            Ok((S_OUTPUT, p)) if control_out.is_some() => {
+                if let Some(f) = output_copy.as_mut() {
+                    let _ = f.write_all(&p);
+                }
+                control_out.as_ref().unwrap().push(p, true);
+            }
+            Ok((S_STDOUT, p)) if control_out.is_some() => control_out.as_ref().unwrap().push(p, false),
+            Ok((S_DISCARD, _)) => {
+                if let Some(c) = &control_out {
+                    c.discard();
+                }
+            }
             Ok((S_OUTPUT, p)) => {
                 term::note_focus_mode(&p);
                 let _ = out.write_all(&p);
@@ -620,6 +755,9 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 let _ = out.flush();
             }
             Ok((S_REPLY, p)) => {
+                if let Some(c) = &control_out {
+                    c.drain();
+                }
                 let (code, text) = decode_reply(&p);
                 if raw.is_some() {
                     if code != 0 {
@@ -646,13 +784,17 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 return code as i32;
             }
             Ok((S_SHUTDOWN, _)) => server_exiting = true,
-            Ok((S_ATTACHED, _)) if g.control > 0 => {
+            Ok((S_ATTACHED, payload)) if g.control > 0 => {
                 if !control_started {
                     control_started = true;
                     if g.control == 2 {
                         // -CC: the whole session is wrapped in a DCS for the terminal (iTerm2)
                         let _ = out.write_all(b"\x1bP1000p");
                         let _ = out.flush();
+                    }
+                    if payload == CAP_CONTROL_ACK.as_bytes() {
+                        let _ = out.flush();
+                        control_out = Some(ControlOut::start(output_done, post.clone()));
                     }
                     let line_post = post.clone();
                     let (ends, ended) = std::sync::mpsc::channel();
@@ -743,6 +885,11 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 }
             }
             Ok((S_EXIT, p)) if g.control > 0 => {
+                // the %exit line is the last output: written whenever stdout takes it, as
+                // tmux's client prints it (a stdout that never drains keeps it here)
+                if let Some(c) = &control_out {
+                    c.drain();
+                }
                 let (msg, code) = split_exit(&p);
                 if msg == CONTROL_WAIT_EXIT.as_bytes() {
                     // client_main: after %exit, control_wait_exit (the server is going)
@@ -848,6 +995,11 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                     std::process::exit(hangup.status());
                 }
                 if g.control > 0 {
+                    // tmux's server drops what it holds for a client that goes
+                    if let Some(c) = &control_out {
+                        c.discard();
+                        c.drain();
+                    }
                     let _ = out.write_all(b"%exit\n");
                     if g.control == 2 {
                         let _ = out.write_all(b"\x1b\\");
@@ -864,6 +1016,10 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                     screen.stop(&mut out);
                     println!("[server exited unexpectedly]");
                 } else if g.control > 0 {
+                    // what the server sent before it went
+                    if let Some(c) = &control_out {
+                        c.drain();
+                    }
                     let _ = out.write_all(b"%exit server exited unexpectedly\n");
                     if g.control == 2 {
                         let _ = out.write_all(b"\x1b\\");

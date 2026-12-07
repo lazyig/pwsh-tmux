@@ -1281,6 +1281,9 @@ pub struct ClientIo {
     pub acks: std::sync::atomic::AtomicBool,
     /// The client has been sent its reply or exit (CLIENT_EXIT).
     pub exit_sent: std::sync::atomic::AtomicBool,
+    /// A control client that queues its output (CAP_CONTROL_ACK): its C_ACK goes to the
+    /// main loop too, which looks at how far behind it is.
+    pub control_ack: std::sync::atomic::AtomicBool,
 }
 
 impl ClientIo {
@@ -1333,6 +1336,16 @@ impl Client {
     }
 
     pub fn send(&self, kind: u8, payload: &[u8]) {
+        self.send_frame(kind, payload, false);
+    }
+
+    /// The %output (or %extended-output) line of a pane for a control client. The caller
+    /// has looked at the limit on what the client holds (control_output).
+    pub fn send_pane_output(&self, payload: &[u8]) {
+        self.send_frame(S_OUTPUT, payload, true);
+    }
+
+    fn send_frame(&self, kind: u8, payload: &[u8], pane_output: bool) {
         use std::sync::atomic::Ordering;
         if kind == S_REPLY || kind == S_EXIT {
             self.io.exit_sent.store(true, Ordering::SeqCst);
@@ -1340,6 +1353,24 @@ impl Client {
         let len = transport::frame_cost(payload.len());
         // tty_add counts terminal output; a control client has no tty
         let terminal = if kind == S_OUTPUT && self.control == 0 { payload.len() as u64 } else { 0 };
+        // a control client that queues its output may hold no more than
+        // CONTROL_MAX_UNWRITTEN of replies (control_check_reply_buffer); pane output is
+        // held back by not reading the pane (control_throttle) and bounded by
+        // CONTROL_MAX_OUTPUT_UNWRITTEN
+        if kind == S_OUTPUT && self.control > 0 && self.ctl.ack && !self.closed.is_closed() {
+            self.backlog_sync(Instant::now());
+            let mut b = self.ctl.backlog.borrow_mut();
+            if pane_output {
+                if b.behind() {
+                    return;
+                }
+                b.count_output(payload.len());
+            } else if !b.admit_reply(payload.len(), CONTROL_MAX_UNWRITTEN) {
+                drop(b);
+                self.too_far_behind();
+                return;
+            }
+        }
         if self.closed.is_closed() {
             self.io.discarded.fetch_add(terminal, Ordering::Relaxed);
             return;
@@ -1430,6 +1461,9 @@ impl Client {
     /// payload but "no-clear" for the usual alternate screen.
     pub fn attached_payload(&self, clear_on_attach: bool) -> Vec<u8> {
         if self.control != 0 {
+            if self.ctl.ack {
+                return CAP_CONTROL_ACK.as_bytes().to_vec();
+            }
             return if clear_on_attach { Vec::new() } else { b"no-clear".to_vec() };
         }
         let cap = |name: &str| self.term_caps.get(name).filter(|v| !v.is_empty() && !v.contains('\0'));
@@ -1459,9 +1493,45 @@ impl Client {
         }
     }
 
+    /// A control client that queues its output is too far behind (control_check_age,
+    /// control_check_reply_buffer): it exits with "too far behind" (unless it is
+    /// exiting already), and drops what it has not written before its %exit.
+    pub fn too_far_behind(&self) {
+        self.ctl.backlog.borrow_mut().behind_now();
+        // (one waiting for its line after %exit has had its exit)
+        if !self.ctl.exiting.get() {
+            self.ctl.deferred_exit.borrow_mut().get_or_insert_with(|| "too far behind".to_string());
+        }
+    }
+
+    /// Whether a control client has output it cannot take more of: CONTROL_BUFFER_LOW
+    /// bytes or more not written to its stdout (control_pane_offset). Only a client that
+    /// acknowledges what it writes (CAP_CONTROL_ACK) reports it: the server does not know
+    /// what the stdout of another has taken.
+    pub fn control_full(&self) -> bool {
+        if !self.ctl.ack {
+            return false;
+        }
+        self.backlog_sync(Instant::now());
+        self.ctl.backlog.borrow().unwritten() >= control::CONTROL_THROTTLE
+    }
+
+    /// Applies what the client has written (its C_ACKs, counted by the connection's reader)
+    /// to the Backlog, as of `now`.
+    pub fn backlog_sync(&self, now: Instant) {
+        let limit = self.ctl.pause_after.unwrap_or(control::CONTROL_MAXIMUM_AGE);
+        self.ctl.backlog.borrow_mut().ack(self.io.output_acked.load(std::sync::atomic::Ordering::SeqCst), now, limit);
+    }
+
     /// Sends a control client's deferred exit.
     pub fn finish_exit(&self) {
         let Some(msg) = self.ctl.deferred_exit.borrow_mut().take() else { return };
+        // too far behind: what the client holds is dropped (control_discard), so the
+        // %exit line is the next thing it writes
+        if self.ctl.backlog.borrow().behind() {
+            self.send(S_DISCARD, b"");
+            self.ctl.backlog.borrow_mut().discard();
+        }
         // a control client is never attached in its client process: detaching and
         // other exits print a bare %exit; only messages the server provides
         // (client_dispatch_exit_message) are shown
@@ -1910,7 +1980,7 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
         let mut output_only = true;
         match rx.recv_timeout(timeout) {
             Ok(ev) => {
-                output_only &= matches!(ev, Event::PaneData(..) | Event::Drained);
+                output_only &= matches!(ev, Event::PaneData(..) | Event::Drained | Event::ClientMsg(_, C_ACK, _));
                 srv.echo.start_turn();
                 srv.handle(ev);
                 // Coalesce bursts of output into one render; the echo of typed input
@@ -1924,7 +1994,7 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
                         None => {}
                     }
                     let Some(ev) = next_in_burst(&rx, &srv.backlog, deadline) else { break };
-                    output_only &= matches!(ev, Event::PaneData(..) | Event::Drained);
+                    output_only &= matches!(ev, Event::PaneData(..) | Event::Drained | Event::ClientMsg(_, C_ACK, _));
                     srv.handle(ev);
                     if Instant::now() > deadline {
                         break;
@@ -1949,6 +2019,7 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
         again = srv.automatic_rename();
         srv.ev.activity.clear();
         srv.control_notify();
+        srv.control_throttle();
         srv.render_all();
         srv.echo.rendered(|| srv.clients.values().any(|c| c.block.deferred));
         // server_loop: the server goes only once every client has gone (here: has its
@@ -2537,7 +2608,9 @@ impl Server {
                         && reader_io.ack(u64::from_le_bytes(done), &reader_bytes) {
                         let _ = etx.try_send(Event::Drained);
                     }
-                    continue;
+                    if !reader_io.control_ack.load(std::sync::atomic::Ordering::SeqCst) {
+                        continue;
+                    }
                 }
                 if etx.send(Event::ClientMsg(cid, kind, payload)).is_err() {
                     return;
@@ -2730,6 +2803,7 @@ impl Server {
                     attach_clear: caps.contains(&CAP_ATTACH_CLEAR),
                 };
                 let control = get(7).parse().unwrap_or(0);
+                let control_ack = control > 0 && caps.contains(&CAP_CONTROL_ACK);
                 let colorterm = ident.env.iter().find(|(k, _)| k == "COLORTERM").map(|(_, v)| v.as_str()).unwrap_or("");
                 let table: Vec<String> = self.opts_server.0.iter().filter(|(k, _)| k.starts_with("terminal-features[")).map(|(_, v)| v.clone()).collect();
                 let program = ident.env.iter().find(|(k, _)| k == "TERM_PROGRAM").map(|(_, v)| v.as_str()).unwrap_or("");
@@ -2742,6 +2816,8 @@ impl Server {
                     c.term_overrides = Some(overrides.clone());
                     c.term_caps = caps;
                     c.control = control;
+                    c.ctl.ack = control_ack;
+                    c.io.control_ack.store(c.ctl.ack, std::sync::atomic::Ordering::SeqCst);
                     c.features = features;
                     c.terminal.vt100 = vt100;
                     c.size = (ident.cols.max(1), ident.rows.max(1));
@@ -2827,6 +2903,7 @@ impl Server {
                 let line = String::from_utf8_lossy(&payload).into_owned();
                 self.control_line(cid, &line);
             }
+            C_ACK => self.control_acked(cid),
             C_RESUMED => {
                 if let Some(sid) = self.client_session(cid) { if let Some(s) = self.sessions.get_mut(&sid) { s.activity = now_secs(); } }
                 if let Some(c) = self.clients.get_mut(&cid) {
@@ -4288,6 +4365,7 @@ impl Server {
         c.dirty = true;
         c.set_key_table(&default_table);
         if !was_attached {
+            // a control client that queues its output is told the server knows it
             let payload = c.attached_payload(clear);
             c.send(S_ATTACHED, &payload);
             self.start_terminal_queries(cid);

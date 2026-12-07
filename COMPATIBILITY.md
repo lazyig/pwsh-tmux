@@ -140,15 +140,9 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
     client is kept for as long as it stays paused, as tmux keeps it. A client that has
     not identified, a command client and a control client must still take each frame
     within 10 seconds, so a peer that is not an attached terminal cannot hold a
-    connection by not reading. A control client that stops reading is therefore
-    disconnected once a frame has waited 10 seconds to be written (or 8 MiB of output is
-    queued for it), and its client process prints `%exit server exited unexpectedly`.
-    pwsh-tmux has no "too far behind" rule. tmux 3.8 keeps such a client much longer
-    and ends it with `%exit too far behind`: when a pane's oldest output it has not
-    taken is 300 seconds old (CONTROL_MAXIMUM_AGE, control_check_age, control.c:584-613;
-    with `pause-after` the pane is paused instead, as in pwsh-tmux), or when 64 MiB of
-    replies are buffered for it (control_check_reply_buffer, control.c:428-449). The
-    8 MiB limit on queued output stays for every client as a memory bound. Each frame
+    connection by not reading (a control client reads on whatever its stdout does, see
+    below).
+    The 8 MiB limit on queued output stays for every client as a memory bound. Each frame
     counts as its bytes, its 5-byte header and 64 bytes for its allocation and its slot
     in the writer's channel (about 60 bytes measured for a bell), so the limit bounds
     memory for small frames as well as large ones. An attached client stays far below
@@ -166,6 +160,66 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
     them without end still reaches the limit and is disconnected, where tmux's buffer
     grows without one. On Windows a write that has waited for a second looks again
     every 50 ms instead of every 5 ms.
+  - A control client whose stdout does not take its output is treated as in tmux 3.8,
+    where the server writes to that stdout itself and keeps what it cannot write yet.
+    Here the client reads its connection on, keeps the output in a queue of its own that
+    a thread writes to stdout (a pipe, terminal or Windows console, in parts of 8 KiB,
+    tmux's CONTROL_BUFFER_HIGH), and tells the server what it has written (it
+    acknowledges as a terminal client does). The server applies tmux's rules to what is
+    not written yet:
+    - A pane is not read while every attached client is a control client that cannot
+      take more of its output (server_client_check_pane_buffer): the program writing to
+      the pane blocks, as in tmux, and the output is neither dropped nor does the client
+      end, however slow its stdout is, as long as it takes some. A pane is read as soon
+      as one client can take it again, a terminal client is attached, the control client
+      leaves or no-output is set or the pane is paused for it. A pane switched off for
+      every control client (`refresh-client -A %N:off`) is not read either, as in tmux.
+      A pane that has exited keeps its window until the output it wrote has been read
+      (as tmux looks at what the terminal still holds before it destroys the pane);
+      killing or respawning a held pane does not wait. tmux's limit is 512 bytes in its
+      own write buffer (CONTROL_BUFFER_LOW); here the count includes what is on its way
+      to the client and what the client has not acknowledged yet, so the limit is 64 KiB,
+      which keeps the pane from being read in lockstep with the acknowledgements. A
+      control client of an older release, which does not acknowledge, takes what is sent
+      and holds nothing back. On Windows a held pane that exits is reported after a
+      wait of up to 5 seconds, as ConPTY's pipe cannot be asked whether it holds output.
+    - Without pause-after, a client whose oldest pane output not yet written is 300
+      seconds old (CONTROL_MAXIMUM_AGE) is "too far behind". As in tmux the age is looked
+      at when the pane writes again and when the client writes: output the client wrote
+      after it had waited that long counts, though it is written already (tmux looks
+      before it writes, and drops what it has not written; here the part being written
+      and what the client holds is still written, and a client that writes again after a
+      long stop goes on writing what it holds until the answer to its first
+      acknowledgement arrives: in a run like tmux's, 300 seconds stopped with 300 KB of
+      `yes` output, both clients ended with `%exit too far behind` and status 0; tmux had
+      written 56 KB first, this client 560 KB). With a pane held back, nothing is
+      written to look at, so a client whose stdout stops for good is not ended, as in
+      tmux. The client drops what it holds, its last line is `%exit too far behind`,
+      written whenever stdout takes it, and it leaves with tmux's status (0, or 1 after
+      a failed command).
+    - With pause-after the pane is paused (`%pause`) and its output no longer ages, as
+      tmux discards it; the client is not ended by the size of the output. In a run of
+      a stalled stdout with pause-after=2 and a pane printing 300000 lines, both servers
+      paused the pane once stdout took output again, without `%exit` (tmux wrote 60 KB
+      first, this server 145 KB).
+    - The 64 MiB rule (CONTROL_MAXIMUM_REPLY_BUFFER) counts only what tmux counts:
+      replies and notifications not written yet, not `%output`. Past it the client is
+      "too far behind" and nothing more is sent.
+    - Unlike tmux, a bound on what the client holds of pane output (32 MiB): tmux keeps
+      that in the pane's buffer, which grows without a limit when a terminal client or a
+      client that reads shows the pane too (the 300 seconds end it). Past the bound a
+      client with pause-after has the pane paused and any other client is "too far
+      behind". The client queue itself stops reading its connection past 97 MiB (both
+      limits and a margin), which only a server that does not apply them reaches. The
+      server's record of what is not written (per pane, per client) has at most 1024
+      entries a pane and as many for replies; past that neighbouring entries merge and
+      a pane's age is overstated by less than the merge window (10 ms, doubled until the
+      entries fit).
+    - A server or client of an older release (which does not know the capability) keeps
+      the earlier behaviour: the client writes each frame to stdout as it reads it, a
+      client that stops reading for 10 seconds is disconnected (`%exit server exited
+      unexpectedly`), and pause-after measures how long the server's own queue for it
+      has waited.
 - **Shell and platform defaults.** `default-shell` is PowerShell, the project's purpose:
   `pwsh`, falling back to `powershell.exe` on Windows and to `$SHELL` (then `/bin/sh`)
   on Unix. On Unix a pane without a command runs its shell as a login shell (argv0 `-` and
