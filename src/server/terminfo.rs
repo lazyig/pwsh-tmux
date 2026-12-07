@@ -145,6 +145,18 @@ pub fn describe(term: &str, overrides: &[String], features: &Features) -> Vec<Va
     codes
 }
 
+/// tty-term.c:673-677: whether terminfo's entry, after terminal-overrides, has XT or a
+/// clear that starts with CSI; None without an entry.
+pub fn vt100_like(term: &str, overrides: &[String]) -> Option<bool> {
+    if terminfo(term).is_empty() {
+        return None;
+    }
+    let caps = describe(term, overrides, &Features::default());
+    let code = |name: &str| CODES.iter().position(|c| c.0 == name).map(|i| &caps[i]);
+    let clear_csi = matches!(code("clear"), Some(Value::Str(s)) if s.starts_with("\x1b["));
+    Some(code("XT") == Some(&Value::Flag(true)) || clear_csi)
+}
+
 /// tty_term_apply: `name=value` (vis-decoded), `name@` removes, `name` alone sets a flag
 /// (or an empty string).
 fn apply(codes: &mut [Value], caps: &[String], noreplace: bool) {
@@ -175,7 +187,7 @@ fn apply(codes: &mut [Value], caps: &[String], noreplace: bool) {
 }
 
 /// strunvis for override values: \E and \e are ESC, the C escapes, \^X and octal.
-fn unvis(s: &str) -> String {
+pub(super) fn unvis(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {

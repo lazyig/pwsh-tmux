@@ -34,14 +34,31 @@ pub const KNOWN: &[&str] = &[
     "overline", "progressbar", "rectfill", "RGB", "sixel", "strikethrough", "sync", "title", "usstyle", "utf8",
 ];
 
-/// Enabled features and the ones removed with `feature@` (term_features / term_nofeatures).
+/// Enabled features and the ones removed with `feature@` (term_features / term_nofeatures),
+/// then what tmux reads from capabilities rather than features: features the terminal has
+/// the capabilities for (terminfo kmous and smxx, a terminal-overrides value) and those a
+/// terminal-overrides entry removed the capabilities of. Only the first is listed.
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
-pub struct Features(pub BTreeSet<String>, pub BTreeSet<String>);
+pub struct Features(pub BTreeSet<String>, pub BTreeSet<String>, BTreeSet<&'static str>, BTreeSet<&'static str>);
 
 impl Features {
     pub fn has(&self, f: &str) -> bool {
         // RGB implies 256 colours (TERM_256COLOURS) without listing the 256 feature
-        self.0.contains(f) || (f == "256" && self.0.contains("RGB"))
+        (self.0.contains(f) || self.2.contains(f) || (f == "256" && self.has("RGB"))) && !self.3.contains(f)
+    }
+
+    /// A feature the terminal's capabilities give without listing it, unless `feature@` removed it.
+    fn assume(&mut self, f: &'static str) {
+        if !self.1.contains(f) {
+            self.2.insert(f);
+            self.3.remove(f);
+        }
+    }
+
+    /// A feature whose capabilities an override removed: off, but still listed (tty_term_apply).
+    fn mask(&mut self, f: &'static str) {
+        self.2.remove(f);
+        self.3.insert(f);
     }
 
     pub(super) fn add(&mut self, list: &str) {
@@ -56,6 +73,12 @@ impl Features {
     /// tty_parse_features: a trailing `@` removes a feature and keeps later lists from adding it
     /// back; an unknown name ends the list.
     pub fn parse(&mut self, list: &str, sep: &[char]) {
+        self.parse_tracking(list, sep, true);
+    }
+
+    /// `track` false is the client's -T (tmux.c, tty_parse_features with no disabled set):
+    /// a removal there keeps nothing out.
+    fn parse_tracking(&mut self, list: &str, sep: &[char], track: bool) {
         for f in list.split(sep) {
             let (name, remove) = match f.strip_suffix('@') { Some(n) => (n, true), None => (f, false) };
             // pwsh-tmux aliases for RGB and 256
@@ -63,7 +86,8 @@ impl Features {
             let Some(known) = KNOWN.iter().find(|k| k.eq_ignore_ascii_case(name)) else { break };
             if remove {
                 self.0.remove(*known);
-                self.1.insert(known.to_string());
+                self.2.remove(*known);
+                if track { self.1.insert(known.to_string()); }
             } else if !self.1.contains(*known) {
                 self.0.insert(known.to_string());
             }
@@ -150,7 +174,7 @@ pub fn compute_named(term: &str, program: &str, colorterm: &str, table: &[String
     // tmux order: -T, terminal-features, COLORTERM, then what the terminal is known to support;
     // a `feature@` removal keeps the later additions out.
     let mut f = Features::default();
-    f.parse(extra, &[':', ',']);
+    f.parse_tracking(extra, &[':', ','], false);
     for entry in table {
         // the pattern is read like an override (`::` is a colon), the features split at `:`
         let pat = override_tokens(entry).swap_remove(0);
@@ -172,8 +196,11 @@ pub fn compute_named(term: &str, program: &str, colorterm: &str, table: &[String
         // Windows console / Windows Terminal: a modern VT implementation
         f.add("RGB,mouse,bpaste,title,ccolour,cstyle,focus,clipboard,strikethrough,sync,usstyle,overline,hyperlinks");
     } else if term != "dumb" {
+        // stand-ins for terminfo kmous and smxx, which tmux uses without listing the features
+        // (bpaste, focus and title come with a VT100-like terminal: overrides)
         if term != "linux" && !term.starts_with("vt1") {
-            f.add("mouse,bpaste,strikethrough");
+            f.assume("mouse");
+            f.assume("strikethrough");
         }
         if term.contains("256col") || term.contains("direct") || term.starts_with("tmux") || term.starts_with("alacritty") || term.starts_with("xterm-kitty") || term.starts_with("foot") || term.starts_with("wezterm") || term.starts_with("xterm-ghostty") {
             f.set_colours("t256");
@@ -311,6 +338,69 @@ mod tests {
         assert!(compute("screen", "", &table, "Tc").has("RGB"));
     }
 
+    /// client_termfeatures as tmux 3.8 lists it (no device attributes reply): the default
+    /// terminal-features, then bpaste,focus,title for any VT100-like terminal
+    /// (tty-term.c:662-677). kmous and smxx are capabilities, not listed features.
+    #[test]
+    fn vt100_like_terminals_list_bpaste_focus_title() {
+        let table: Vec<String> = ["xterm*:clipboard:ccolour:cstyle:focus:title", "screen*:title", "rxvt*:ignorefkeys"].map(String::from).into();
+        let listed = |term: &str, overrides: &[&str], extra: &str| {
+            let mut f = compute(term, "", &table, extra);
+            overrides_for(term, overrides, &mut f);
+            f
+        };
+        for (term, list) in [
+            ("linux", "bpaste,focus,title"), ("tmux-256color", "bpaste,focus,title"), ("screen", "bpaste,focus,title"),
+            ("rxvt-unicode-256color", "bpaste,focus,ignorefkeys,title"), ("xterm-256color", "bpaste,ccolour,clipboard,cstyle,focus,title"),
+            ("dumb", ""),
+        ] {
+            assert_eq!(listed(term, &[], "").list(), list, "{term}");
+        }
+        let x = listed("xterm-256color", &[], "");
+        assert!(x.has("mouse") && x.has("strikethrough") && x.has("title"));
+        assert!(!listed("linux", &[], "").has("mouse"));
+        // XT is only the VT100-like flag: XT@ leaves xterm's title (clear is still CSI), XT
+        // gives a terminal all three
+        assert_eq!(listed("xterm-256color", &["xterm*:XT@"], "").list(), "bpaste,ccolour,clipboard,cstyle,focus,title");
+        assert_eq!(listed("dumb", &["dumb:XT"], "").list(), "bpaste,focus,title");
+        // a terminal-features removal keeps them out; one in -T does not (tmux.c parses -T
+        // with no disabled set)
+        let mut f = compute("xterm-256color", "", &["xterm*:title@".into()], "");
+        overrides_for("xterm-256color", &[], &mut f);
+        assert_eq!(f.list(), "bpaste,focus");
+        assert_eq!(listed("linux", &[], "title@").list(), "bpaste,focus,title");
+        // an override that removes a capability turns its feature off but leaves it listed
+        let m = listed("xterm-256color", &["xterm*:Ms@:Enbp@:Tc"], "");
+        assert_eq!(m.list(), "bpaste,ccolour,clipboard,cstyle,focus,RGB,title");
+        assert!(!m.has("clipboard") && !m.has("bpaste") && m.has("RGB"));
+        // with terminfo, vt52's clear is not CSI and it has no XT
+        if !terminfo_capabilities("vt52").is_empty() {
+            assert_eq!(listed("vt52", &[], "").list(), "");
+            assert_eq!(listed("vt52", &["vt52:XT"], "").list(), "bpaste,focus,title");
+        }
+    }
+
+    /// tty_apply_features: the title feature's tsl replaces terminfo's (rxvt-unicode has
+    /// OSC 2); an override still wins.
+    #[test]
+    fn feature_capabilities_replace_terminfo() {
+        let caps = |term: &str, overrides: &[&str]| {
+            let mut f = compute(term, "", &[], "title,cstyle");
+            overrides_for(term, overrides, &mut f)
+        };
+        if terminfo_capabilities("rxvt-unicode-256color").get("tsl").is_some_and(|v| v == "\x1b]2;") {
+            let c = caps("rxvt-unicode-256color", &[]);
+            assert_eq!((c["tsl"].as_str(), c["fsl"].as_str()), ("\x1b]0;", "\x07"));
+            assert_eq!(caps("rxvt-unicode-256color", &["rxvt*:tsl=\\E]2;"])["tsl"], "\x1b]2;");
+        }
+        // nothing to replace without terminfo: the renderer's defaults are the features'
+        assert!(caps("no-such-terminal-here", &[]).get("tsl").is_none());
+    }
+
+    fn overrides_for(term: &str, table: &[&str], f: &mut Features) -> Caps {
+        overrides(term, &table.iter().map(|s| s.to_string()).collect::<Vec<_>>(), f)
+    }
+
     #[test]
     fn colors_override_sets_terminfo_colours_not_the_256_feature() {
         let mut f = compute("screen", "", &[], "");
@@ -359,13 +449,42 @@ mod tests {
     }
 }
 
-/// Apply terminfo overrides to the capabilities used by our VT renderer.
-/// String capabilities are retained so an explicit Ss/Se is never replaced by cstyle.
+/// tty_term_create from terminal-overrides on: the capabilities used by our VT renderer
+/// (terminfo's, then the overrides, the features' capabilities and the overrides again)
+/// and the features that come with them. String capabilities are retained so an explicit
+/// Ss/Se is never replaced by cstyle.
 ///
 /// terminfo's capabilities are shared with the other clients of the same terminal and
-/// copied only once an override changes them.
+/// copied only once an override or a feature changes them.
 pub fn overrides(term: &str, table: &[String], features: &mut Features) -> Caps {
     let mut caps = Caps(terminfo_capabilities(term));
+    apply_overrides(term, table, features, &mut caps);
+    // tty-term.c:662-677: a VT100-like terminal (XT, or clear starting with CSI) has these
+    if super::theme::vt100_like(term, table) {
+        features.add("bpaste,focus,title");
+    }
+    // tty_apply_features: a feature's capabilities replace terminfo's, except cstyle's
+    // (TERM_NOREPLACE). Those terminfo lacks are left to the renderer's defaults, which are
+    // the features' own; flags are not kept here.
+    for f in KNOWN.iter().filter(|f| **f != "cstyle" && features.0.contains(**f)) {
+        for cap in super::terminfo::feature_capabilities(f) {
+            let cap = override_tokens(cap).concat();
+            let (name, value) = match cap.split_once('=') {
+                Some((n, v)) => (n, super::terminfo::unvis(v)),
+                None if cap.ends_with('@') => (&cap[..cap.len() - 1], String::new()),
+                None => continue,
+            };
+            if caps.get(name).is_some_and(|v| !v.is_empty() && *v != value) {
+                caps.insert(name.to_string(), value);
+            }
+        }
+    }
+    apply_overrides(term, table, features, &mut caps);
+    caps
+}
+
+/// tty_term_apply_overrides; the capabilities that stand for features turn them on or off.
+fn apply_overrides(term: &str, table: &[String], features: &mut Features, caps: &mut Caps) {
     for entry in table {
         let parts = override_tokens(entry);
         let mut parts = parts.iter().map(String::as_str);
@@ -384,14 +503,20 @@ pub fn overrides(term: &str, table: &[String], features: &mut Features) -> Caps 
                     _ => features.set_colours("mono"),
                 }
             }
+            // Tc or RGB adds the RGB feature (tty-term.c:679-683); the others are capabilities
+            // tmux uses without listing a feature. XT is only TERM_VT100LIKE (theme::vt100_like)
             let feature = match name {
                 "Tc" | "RGB" => "RGB", "Ss" | "Se" => "cstyle", "Cs" | "Cr" => "ccolour",
-                "Ms" => "clipboard", "Enbp" | "Dsbp" => "bpaste", "XT" => "title", "Dsfcs" | "Enfcs" => "focus",
+                "Ms" => "clipboard", "Enbp" | "Dsbp" => "bpaste", "Dsfcs" | "Enfcs" => "focus",
                 _ => "",
             };
-            if !feature.is_empty() {
-                if value.is_empty() { features.0.remove(feature); }
-                else { features.add(feature); }
+            if value.is_empty() && !feature.is_empty() {
+                features.mask(feature);
+            } else if feature == "RGB" {
+                features.3.remove("RGB");
+                features.add("RGB");
+            } else if !feature.is_empty() {
+                features.assume(feature);
             }
             let value = decode_capability(&value);
             if caps.get(name) != Some(&value) {
@@ -399,7 +524,6 @@ pub fn overrides(term: &str, table: &[String], features: &mut Features) -> Caps 
             }
         }
     }
-    caps
 }
 
 /// tty_term_override_next: split at `:`, where `::` is a literal colon.
