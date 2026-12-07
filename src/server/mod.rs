@@ -769,10 +769,20 @@ impl Pane {
         }
     }
 
-    /// What the pane runs (osdep_get_name), as #{pane_current_command} and the tree's
-    /// search read it: on Unix read now, as tmux does (quick); on Windows, and where it
-    /// cannot be read (an exec not finished), the last name found. A dead pane on Unix
-    /// has no pty to ask, so it is the start command, else the shell (format.c:958-978).
+    /// What the pane runs, as the choose-tree search reads it (osdep_get_name): None for a
+    /// dead pane, whose pty is closed (server_destroy_pane sets wp->fd to -1), so it never
+    /// matches (window-tree.c:948-950); else [`Pane::current_command`].
+    pub fn running_command(&self) -> Option<String> {
+        if self.dead.is_some() {
+            return None;
+        }
+        Some(self.current_command()).filter(|c| !c.is_empty())
+    }
+
+    /// What the pane runs (osdep_get_name), as #{pane_current_command} reads it: on Unix
+    /// read now, as tmux does (quick); on Windows, and where it cannot be read (an exec
+    /// not finished), the last name found. A dead pane on Unix has no pty to ask, so it
+    /// is the start command, else the shell (format.c:958-978).
     pub fn current_command(&self) -> String {
         #[cfg(unix)]
         {
@@ -3607,8 +3617,10 @@ impl Server {
         self.name_unknown.retain(|(p, g), _| panes.get(p).is_some_and(|p| p.generation == *g));
         for wid in wids {
             let Some(active) = self.windows.get(&wid).map(|w| w.active) else { continue };
-            // (a pane's exit is not a change: tmux sets PANE_CHANGED only for output, the
-            // active pane and modes, server-fn.c:354-420)
+            // (a pane's exit is not a change: tmux sets PANE_CHANGED only for output
+            // (input.c:1058), a new active pane (window.c:774), modes (window.c:1217,
+            // 1785, 1828), automatic-rename set on (options.c:1384) and break-pane
+            // (cmd-break-pane.c:182), not in server_destroy_pane)
             let seen = self.panes.get(&active).map(|p| (active, p.mode.as_ref().map(std::mem::discriminant)));
             let auto = self.opt_window_on(Some(wid), "automatic-rename");
             let st = self.name_state.entry(wid).or_default();
