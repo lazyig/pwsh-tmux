@@ -1272,6 +1272,31 @@ fn automatic_names_have_no_session_or_winlink_and_may_be_empty() {
 }
 
 #[test]
+fn automatic_names_have_no_linked_windows_or_window_loop() {
+    // window_linked and window_linked_sessions(_list) need a winlink (format.c:714-715,
+    // 3258, 3288-3289); a W loop (and N/w) without a session fails and stops the
+    // expansion (format.c:5301-5304, 5366-5369); a P loop has the window
+    let f = fixture();
+    let pane = f.pane;
+    let wid = f.window_of(pane).unwrap();
+    let (sid, _) = f.session_of_pane(pane).unwrap();
+    let name = f.sessions[&sid].name.clone();
+    let windows = f.sessions[&sid].links.len();
+    let panes = f.windows[&wid].panes().len();
+    let linked = "i#{window_linked}z#{window_linked_sessions}Z#{window_linked_sessions_list}q";
+    assert_eq!(f.expand_window_name(wid, pane, linked), "izZq");
+    assert_eq!(f.expand_window_name(wid, pane, "P#{W:x}Q"), "P");
+    assert_eq!(f.expand_window_name(wid, pane, "A#{N/w:x}B"), "A");
+    assert_eq!(f.expand_window_name(wid, pane, "C#{P:y}D"), format!("C{}D", "y".repeat(panes)));
+    // with the session and winlink they expand
+    assert_eq!(f.expand_for_pane(pane, linked), format!("i0z1Z{name}q"));
+    assert_eq!(f.expand_for_pane(pane, "P#{W:x}Q"), format!("P{}Q", "x".repeat(windows)));
+    // with nothing at all, the P loop fails too; the S loop never does
+    let sessions = f.sessions.len();
+    assert_eq!(f.expand(vars::Target::default(), None, "a#{S:s}b#{P:p}c"), format!("a{}b", "s".repeat(sessions)));
+}
+
+#[test]
 fn keys_of_one_read_wait_behind_the_prompt_one_of_them_opens() {
     // server_client_handle_key0 takes every key of a read before the client's queue runs
     // any: C-b : opens a prompt that waits (CMD_RETURN_WAIT), and the keys read with it

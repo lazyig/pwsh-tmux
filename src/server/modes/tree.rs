@@ -786,7 +786,8 @@ impl Tree {
         match &node.data {
             ItemData::Session(id) => srv.sessions.get(id).is_some_and(|x| has(&x.name)),
             ItemData::Window(id, i) => srv.sessions.get(id).and_then(|x| x.links.get(i)).and_then(|w| srv.windows.get(w)).is_some_and(|w| has(&w.name)),
-            ItemData::Pane(_, _, p) => srv.panes.get(p).map(|p| p.current_command()).is_some_and(|cmd| !cmd.is_empty() && has(&cmd)),
+            // window_tree_search: osdep_get_name, which a dead pane never matches
+            ItemData::Pane(_, _, p) => srv.panes.get(p).and_then(|p| p.running_command()).is_some_and(|cmd| has(&cmd)),
             ItemData::Buffer(name) => has(name) || srv.buffers.iter().find(|b| &b.name == name).is_some_and(|b| has(&String::from_utf8_lossy(&b.data))),
             ItemData::Client(c) => srv.clients.get(c).is_some_and(|c| has(&c.name())),
             _ => has(&node.name),
@@ -1933,6 +1934,30 @@ mod tests {
             .collect();
         let lines = (0..n).map(|i| TLine { item: i, depth: 0, last: i + 1 == n, flat: true, key: None }).collect();
         Built { nodes, roots: (0..n).collect(), lines, no_matches: false }
+    }
+
+    #[test]
+    fn search_never_matches_a_dead_pane() {
+        // window_tree_search reads osdep_get_name(wp->fd), which fails for a dead pane
+        // (fd -1), so it never matches (window-tree.c:948-950); pane_current_command
+        // still names it, from its command
+        let (mut srv, _events) = crate::server::security_tests::fixture();
+        let mut ctx = Ctx::default();
+        srv.exec(vec!["new-session".into(), "-d".into(), "-s".into(), "t".into()], &mut ctx).unwrap();
+        let sid = *srv.sessions.keys().next().unwrap();
+        let idx = srv.sessions[&sid].active;
+        let pane = srv.windows[&srv.sessions[&sid].links[&idx]].active;
+        let node = Node { tag: String::new(), name: String::new(), text: None, data: ItemData::Pane(sid, idx, pane), parent: None, children: vec![], expanded: false, tagged: false, align: false, no_tag: false, draw_as_parent: false };
+        let t = Tree::new(TreeKind::Tree, pane, Target::default());
+        let p = srv.panes.get_mut(&pane).unwrap();
+        p.track.argv = vec!["zzprog --flag".into()];
+        p.current_cmd = "zzprog".into();
+        p.kill();
+        p.dead = Some((Some(0), 0));
+        assert!(srv.panes[&pane].current_command().contains("zzprog"));
+        assert_eq!(srv.panes[&pane].running_command(), None);
+        assert!(!t.search_matches(&srv, &node, "zzprog", true));
+        assert!(!t.search_matches(&srv, &node, "flag", true));
     }
 
     #[test]

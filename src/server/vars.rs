@@ -179,8 +179,15 @@ impl Vars for VarCtx<'_> {
         self.client_colour_escape(name, background)
     }
 
-    fn contexts(&self, kind: char, flags: &str) -> Vec<(Box<dyn Vars + '_>, bool)> {
+    fn contexts(&self, kind: char, flags: &str) -> Option<Vec<(Box<dyn Vars + '_>, bool)>> {
         let mut targets = Vec::new();
+        // format_defaults: without a session the client's (ft->s), then its current window
+        // (ft->w); a W loop without a session and a P loop without a window fail
+        // (format_loop_windows, format_loop_panes), and so does the expansion
+        let loop_sess = self.t.sid.or_else(|| self.client.and_then(|c| self.srv.clients.get(&c)).and_then(|c| c.session))
+            .and_then(|s| self.srv.sessions.get(&s));
+        let loop_win = self.t.wid.or_else(|| self.t.pane.and_then(|p| self.srv.window_of(p)))
+            .or_else(|| loop_sess.and_then(|s| s.links.get(&s.active).copied()));
         match kind {
             'S' => {
                 let mut sessions: Vec<_> = self.srv.sessions.values().collect();
@@ -193,22 +200,27 @@ impl Vars for VarCtx<'_> {
                 }
             }
             'W' => {
-                if let Some(s) = self.t.sid.and_then(|s| self.srv.sessions.get(&s)) {
-                    for (&idx, &wid) in &s.links {
-                        let pane = self.srv.windows.get(&wid).map(|w| w.active);
-                        targets.push((Target { sid: Some(s.id), idx: Some(idx), wid: Some(wid), pane }, idx == s.active));
-                    }
+                let s = loop_sess?;
+                for (&idx, &wid) in &s.links {
+                    let pane = self.srv.windows.get(&wid).map(|w| w.active);
+                    targets.push((Target { sid: Some(s.id), idx: Some(idx), wid: Some(wid), pane }, idx == s.active));
                 }
             }
             'P' => {
-                if let Some(w) = self.t.wid.and_then(|w| self.srv.windows.get(&w)) {
-                    // format_loop_panes: creation order, or i (pane index) or z (z order);
-                    // r reverses whichever it is
-                    let order = if flags.contains('i') { super::cmds::sort::Order::Index } else if flags.contains('z') { super::cmds::sort::Order::Z } else { super::cmds::sort::Order::Creation };
-                    let panes = self.srv.sorted_panes(w.id, super::cmds::sort::Criteria { order: Some(order), reversed: flags.contains('r') });
-                    for pane in panes {
-                        targets.push((Target { pane: Some(pane), ..self.t }, pane == w.active));
+                let w = loop_win.and_then(|w| self.srv.windows.get(&w))?;
+                // each pane with the format's session and winlink (those it fell back to too)
+                let mut base = Target { wid: Some(w.id), ..self.t };
+                if base.sid.is_none() {
+                    if let Some(s) = loop_sess.filter(|s| s.links.get(&s.active) == Some(&w.id)) {
+                        (base.sid, base.idx) = (Some(s.id), Some(s.active));
                     }
+                }
+                // format_loop_panes: creation order, or i (pane index) or z (z order);
+                // r reverses whichever it is
+                let order = if flags.contains('i') { super::cmds::sort::Order::Index } else if flags.contains('z') { super::cmds::sort::Order::Z } else { super::cmds::sort::Order::Creation };
+                let panes = self.srv.sorted_panes(w.id, super::cmds::sort::Criteria { order: Some(order), reversed: flags.contains('r') });
+                for pane in panes {
+                    targets.push((Target { pane: Some(pane), ..base }, pane == w.active));
                 }
             }
             _ => {}
@@ -222,10 +234,10 @@ impl Vars for VarCtx<'_> {
         // the loops' format_defaults pass the session, the winlink, or the pane
         let mut extra = self.extra.clone();
         extra.insert(FORMAT_TYPE.to_string(), match kind { 'S' => "S", 'W' => "W", _ => "P" }.to_string());
-        targets.into_iter().map(|(t, active)| {
+        Some(targets.into_iter().map(|(t, active)| {
             let ctx: Box<dyn Vars + '_> = Box::new(VarCtx { srv: self.srv, t, client: self.client, extra: extra.clone() });
             (ctx, active)
-        }).collect()
+        }).collect())
     }
 
     fn search(&self, pattern: &str, regex: bool, ignore_case: bool) -> usize {
@@ -437,9 +449,11 @@ impl Vars for VarCtx<'_> {
             "window_marked_flag" => win.filter(|_| sess.zip(t.idx).is_some()).map(|w| b(srv.marked.is_some_and(|m| w.has_pane(m)))),
             "window_start_flag" => sess.zip(t.idx).map(|(s, i)| b(s.links.keys().next() == Some(&i))),
             "window_end_flag" => sess.zip(t.idx).map(|(s, i)| b(s.links.keys().next_back() == Some(&i))),
-            "window_linked" => win.map(|w| b(srv.links_of(w.id).len() > 1)),
+            // window_linked and window_linked_sessions(_list) need a winlink (format.c:3258,
+            // 3288-3289, 714-715), as the other winlink variables do
+            "window_linked" => win.filter(|_| sess.zip(t.idx).is_some()).map(|w| b(srv.links_of(w.id).len() > 1)),
             // a session group counts once
-            "window_linked_sessions" => win.map(|w| {
+            "window_linked_sessions" => win.filter(|_| sess.zip(t.idx).is_some()).map(|w| {
                 let mut keys: Vec<(bool, u32)> = srv.links_of(w.id).into_iter()
                     .map(|(s, _)| srv.sessions[&s].group.map_or((false, s), |g| (true, g))).collect();
                 keys.sort_unstable();
@@ -459,7 +473,7 @@ impl Vars for VarCtx<'_> {
                     .filter(|(s, i)| srv.sessions[s].active == *i).map(|(s, _)| srv.sessions[&s].name.clone()).collect();
                 if name == "window_active_sessions" { names.len().to_string() } else { names.join(",") }
             }).filter(|v| !v.is_empty()),
-            "window_linked_sessions_list" => win.map(|w| srv.winlinks_of(w.id).into_iter().map(|(s, _)| srv.sessions[&s].name.clone()).collect::<Vec<_>>().join(",")).filter(|v| !v.is_empty()),
+            "window_linked_sessions_list" => win.filter(|_| sess.zip(t.idx).is_some()).map(|w| srv.winlinks_of(w.id).into_iter().map(|(s, _)| srv.sessions[&s].name.clone()).collect::<Vec<_>>().join(",")).filter(|v| !v.is_empty()),
             "window_stack_index" => sess.zip(t.idx).map(|(s, i)| s.last.iter().position(|x| *x == i).map_or(0, |n| n + 1).to_string()),
             // tmux's default cell size when the terminal does not report pixels
             "window_cell_width" => win.map(|_| "16".into()),

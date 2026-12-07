@@ -15,9 +15,11 @@ pub trait Vars {
     fn shell(&self, _command: &str) -> Option<String> {
         None
     }
-    /// Contexts for S/W/P loops, paired with their active state.
-    fn contexts(&self, _kind: char, _flags: &str) -> Vec<(Box<dyn Vars + '_>, bool)> {
-        Vec::new()
+    /// Contexts for S/W/P loops, paired with their active state. None when the loop has
+    /// nothing to loop in (a W loop without a session, a P loop without a window): tmux's
+    /// format_loop_windows and format_loop_panes fail then, and so does the expansion.
+    fn contexts(&self, _kind: char, _flags: &str) -> Option<Vec<(Box<dyn Vars + '_>, bool)>> {
+        Some(Vec::new())
     }
     /// First matching visible pane row (one-based), or zero.
     fn search(&self, _pattern: &str, _regex: bool, _ignore_case: bool) -> usize {
@@ -65,8 +67,9 @@ pub trait Vars {
 enum Call {
     Get(String, Option<String>),
     Shell(String, Option<String>),
-    /// The trace of each context's own questions, with its active state.
-    Contexts(char, String, Vec<(std::rc::Rc<Trace>, bool)>),
+    /// The trace of each context's own questions, with its active state (None: the loop
+    /// failed).
+    Contexts(char, String, Option<Vec<(std::rc::Rc<Trace>, bool)>>),
     Search(String, bool, bool, usize),
     Entries(char, String, Vec<HashMap<String, String>>),
     ClientContexts(String, Vec<std::rc::Rc<Trace>>),
@@ -112,10 +115,12 @@ impl Trace {
         self.calls.borrow().iter().all(|call| match call {
             Call::Get(name, v) => vars.get(name) == *v,
             Call::Shell(command, v) => vars.shell(command) == *v,
-            Call::Contexts(kind, flags, traces) => {
-                let contexts = vars.contexts(*kind, flags);
-                contexts.len() == traces.len() && contexts.iter().zip(traces).all(|((v, active), (t, was))| active == was && t.answers_hold(v.as_ref()))
-            }
+            Call::Contexts(kind, flags, traces) => match (vars.contexts(*kind, flags), traces) {
+                (Some(contexts), Some(traces)) => contexts.len() == traces.len()
+                    && contexts.iter().zip(traces).all(|((v, active), (t, was))| active == was && t.answers_hold(v.as_ref())),
+                (None, None) => true,
+                _ => false,
+            },
             Call::Search(pattern, regex, ignore_case, v) => vars.search(pattern, *regex, *ignore_case) == *v,
             Call::Entries(kind, flags, v) => vars.entries(*kind, flags) == *v,
             Call::ClientContexts(flags, traces) => {
@@ -182,14 +187,14 @@ impl Vars for Recorder<'_> {
         self.record(Call::Shell(command.into(), v.clone()));
         v
     }
-    fn contexts(&self, kind: char, flags: &str) -> Vec<(Box<dyn Vars + '_>, bool)> {
+    fn contexts(&self, kind: char, flags: &str) -> Option<Vec<(Box<dyn Vars + '_>, bool)>> {
         let mut traces = Vec::new();
-        let contexts = self.vars().contexts(kind, flags).into_iter().map(|(v, active)| {
+        let contexts = self.vars().contexts(kind, flags).map(|contexts| contexts.into_iter().map(|(v, active)| {
             let (recorder, trace) = self.context(v);
             traces.push((trace, active));
             (Box::new(recorder) as Box<dyn Vars + '_>, active)
-        }).collect();
-        self.record(Call::Contexts(kind, flags.into(), traces));
+        }).collect());
+        self.record(Call::Contexts(kind, flags.into(), contexts.as_ref().map(|_| traces)));
         contexts
     }
     fn search(&self, pattern: &str, regex: bool, ignore_case: bool) -> usize {
@@ -743,9 +748,15 @@ impl<'a> Expander<'a> {
             let flags = m.and_then(|m| m.args.first()).map(String::as_str).unwrap_or("");
             self.expand_loop(kind, flags, copy, depth)?
         } else if let Some(kind) = name_kind {
-            let name = ex(copy);
             let key = if kind == 'S' { "session_name" } else { "window_name" };
-            bool_str(self.vars.contexts(kind, "").iter().any(|(v, _)| v.get(key).as_deref() == Some(&name)))
+            // format_window_name fails without a session, as the W loop does, before it
+            // expands the name (format.c:5301-5304)
+            let Some(contexts) = self.vars.contexts(kind, "") else {
+                self.log(depth, || "window name but no session".into());
+                return None;
+            };
+            let name = ex(copy);
+            bool_str(contexts.iter().any(|(v, _)| v.get(key).as_deref() == Some(&name)))
         } else if let Some(m) = last("C") {
             let flags = m.args.first().map(String::as_str).unwrap_or("");
             self.vars.search(&ex(copy), flags.contains('r'), flags.contains('i')).to_string()
@@ -971,7 +982,13 @@ impl<'a> Expander<'a> {
         let owned: Vec<Box<dyn Vars + '_>>;
         let rows: Vec<(&dyn Vars, bool, HashMap<String, String>)> = match kind {
             'S' | 'W' | 'P' => {
-                let contexts = self.vars.contexts(kind, flags);
+                // format_loop_windows and format_loop_panes fail without a session or
+                // window (format.c:5366-5369, 5446-5449): format_replace fails, which stops
+                // the expansion there (format_expand1)
+                let Some(contexts) = self.vars.contexts(kind, flags) else {
+                    self.log(depth, || if kind == 'P' { "pane loop but no window" } else { "window loop but no session" }.into());
+                    return None;
+                };
                 // The current session is that of the client the format is for.
                 let client_session = self.vars.get("client_session").filter(|s| !s.is_empty());
                 let actives: Vec<bool> = contexts.iter().map(|(v, active)| {
@@ -1114,7 +1131,7 @@ impl Vars for Overlay<'_> {
     fn shell(&self, command: &str) -> Option<String> {
         self.base.shell(command)
     }
-    fn contexts(&self, kind: char, flags: &str) -> Vec<(Box<dyn Vars + '_>, bool)> {
+    fn contexts(&self, kind: char, flags: &str) -> Option<Vec<(Box<dyn Vars + '_>, bool)>> {
         self.base.contexts(kind, flags)
     }
     fn search(&self, pattern: &str, regex: bool, ignore_case: bool) -> usize {
@@ -3418,15 +3435,15 @@ mod tests {
         fn get(&self, name: &str) -> Option<String> {
             (name == "client_session").then(|| "two".into())
         }
-        fn contexts(&self, kind: char, _: &str) -> Vec<(Box<dyn Vars + '_>, bool)> {
-            if kind == 'W' {
+        fn contexts(&self, kind: char, _: &str) -> Option<Vec<(Box<dyn Vars + '_>, bool)>> {
+            Some(if kind == 'W' {
                 vec![(Box::new(UserVars(vars(&[("window_index", "2"), ("window_name", "one")]))), true),
                     (Box::new(UserVars(vars(&[("window_index", "4"), ("window_name", "two"), ("@c", "red")]))), false)]
             } else if kind == 'S' {
                 vec![(Box::new(vars(&[("session_name", "one")])), false), (Box::new(vars(&[("session_name", "two")])), false)]
             } else {
                 Vec::new()
-            }
+            })
         }
         fn entries(&self, kind: char, flags: &str) -> Vec<HashMap<String, String>> {
             match kind {
@@ -3467,6 +3484,40 @@ mod tests {
         assert_eq!(expand("#{N:one}|#{N/w:missing}|#{N/s:two}|#{N/x:two}", &LoopVars), "1|0|1|");
         // The current session is the client's.
         assert_eq!(expand("#{S:#{session_name},*#{session_name}} ", &LoopVars), "one*two ");
+    }
+
+    /// No session and no window: the W and P loops (and N/w) have nothing to loop in.
+    struct NoSessionVars;
+    impl Vars for NoSessionVars {
+        fn get(&self, name: &str) -> Option<String> {
+            (name == "x").then(|| "X".into())
+        }
+        fn contexts(&self, kind: char, _: &str) -> Option<Vec<(Box<dyn Vars + '_>, bool)>> {
+            (kind == 'S').then(|| vec![(Box::new(vars(&[("session_name", "one")])) as Box<dyn Vars + '_>, false)])
+        }
+    }
+
+    #[test]
+    fn a_loop_with_nothing_to_loop_in_stops_the_expansion() {
+        // format_loop_windows ("window loop but no session"), format_loop_panes ("pane loop
+        // but no window") and format_window_name fail; format_replace fails and
+        // format_expand1 stops, keeping what it had (format.c:5301, 5366, 5446, 6389-6395)
+        assert_eq!(expand("a#{x}b#{W:w}c#{x}", &NoSessionVars), "aXb");
+        assert_eq!(expand("a#{P:p}b", &NoSessionVars), "a");
+        assert_eq!(expand("a#{N/w:one}b", &NoSessionVars), "a");
+        // the S and L loops and N/s never fail
+        assert_eq!(expand("a#{S:#{session_name}}b#{L:c}c#{N/s:one}d", &NoSessionVars), "aonebc1d");
+        // a nested expansion (a conditional's branch) stops by itself: the branch keeps
+        // what it had and the outer one goes on
+        assert_eq!(expand("a#{?x,b#{W:w}c,d}e", &NoSessionVars), "abe");
+        // a recorded expansion holds only while the loop still fails
+        let recorder = Recorder::new(&NoSessionVars);
+        assert_eq!(expand("a#{W:w}b", &recorder), "a");
+        assert!(recorder.trace().holds(&NoSessionVars));
+        assert!(!recorder.trace().holds(&LoopVars));
+        let recorder = Recorder::new(&LoopVars);
+        expand("a#{W:w}b", &recorder);
+        assert!(!recorder.trace().holds(&NoSessionVars));
     }
 
     #[test]
