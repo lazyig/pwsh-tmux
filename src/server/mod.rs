@@ -3013,8 +3013,16 @@ impl Server {
     /// set) and the pane is redrawn alone: text written by an earlier part of the same
     /// read is not modelled.
     fn pane_scroll_redraw(&mut self, id: PaneId, wid: WinId, scrolled: (bool, bool)) {
+        // a pane in a mode is parsed with no tty commands (input_parse_pane: wp NULL
+        // while wp->modes is not empty, input.c:1065-1068), so nothing is queued
+        if self.panes.get(&id).is_none_or(|p| p.mode.is_some()) {
+            return;
+        }
+        let shown: Vec<ClientId> = self.clients.values().filter(|c| c.session.is_some() && c.features.has("sync")).map(|c| c.id).filter(|cid| self.client_window(*cid) == Some(wid)).collect();
+        if shown.is_empty() {
+            return;
+        }
         let Some(rect) = self.pane_rect(id) else { return };
-        let shown: Vec<ClientId> = self.clients.values().filter(|c| c.session.is_some()).map(|c| c.id).filter(|cid| self.client_window(*cid) == Some(wid)).collect();
         for cid in shown {
             let Some(c) = self.clients.get_mut(&cid) else { continue };
             // an overlay (popup) sends every scroll under it through tty_redraw_region

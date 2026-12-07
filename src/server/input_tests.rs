@@ -2417,6 +2417,22 @@ fn a_large_scroll_in_a_narrow_pane_is_a_window_redraw_when_the_tty_has_output_wa
 }
 
 #[test]
+fn a_large_scroll_in_a_pane_in_a_mode_is_no_window_redraw() {
+    // input_parse_pane writes a pane in a mode with no tty commands (wp NULL, input.c:
+    // 1065-1068): nothing is queued, so no redraw is promoted and no title is checked
+    let mut f = titles_fixture("T", "title,sync");
+    run(&mut f, &["split-window", "-d", "-h"]);
+    let pane = f.pane;
+    run(&mut f, &["copy-mode", "-t", &format!("%{pane}")]);
+    drawn(&mut f);
+    let c = f.clients.get_mut(&1).unwrap();
+    c.dirty = false;
+    let g = f.panes[&pane].generation;
+    f.pane_data(pane, g, b"\x1b[999;1H\n");
+    assert!(!f.clients[&1].dirty);
+}
+
+#[test]
 fn scrolls_under_a_popup_are_redrawn() {
     // c->overlay_check is set while a popup is up: tty_cmd_linefeed and the others
     // redraw the region instead of scrolling it, whatever the pane's width and margins
