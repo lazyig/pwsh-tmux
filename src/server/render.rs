@@ -855,6 +855,24 @@ pub(super) fn can_scroll(caps: &std::collections::BTreeMap<String, String>) -> b
     caps.get("csr").is_none_or(|v| !v.is_empty())
 }
 
+/// tsl, Swd or fsl as tty_set_title and tty_set_path find them (tty_term_has): from
+/// terminfo or terminal-overrides whatever the features are, else the title or osc7
+/// feature's own (tty_apply_features adds them; Windows consoles have no terminfo and
+/// the title feature). None when the terminal has none or an override removed it
+/// (`tsl@` and `fsl@` leave an empty value).
+fn title_capability(caps: &std::collections::BTreeMap<String, String>, feats: &features::Features, name: &str) -> Option<String> {
+    let (default, from_feature) = match name {
+        "tsl" => ("\x1b]0;", feats.has("title")),
+        "Swd" => ("\x1b]7;", feats.has("osc7")),
+        _ => ("\x07", feats.has("title") || feats.has("osc7")),
+    };
+    match caps.get(name) {
+        Some(v) if v.is_empty() => None,
+        Some(_) => Some(features::string_capability(caps, name, default, &[])),
+        None => from_feature.then(|| features::string_capability(caps, name, default, &[])),
+    }
+}
+
 fn erasable(c: &Cell) -> bool {
     c.text == " " && c.style.bg == Color::Default && c.style.attrs & (UNDERLINE | INVERSE | STRIKE) == 0
 }
@@ -2256,18 +2274,15 @@ impl Server {
         next.changed = prev.is_some().then(|| same.iter().map(|s| !s).collect());
         let mut out = String::new();
         let mut changed = false;
-        // tty_set_title and tty_set_path, before the redraw: tsl or Swd, then fsl, from the
-        // title and osc7 features unless overridden; nothing when an override removed one
-        // (tsl@ or fsl@ leaves an empty value)
-        let cap = |name: &str, fallback: &str| match c.term_caps.get(name) {
-            Some(v) if v.is_empty() => None,
-            _ => Some(features::string_capability(&c.term_caps, name, fallback, &[])),
-        };
-        let fsl = cap("fsl", "\x07");
-        for (text, feature, start, default) in [(&title_update, "title", "tsl", "\x1b]0;"), (&path_update, "osc7", "Swd", "\x1b]7;")] {
-            if let (Some(t), true, Some(start), Some(fsl)) = (text, feats.has(feature), cap(start, default), &fsl) {
-                let _ = write!(out, "{start}{t}{fsl}");
-                changed = true;
+        // tty_set_title and tty_set_path, before the redraw: tsl or Swd, then fsl, when the
+        // terminal has both (tty.c:743-764)
+        if title_update.is_some() || path_update.is_some() {
+            let fsl = title_capability(&c.term_caps, &feats, "fsl");
+            for (text, start) in [(&title_update, "tsl"), (&path_update, "Swd")] {
+                if let (Some(t), Some(start), Some(fsl)) = (text, title_capability(&c.term_caps, &feats, start), &fsl) {
+                    let _ = write!(out, "{start}{t}{fsl}");
+                    changed = true;
+                }
             }
         }
         if let Some(t) = title_update {

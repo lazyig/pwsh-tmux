@@ -2386,3 +2386,45 @@ fn commands_set_a_redraw_flag_where_tmux_does() {
     assert!(!sets_flag(&mut f, &["select-window", "-t", ":1"]));
     assert!(sets_flag(&mut f, &["select-window", "-T"]));
 }
+
+#[test]
+fn the_title_needs_tsl_and_fsl_not_the_title_feature() {
+    // tty_set_title and tty_set_path check only for tsl (Swd) and fsl (tty.c:743-764):
+    // from terminfo or terminal-overrides they are written without the title or osc7
+    // feature, and the features' own are used where the terminal has none
+    let cases: &[(&str, &[(&str, &str)], Option<&str>)] = &[
+        ("title", &[], Some("\x1b]0;TT\x07")),
+        ("", &[], None),
+        ("", &[("tsl", "\x1b]2;"), ("fsl", "\x07")], Some("\x1b]2;TT\x07")),
+        ("", &[("tsl", "\x1b]2;")], None),
+        ("osc7", &[("tsl", "\x1b]2;")], Some("\x1b]2;TT\x07")),
+        ("title", &[("tsl", "")], None),
+        ("title", &[("fsl", "")], None),
+        ("title", &[("fsl", "\x1b\\")], Some("\x1b]0;TT\x1b\\")),
+    ];
+    for (feats, caps, want) in cases {
+        let mut f = titles_fixture("TT", feats);
+        let c = f.clients.get_mut(&1).unwrap();
+        c.term_caps = Default::default();
+        for (k, v) in *caps {
+            c.term_caps.insert(k.to_string(), v.to_string());
+        }
+        let out = drawn(&mut f);
+        match want {
+            Some(w) => assert!(out.contains(w), "{feats} {caps:?}: {out:?}"),
+            None => assert!(!out.contains("TT"), "{feats} {caps:?}: {out:?}"),
+        }
+    }
+    // the path: Swd from terminfo or the osc7 feature
+    for (feats, caps, want) in [("", &[("Swd", "\x1b]7;"), ("fsl", "\x07")][..], true), ("", &[("Swd", "\x1b]7;")], false), ("osc7", &[], true), ("osc7", &[("Swd", "")], false)] {
+        let mut f = titles_fixture("TT", feats);
+        let c = f.clients.get_mut(&1).unwrap();
+        c.term_caps = Default::default();
+        for (k, v) in caps {
+            c.term_caps.insert(k.to_string(), v.to_string());
+        }
+        feed(&mut f, b"\x1b]7;file://h/p\x07");
+        let out = drawn(&mut f);
+        assert_eq!(out.contains("\x1b]7;file://h/p\x07"), want, "{feats} {caps:?}: {out:?}");
+    }
+}
