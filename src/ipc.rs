@@ -104,8 +104,9 @@ pub fn connect() -> io::Result<Stream> {
     let same = creds.euid().is_some_and(|u| u == unsafe { libc::geteuid() });
     #[cfg(windows)]
     let same = creds.pid().is_some_and(|p| win::same_user(p as u32)) || {
-        // a server elevated by UAC runs as this user, but a client that is not elevated
-        // cannot open its process: the pipe then vouches for it (see pipe_is_ours)
+        // an elevated server runs as this user, but a client that is not elevated cannot
+        // open its process when it was elevated in another logon session (an OpenSSH
+        // login of an administrator): the pipe then vouches for it (see pipe_is_ours)
         use std::os::windows::io::{AsHandle, AsRawHandle};
         match &s {
             Stream::NamedPipe(p) => win::pipe_is_ours(p.inner().as_handle().as_raw_handle()),
