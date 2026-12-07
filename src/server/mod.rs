@@ -416,13 +416,17 @@ impl vt100::Callbacks for PaneCb {
         self.bell = true;
         self.events.push(events::OutputEvent::Osc("pane-bell", self.osc.clone()));
     }
-    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+    fn set_window_title(&mut self, screen: &mut vt100::Screen, title: &[u8]) {
+        self.set_pane_title(screen, title, title);
+    }
+    fn set_pane_title(&mut self, _: &mut vt100::Screen, title: &[u8], raw: &[u8]) {
         if self.suppress_title {
             return;
         }
         let title = String::from_utf8_lossy(title).into_owned();
         self.current_title = title.clone();
-        self.events.push(events::OutputEvent::Title(title.clone()));
+        // input_fire_pane_title_changed: the hook gets the title as sent (input.c:2726-2728)
+        self.events.push(events::OutputEvent::Title(String::from_utf8_lossy(raw).into_owned()));
         self.title = Some(title);
     }
     fn reset(&mut self, _: &mut vt100::Screen) {
@@ -541,8 +545,8 @@ impl vt100::Callbacks for PaneCb {
                                     }
                                     self.title_stack.push_back(self.current_title.clone());
                                 }
-                                // screen_pop_title, whatever allow-set-title is
-                                // (input.c:2198-2211)
+                                // screen_pop_title, whatever allow-set-title is; the
+                                // hook gets the stored title (input.c:2198-2211)
                                 Some(0 | 2) => {
                                     if let Some(title) = self.title_stack.pop_back() {
                                         self.current_title = title;

@@ -214,7 +214,7 @@ impl<CB: crate::Callbacks> Parser<CB> {
                 b']' => self.osc(&s, bel),
                 b'_' => {
                     if let Some(t) = clean_name(&s) {
-                        self.screen.callbacks.set_window_title(&mut self.screen.screen, &t);
+                        self.screen.callbacks.set_pane_title(&mut self.screen.screen, &t, &s);
                     }
                 }
                 b'k' => {
@@ -234,8 +234,9 @@ impl<CB: crate::Callbacks> Parser<CB> {
         let digits = s.iter().take_while(|c| c.is_ascii_digit()).count();
         if digits == 0 || !matches!(s.get(digits), None | Some(b';')) { return; }
         if matches!(&s[..digits], b"0" | b"2") {
-            if let Some(t) = clean_name(s.get(digits + 1..).unwrap_or_default()) {
-                self.screen.callbacks.set_window_title(&mut self.screen.screen, &t);
+            let raw = s.get(digits + 1..).unwrap_or_default();
+            if let Some(t) = clean_name(raw) {
+                self.screen.callbacks.set_pane_title(&mut self.screen.screen, &t, raw);
             }
             return;
         }

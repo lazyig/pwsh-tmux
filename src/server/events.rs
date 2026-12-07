@@ -2349,6 +2349,19 @@ mod tests {
         assert_eq!(cb.clipboard_sets, [(b"c".to_vec(), b"aGk=".to_vec())]);
     }
 
+    /// pane-title-changed gets the title as sent; the pane keeps the clean_name'd one,
+    /// and a CSI 23 t pop reports the stored title (input.c:2198-2211,2723-2731).
+    #[test]
+    fn title_event_carries_the_raw_title() {
+        let mut p = vt100::Parser::new_with_callbacks(nz(24), nz(80), 0, PaneCb::default());
+        p.process(b"\x1b]2;a\\b#(x)\x07\x1b[22;0t\x1b_c\\d\x1b\\\x1b[23;0t");
+        let cb = p.callbacks_mut();
+        let titles: Vec<&str> = cb.events.iter().filter_map(|e| match e { OutputEvent::Title(t) => Some(t.as_str()), _ => None }).collect();
+        let stored = if cfg!(windows) { "a\\b_(x)" } else { "a\\\\b_(x)" };
+        assert_eq!(titles, ["a\\b#(x)", "c\\d", stored]);
+        assert_eq!(cb.title.as_deref(), Some(stored));
+    }
+
     #[test]
     fn hook_marks_save_and_restore_the_queue_state() {
         let mut ctx = Ctx { pane: Some(3), ..Ctx::default() };
