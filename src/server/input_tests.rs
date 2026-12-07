@@ -808,7 +808,7 @@ fn terminal_title_is_not_written_once_an_override_removes_tsl_or_fsl() {
         let out = String::from_utf8_lossy(&frames(&f, S_OUTPUT)).into_owned();
         // tty_set_title returns without writing: neither the title text nor the half sequence
         assert!(!out.contains(&title) && !out.contains("\x1b]0;"), "{removed}@: {out:?}");
-        assert_eq!(f.clients[&1].title, title, "the title is still remembered, as tmux sets c->title");
+        assert_eq!(f.clients[&1].title.as_ref(), Some(&title), "the title is still remembered, as tmux sets c->title");
     }
     // without the override the same title goes out
     f.sessions.get_mut(&sid).unwrap().options.set("set-titles-string", "TT".into());
@@ -820,6 +820,111 @@ fn terminal_title_is_not_written_once_an_override_removes_tsl_or_fsl() {
     f.output.try_iter().for_each(drop); f.render(1);
     let out = String::from_utf8_lossy(&frames(&f, S_OUTPUT)).into_owned();
     assert!(out.contains("TT\x07"), "{out:?}");
+}
+
+fn titles_fixture(string: &str, feats: &str) -> Fixture {
+    let mut f = fixture(); let sid = f.sid;
+    f.clients.get_mut(&1).unwrap().features = features::compute("xterm-256color", "", &[], feats);
+    f.sessions.get_mut(&sid).unwrap().options.set("set-titles", "on".into());
+    f.sessions.get_mut(&sid).unwrap().options.set("set-titles-string", string.into());
+    let c = f.clients.get_mut(&1).unwrap();
+    c.prev = None;
+    c.dirty = true;
+    f.output.try_iter().for_each(drop);
+    f
+}
+
+fn drawn(f: &mut Fixture) -> String {
+    // render_all's choice (the fixture's client never reads its output, so it would block)
+    if f.clients[&1].dirty || f.clients[&1].pane_dirty {
+        f.render(1);
+    }
+    String::from_utf8_lossy(&frames(f, S_OUTPUT)).into_owned()
+}
+
+#[test]
+fn terminal_title_is_checked_only_with_a_redraw_flag() {
+    // server_client_check_redraw: set-titles-string is expanded only with a redraw flag,
+    // never for pane output alone (input_parse_buffer sets none)
+    let mut f = titles_fixture("Y#{cursor_y}", "title");
+    let out = drawn(&mut f);
+    assert!(out.contains("\x1b]0;Y0\x07"), "{out:?}");
+    feed(&mut f, b"\r\n\r\n\r\nX");
+    assert!(f.clients[&1].pane_dirty && !f.clients[&1].dirty);
+    let out = drawn(&mut f);
+    assert!(out.contains('X') && !out.contains("\x1b]0;"), "{out:?}");
+    // set-option redraws every client (options_push_changes): the title is sent first
+    run(&mut f, &["set-option", "-g", "@x", "1"]);
+    let out = drawn(&mut f);
+    assert!(out.starts_with("\x1b[?25l\x1b]0;Y3\x07"), "{out:?}");
+    // a pane title (OSC 2) and the alternate screen set a redraw flag
+    feed(&mut f, b"\r\n");
+    feed(&mut f, b"\x1b]2;t\x07");
+    assert!(drawn(&mut f).contains("\x1b]0;Y4\x07"));
+    feed(&mut f, b"\r\n\x1b[?1049h");
+    assert!(drawn(&mut f).contains("\x1b]0;Y5\x07"));
+    // send-keys -X moves the copy cursor as a pane redraw
+    let sid = f.sid;
+    f.sessions.get_mut(&sid).unwrap().options.set("set-titles-string", "C#{copy_cursor_y}".into());
+    run(&mut f, &["copy-mode"]);
+    assert!(drawn(&mut f).contains("\x1b]0;C5\x07"));
+    run(&mut f, &["send-keys", "-X", "cursor-up"]);
+    assert!(!drawn(&mut f).contains("\x1b]0;"));
+    run(&mut f, &["refresh-client"]);
+    assert!(drawn(&mut f).contains("\x1b]0;C4\x07"));
+}
+
+#[test]
+fn status_timer_runs_only_with_status_on_and_no_message() {
+    // status_timer_start: no timer with status off; status_timer_callback skips the
+    // redraw while a message or prompt is shown
+    let mut f = titles_fixture("T", "title");
+    run(&mut f, &["set-option", "-g", "status-interval", "1"]);
+    let tick = |f: &mut Fixture| {
+        f.clients.get_mut(&1).unwrap().dirty = false;
+        f.status_sec = now_secs() - 1;
+        f.second_timers();
+        f.clients[&1].dirty
+    };
+    assert!(tick(&mut f));
+    run(&mut f, &["set-option", "-g", "status", "off"]);
+    assert!(!tick(&mut f) && f.status_deadline().is_none());
+    run(&mut f, &["set-option", "-g", "status", "2"]);
+    assert!(tick(&mut f) && f.status_deadline().is_some());
+    f.set_message(1, "hello");
+    assert!(!tick(&mut f));
+}
+
+#[test]
+fn terminal_title_is_sent_the_first_time_even_when_empty() {
+    // c->title starts NULL: the first expansion is sent even when it is empty
+    let mut f = titles_fixture("", "title");
+    let out = drawn(&mut f);
+    assert!(out.contains("\x1b]0;\x07"), "{out:?}");
+    assert_eq!(f.clients[&1].title.as_deref(), Some(""));
+    run(&mut f, &["refresh-client"]);
+    assert!(!drawn(&mut f).contains("\x1b]0;"));
+}
+
+#[test]
+fn osc7_path_is_sent_to_a_terminal_with_the_osc7_feature() {
+    // server_client_set_path and tty_set_path: with set-titles on, Swd + the active
+    // pane's OSC 7 path + fsl when it changes (the empty path once at first)
+    let mut f = titles_fixture("T", "osc7");
+    let out = drawn(&mut f);
+    assert!(out.contains("\x1b]7;\x07") && !out.contains("\x1b]0;"), "{out:?}");
+    feed(&mut f, b"\x1b]7;file://h/tmp/x\x07");
+    assert!(drawn(&mut f).contains("\x1b]7;file://h/tmp/x\x07"));
+    // the same path is not sent again
+    feed(&mut f, b"\x1b]7;file://h/tmp/x\x07");
+    assert!(!drawn(&mut f).contains("\x1b]7;"));
+    // nothing with set-titles off, or without the feature
+    run(&mut f, &["set-option", "set-titles", "off"]);
+    feed(&mut f, b"\x1b]7;file://h/tmp/y\x07");
+    assert!(!drawn(&mut f).contains("\x1b]7;"));
+    let mut f = titles_fixture("T", "title");
+    feed(&mut f, b"\x1b]7;file://h/tmp/x\x07");
+    assert!(!drawn(&mut f).contains("\x1b]7;"));
 }
 
 #[test]
@@ -1244,7 +1349,8 @@ fn clock_mode_is_redrawn_on_the_wall_clock_second() {
     f.status_sec = now_secs() - 1;
     f.clients.get_mut(&1).unwrap().dirty = false;
     assert!(f.second_timers());
-    assert!(f.clients[&1].dirty);
+    // a pane redraw: no redraw flag, so set-titles-string is not checked
+    assert!(f.clients[&1].pane_dirty && !f.clients[&1].dirty);
     // a clock no client shows needs no turn
     let sid = f.sid;
     f.clients.get_mut(&1).unwrap().session = None;

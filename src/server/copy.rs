@@ -300,8 +300,10 @@ impl Server {
                 }
             }
         }
+        // window_copy_redraw_screen is a pane redraw: no redraw flag of its own (a key
+        // binding sets one, server_client_key_callback; send-keys -X does not)
         if let Some(wid) = self.window_of(pane) {
-            self.mark_window_dirty(wid);
+            self.mark_window_output(wid);
         }
     }
 
@@ -334,7 +336,7 @@ impl Server {
             cm.refresh(lines);
         }
         if let Some(wid) = self.window_of(pane) {
-            self.mark_window_dirty(wid);
+            self.mark_window_output(wid);
         }
     }
 

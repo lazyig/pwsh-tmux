@@ -163,6 +163,8 @@ pub struct PaneCb {
     pub title_stack: VecDeque<String>,
     pub suppress_title: bool,
     pub cwd: Option<String>,
+    /// Something tmux's input handler follows with a redraw flag (OSC 7, OSC 9;4).
+    pub redraw: bool,
     /// The pane's extended key mode (0, 1 or 2: tmux's MODE_KEYS_EXTENDED and _2), set by
     /// CSI > 4 ; n m and CSI > 4 n, and by extended-keys always at a reset.
     pub ext_keys: u8,
@@ -199,8 +201,10 @@ pub struct OscState {
 }
 
 impl OscState {
-    fn osc(&mut self, params: &[&[u8]]) {
-        let Some((first, rest)) = params.split_first() else { return };
+    /// True for an OSC 7 or 9;4 that is taken, which tmux follows with a redraw flag
+    /// (server_redraw_window_borders, server_status_window).
+    fn osc(&mut self, params: &[&[u8]]) -> bool {
+        let Some((first, rest)) = params.split_first() else { return false };
         // tmux sees the text after "N;" with its separators
         let arg = rest.iter().map(|p| String::from_utf8_lossy(p)).collect::<Vec<_>>().join(";");
         match *first {
@@ -211,9 +215,10 @@ impl OscState {
                 let clean = |p: &str| if cfg!(windows) { cmds::check_name(p).then(|| p.to_string()) } else { cmds::clean_title(p) };
                 if let Some(p) = std::str::from_utf8(&raw).ok().and_then(clean) {
                     self.path = p.replace("#(", "_(");
+                    return true;
                 }
             }
-            b"9" => self.progress(&arg),
+            b"9" => return self.progress(&arg),
             b"12" if arg != "?" => {
                 if let Some(c) = parse_x11_colour(&arg) {
                     self.cursor_colour = Some(c);
@@ -223,19 +228,20 @@ impl OscState {
             b"133" => self.osc133(&arg),
             _ => {}
         }
+        false
     }
 
     /// OSC 9;4;state[;progress], as tmux's input_osc_9.
-    fn progress(&mut self, arg: &str) {
-        let Some(rest) = arg.strip_prefix("4;") else { return };
+    fn progress(&mut self, arg: &str) -> bool {
+        let Some(rest) = arg.strip_prefix("4;") else { return false };
         let mut it = rest.splitn(2, ';');
         let state = it.next().unwrap_or("");
-        let Some(state) = state.parse::<u8>().ok().filter(|s| *s <= 4 && state.len() == 1) else { return };
+        let Some(state) = state.parse::<u8>().ok().filter(|s| *s <= 4 && state.len() == 1) else { return false };
         let progress = match it.next() {
             None | Some("") => None,
             Some(p) => match p.parse::<u8>() {
                 Ok(n) if n <= 100 && p.bytes().all(|b| b.is_ascii_digit()) => Some(n),
-                _ => return,
+                _ => return false,
             },
         };
         self.pb_state = state;
@@ -243,6 +249,7 @@ impl OscState {
         if let Some(n) = progress.filter(|_| state != 3) {
             self.pb_progress = n;
         }
+        true
     }
 
     fn osc133(&mut self, arg: &str) {
@@ -437,7 +444,7 @@ impl vt100::Callbacks for PaneCb {
     }
     fn unhandled_osc_terminated(&mut self, _screen: &mut vt100::Screen, params: &[&[u8]], bel: bool) {
         self.colours.osc(params, bel, &mut self.replies);
-        self.osc.osc(params);
+        self.redraw |= self.osc.osc(params);
         match params {
             // input_osc_133: vt100 marks the cursor's line (prompt, command, output start
             // and end); A/N, C and D fire pane-shell-prompt, pane-command-started and -finished
@@ -1161,7 +1168,11 @@ pub struct Client {
     /// The status lines under a prompt or message (RenderState::status_under), which a
     /// full redraw (prev reset) keeps.
     pub status_under: Option<render::Frame>,
+    /// A redraw flag is set (CLIENT_ALLREDRAWFLAGS): set-titles-string is checked then.
     pub dirty: bool,
+    /// Only pane output (or a clock) to draw: tmux draws it to the tty without a redraw
+    /// flag, so the title is not checked (server_client_check_redraw).
+    pub pane_dirty: bool,
     pub last_session: Option<SessId>,
     pub created: u64,
     pub activity: u64,
@@ -1170,7 +1181,9 @@ pub struct Client {
     pub drag: Option<Drag>,
     /// Where in the scrollbar slider a drag started (mouse_slider_mpos).
     pub slider_mpos: u16,
-    pub title: String,
+    /// The title and OSC 7 path last sent (c->title, c->path): None until the first check.
+    pub title: Option<String>,
+    pub path: Option<String>,
     pub suspended: bool,
     pub click: ClickState,
     /// Position and button of the previous mouse event (tmux's lx, ly, lb).
@@ -2267,6 +2280,15 @@ impl Server {
         }
     }
 
+    /// Pane output to draw for the window's clients, without a redraw flag.
+    pub fn mark_window_output(&mut self, wid: WinId) {
+        for (sid, _) in self.links_of(wid) {
+            for c in self.clients.values_mut().filter(|c| c.session == Some(sid)) {
+                c.pane_dirty = true;
+            }
+        }
+    }
+
     pub fn mark_all_dirty(&mut self) {
         for c in self.clients.values_mut() {
             c.dirty = true;
@@ -2489,13 +2511,15 @@ impl Server {
                 prev: None,
                 status_under: None,
                 dirty: false,
+                pane_dirty: false,
                 last_session: None,
                 created: now,
                 activity: now,
                 activity_seq: activity_seq(),
                 drag: None,
                 slider_mpos: 0,
-                title: String::new(),
+                title: None,
+                path: None,
                 suspended: false,
                 click: ClickState::default(),
                 mouse_last: (0, 0, 0),
@@ -2823,6 +2847,7 @@ impl Server {
         let sets = std::mem::take(&mut cb.clipboard_sets);
         let passthrough = std::mem::take(&mut cb.passthrough);
         let osc_events = std::mem::take(&mut cb.events);
+        let mut redraw = std::mem::take(&mut cb.redraw);
         if let Some(cwd) = cb.cwd.take() {
             *p.current_path.get_mut() = cwd;
             p.cwd_seq += 1;
@@ -2831,10 +2856,12 @@ impl Server {
         let clip_set = self.pane_input_requests(id, queries, sets, passthrough);
         if let Some(t) = title.filter(|_| options::is_on(self.opt_pane_str(id, "allow-set-title"))) {
             self.panes.get_mut(&id).unwrap().title = t;
+            redraw = true;
         }
         // allow-rename covers only ESC k (input_exit_rename); an empty name goes back to
         // automatic-rename's inherited value, or to an empty name when that is off
         if let Some(n) = rename.filter(|_| options::is_on(self.opt_pane_str(id, "allow-rename"))) {
+            redraw = true;
             if let Some(wid) = self.window_of(id) {
                 self.window_named(wid);
                 if n.is_empty() {
@@ -2857,8 +2884,12 @@ impl Server {
             }
             return;
         };
-        if was_alternate != self.panes[&id].screen().alternate_screen() && self.opt_window_str(Some(wid), "pane-scrollbars") == "on" {
-            self.apply_layout(wid);
+        // screen_write_alternateon/off: server_redraw_window_borders
+        if was_alternate != self.panes[&id].screen().alternate_screen() {
+            redraw = true;
+            if self.opt_window_str(Some(wid), "pane-scrollbars") == "on" {
+                self.apply_layout(wid);
+            }
         }
         if let Some(w) = self.windows.get_mut(&wid) {
             w.activity = now_secs();
@@ -2874,7 +2905,13 @@ impl Server {
         if (bell && self.opt_window_on(Some(wid), "monitor-bell")) || self.opt_window_on(Some(wid), "monitor-activity") {
             self.alerts_callback(wid);
         }
-        self.mark_window_dirty(wid);
+        // input_parse_buffer sets no redraw flag: output alone is drawn as a pane redraw,
+        // which does not check set-titles-string (server_client_check_redraw)
+        if redraw {
+            self.mark_window_dirty(wid);
+        } else {
+            self.mark_window_output(wid);
+        }
     }
 
     /// alerts_check_all: each flag the window has whose monitor option is on.
@@ -3351,8 +3388,10 @@ impl Server {
 
     /// The redraws due when the wall clock's second changes. status_timer_callback: each
     /// session's clients are redrawn at every multiple of its status-interval (in seconds
-    /// since the epoch) that has passed since the last look. window_clock_timer_callback:
-    /// a pane in clock mode is redrawn when the second has changed. True when either is.
+    /// since the epoch) that has passed since the last look, those with status on and no
+    /// message or prompt (status.c:49, 72). window_clock_timer_callback: a pane in clock
+    /// mode is redrawn when the second has changed (PANE_REDRAW, no redraw flag). True
+    /// when either is.
     fn second_timers(&mut self) -> bool {
         let now = now_secs();
         if now == self.status_sec {
@@ -3363,29 +3402,33 @@ impl Server {
         let sids: Vec<SessId> = self.sessions.keys().copied().collect();
         for sid in sids {
             let iv = self.opt_session_num(Some(sid), "status-interval");
-            if iv > 0 && now / iv as u64 > last / iv as u64 {
-                self.mark_session_dirty(sid);
-                due = true;
+            if iv > 0 && now / iv as u64 > last / iv as u64 && self.status_lines(Some(sid)) > 0 {
+                for c in self.clients.values_mut().filter(|c| c.session == Some(sid) && c.message.is_none() && c.prompt.is_none()) {
+                    c.dirty = true;
+                    due = true;
+                }
             }
         }
         let clock: Vec<WinId> = self.panes.values().filter(|p| matches!(p.mode, Some(PaneMode::Clock))).filter_map(|p| self.window_of(p.id)).collect();
         for w in clock {
             for (sid, _) in self.links_of(w) {
                 // (a turn only where a client shows it, see clock_deadline)
-                due |= self.clients.values().any(|c| c.session == Some(sid));
-                self.mark_session_dirty(sid);
+                for c in self.clients.values_mut().filter(|c| c.session == Some(sid)) {
+                    c.pane_dirty = true;
+                    due = true;
+                }
             }
         }
         due
     }
 
     /// How long until the next status-interval redraw: the next multiple of the
-    /// status-interval of a session with clients after this second (one that has begun
-    /// is redrawn at the top of the loop, see `run`).
+    /// status-interval of a session with clients and status on after this second (one
+    /// that has begun is redrawn at the top of the loop, see `run`).
     fn status_deadline(&self) -> Option<Duration> {
         let now = wall_now();
         self.sessions.keys()
-            .filter(|sid| self.clients.values().any(|c| c.session == Some(**sid)))
+            .filter(|sid| self.status_lines(Some(**sid)) > 0 && self.clients.values().any(|c| c.session == Some(**sid)))
             .map(|sid| self.opt_session_num(Some(*sid), "status-interval"))
             .filter(|iv| *iv > 0)
             .map(|iv| until_multiple(now, iv as u64))

@@ -1136,7 +1136,7 @@ impl Server {
     pub fn render_all(&mut self) {
         self.notify_pane_themes();
         // a blocked client is not drawn to until its timer unblocks it (TTY_BLOCK)
-        let ids: Vec<ClientId> = self.clients.iter_mut().filter(|(_, c)| c.dirty && c.attached && !c.suspended && c.control == 0 && c.session.is_some())
+        let ids: Vec<ClientId> = self.clients.iter_mut().filter(|(_, c)| (c.dirty || c.pane_dirty) && c.attached && !c.suspended && c.control == 0 && c.session.is_some())
             .filter_map(|(id, c)| (!c.block_maybe()).then_some(*id)).collect();
         for id in ids {
             // one time for the palette and the frame, which resolves theme colours with it
@@ -2205,26 +2205,30 @@ impl Server {
         // the frame before the previous one is drawn over (the previous one is diffed with)
         let spare = self.clients.get_mut(&cid).and_then(|c| c.prev.as_mut()).and_then(|p| p.spare.take());
         let frozen = self.clients.get_mut(&cid).and_then(|c| c.prev.as_mut()).and_then(|p| p.frozen.take());
+        // server_client_check_redraw: the title and path are checked only with a redraw
+        // flag (a full redraw has one), not for pane output alone
+        let flags = self.clients.get(&cid).is_some_and(|c| c.dirty || c.prev.is_none());
         let Some(next) = self.compose_into(cid, spare, frozen) else { return };
-        // window title
-        let mut title_update = None;
-        if let Some(sid) = self.client_session(cid) {
-            if self.opt_session_on(Some(sid), "set-titles") {
-                let s = &self.sessions[&sid];
-                let wid = s.active_window();
-                let t = Target { sid: Some(sid), idx: Some(s.active), wid: Some(wid), pane: Some(self.windows[&wid].active) };
-                let title = self.expand_time(t, Some(cid), self.opt_session_str(Some(sid), "set-titles-string"));
-                if self.clients[&cid].title != title {
-                    title_update = Some(title);
-                }
+        // server_client_set_title and server_client_set_path: sent when different from
+        // what was sent last, the first time even when empty (c->title and c->path NULL)
+        let (mut title_update, mut path_update) = (None, None);
+        if let Some(sid) = self.client_session(cid).filter(|s| flags && self.opt_session_on(Some(*s), "set-titles")) {
+            let s = &self.sessions[&sid];
+            let wid = s.active_window();
+            let pane = self.windows[&wid].active;
+            let t = Target { sid: Some(sid), idx: Some(s.active), wid: Some(wid), pane: Some(pane) };
+            let title = self.expand_time(t, Some(cid), self.opt_session_str(Some(sid), "set-titles-string"));
+            if self.clients[&cid].title.as_ref() != Some(&title) {
+                title_update = Some(title);
+            }
+            let path = self.panes.get(&pane).map(|p| p.parser.callbacks().osc.path.clone()).unwrap_or_default();
+            if self.clients[&cid].path.as_ref() != Some(&path) {
+                path_update = Some(path);
             }
         }
         let ext_keys = self.opt_server("extended-keys");
         let c = self.clients.get_mut(&cid).unwrap();
         let feats = c.features.clone();
-        if !feats.has("title") {
-            title_update = None;
-        }
         let mut next = next;
         if !feats.has("mouse") {
             next.modes.mouse = 0;
@@ -2233,6 +2237,7 @@ impl Server {
         // tty_update_features sends Eneks for both on and always
         next.modes.extkeys = (feats.has("extkeys") && ext_keys != "off") as u8;
         c.dirty = false;
+        c.pane_dirty = false;
         c.status_ranges = next.status_ranges.clone();
         c.status_under = next.status_under.take();
         let prev = c.prev.as_ref().filter(|p| p.frame.w == next.frame.w && p.frame.h == next.frame.h);
@@ -2250,13 +2255,33 @@ impl Server {
         }
         next.changed = prev.is_some().then(|| same.iter().map(|s| !s).collect());
         let mut out = String::new();
+        let mut changed = false;
+        // tty_set_title and tty_set_path, before the redraw: tsl or Swd, then fsl, from the
+        // title and osc7 features unless overridden; nothing when an override removed one
+        // (tsl@ or fsl@ leaves an empty value)
+        let cap = |name: &str, fallback: &str| match c.term_caps.get(name) {
+            Some(v) if v.is_empty() => None,
+            _ => Some(features::string_capability(&c.term_caps, name, fallback, &[])),
+        };
+        let fsl = cap("fsl", "\x07");
+        for (text, feature, start, default) in [(&title_update, "title", "tsl", "\x1b]0;"), (&path_update, "osc7", "Swd", "\x1b]7;")] {
+            if let (Some(t), true, Some(start), Some(fsl)) = (text, feats.has(feature), cap(start, default), &fsl) {
+                let _ = write!(out, "{start}{t}{fsl}");
+                changed = true;
+            }
+        }
+        if let Some(t) = title_update {
+            c.title = Some(t);
+        }
+        if let Some(p) = path_update {
+            c.path = Some(p);
+        }
         // a full redraw writes every row (EL ends each one), so nothing is cleared first:
         // with clear-on-attach off an ED 2 would push the first screen into a terminal's
         // scrollback a second time (tmux draws the lines, tty_draw_line)
         if prev.is_none() {
             out.push_str("\x1b[0m\x1b[H");
         }
-        let mut changed = false;
         let hyperlinks = feats.has("hyperlinks") || c.term_caps.contains_key("Hls");
         // scroll the rows that moved (csr, then LF at the bottom margin, in the default
         // colours so the lines scrolled in are blank), and diff with what the terminal
@@ -2329,19 +2354,6 @@ impl Server {
         let pm = prev.map(|p| p.modes);
         let modes_changed = pm != Some(next.modes);
         let cursor_changed = prev.is_none_or(|p| p.cursor != next.cursor || p.park != next.park);
-        if let Some(t) = title_update {
-            // tty_set_title: tsl and fsl, from the title feature unless overridden; it writes
-            // nothing when an override removed either (tsl@ or fsl@ leaves an empty value)
-            let cap = |name: &str, fallback: &str| match c.term_caps.get(name) {
-                Some(v) if v.is_empty() => None,
-                _ => Some(features::string_capability(&c.term_caps, name, fallback, &[])),
-            };
-            if let (Some(tsl), Some(fsl)) = (cap("tsl", "\x1b]0;"), cap("fsl", "\x07")) {
-                let _ = write!(out, "{tsl}{t}{fsl}");
-                changed = true;
-            }
-            c.title = t;
-        }
         if !changed && !modes_changed && !cursor_changed {
             c.keep_frame(next);
             return;
