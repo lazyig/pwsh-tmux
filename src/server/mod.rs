@@ -2835,16 +2835,19 @@ impl Server {
         // allow-rename covers only ESC k (input_exit_rename); an empty name goes back to
         // automatic-rename's inherited value, or to an empty name when that is off
         if let Some(n) = rename.filter(|_| options::is_on(self.opt_pane_str(id, "allow-rename"))) {
+            // (window_set_name fires window-renamed: not when an empty name leaves
+            // automatic-rename on, input.c:2843-2848)
             if let Some(wid) = self.window_of(id) {
-                self.window_named(wid);
                 if n.is_empty() {
                     if let Some(w) = self.windows.get_mut(&wid) { w.options.unset("automatic-rename"); }
                     if !self.opt_window_on(Some(wid), "automatic-rename") {
+                        self.window_named(wid);
                         if let Some(w) = self.windows.get_mut(&wid) { w.name = n; }
                     }
                 } else if let Some(w) = self.windows.get_mut(&wid) {
                     w.name = n;
                     w.options.set("automatic-rename", "off".into());
+                    self.window_named(wid);
                 }
             }
         }

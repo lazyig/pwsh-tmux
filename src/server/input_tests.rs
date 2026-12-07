@@ -630,15 +630,21 @@ fn screen_k_renames_the_window_only_with_allow_rename() {
     let before = name(&f);
     // OSC titles never rename the window; ESC k is ignored with allow-rename off
     f.panes.get_mut(&pane).unwrap().options.set("allow-rename", "on".into());
+    f.ev.renamed.clear();
     feed(&mut f, b"\x1bcA\x1b]2;T\x07\x1bkK#(1)\x1b\\B|");
     assert_eq!((title(&f), name(&f), row0(&f)), ("T".to_string(), "K_(1)".to_string(), "AB|".to_string()));
     assert_eq!(f.windows[&wid].options.get("automatic-rename"), Some("off"));
-    // an empty name goes back to automatic-rename's inherited value
+    assert_eq!(f.ev.renamed.get(&wid), Some(&1));
+    // an empty name goes back to automatic-rename's inherited value, and while that is
+    // on nothing is named, so window-renamed does not fire (input.c:2843-2848)
+    f.ev.renamed.clear();
     feed(&mut f, b"\x1bk\x1b\\");
     assert_eq!(f.windows[&wid].options.get("automatic-rename"), None);
     assert_eq!(name(&f), "K_(1)");
+    assert_eq!(f.ev.renamed.get(&wid), None);
     f.opts_window.set("automatic-rename", "off".into());
     feed(&mut f, b"\x1bk\x1b\\"); assert_eq!(name(&f), "");
+    assert_eq!(f.ev.renamed.get(&wid), Some(&1));
     f.panes.get_mut(&pane).unwrap().options.set("allow-rename", "off".into());
     feed(&mut f, b"\x1bkZ\x1b\\"); assert_eq!(name(&f), "");
     let _ = before;
