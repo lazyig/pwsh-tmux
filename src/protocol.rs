@@ -22,6 +22,17 @@ pub const CAP_EXIT_STATUS: &str = "exit-status";
 /// The client takes a third part in S_ATTACHED, the terminal's clear (tty_start_tty
 /// writes it after smcup); an older client would write it as part of rmcup.
 pub const CAP_ATTACH_CLEAR: &str = "attach-clear";
+/// A control client keeps reading the connection while its stdout is full: it writes
+/// its output to stdout from a queue of its own and acknowledges what it has written
+/// (C_ACK, counting S_OUTPUT payload bytes from the first), so the server can hold it
+/// to tmux's rules on what has not been written (too far behind: S_DISCARD). A server
+/// that knows it sends this as the control client's S_ATTACHED payload; until then,
+/// and with an older server, the client writes each frame as it reads it.
+pub const CAP_CONTROL_ACK: &str = "control-ack";
+/// What a control client that queues its output (CAP_CONTROL_ACK) may have sent to it
+/// and not yet written, in S_OUTPUT payload bytes: tmux's CONTROL_MAXIMUM_REPLY_BUFFER.
+/// Over it the server ends the client as too far behind.
+pub const CONTROL_MAX_UNWRITTEN: u64 = 64 << 20;
 /// Client finished a S_SHELL / S_SUSPEND and is back in raw mode.
 pub const C_RESUMED: u8 = 6;
 /// Control mode: one command line typed by the client (empty = detach).
@@ -29,7 +40,8 @@ pub const C_CONTROL_LINE: u8 = 7;
 /// Terminal client: the S_OUTPUT payload bytes it has written to its terminal so far
 /// (u64 LE), sent after each flush. A server holds the next frame until the terminal
 /// has taken the ones before (tmux defers a redraw while its tty buffer is not empty);
-/// a server that does not know it ignores it.
+/// a server that does not know it ignores it. A control client sends it for what it has
+/// written to its stdout (CAP_CONTROL_ACK).
 pub const C_ACK: u8 = 8;
 
 // server -> client
@@ -61,6 +73,10 @@ pub const S_EXEC: u8 = 17;
 /// kill-server (Windows): the server is exiting; after the reply, wait until it has closed
 /// the connection (its pipe is gone then), so a client started next starts a new server.
 pub const S_SHUTDOWN: u8 = 18;
+/// Control client that queues its output (CAP_CONTROL_ACK): drop what is queued and not
+/// yet written (it counts as written for C_ACK). Sent before "%exit too far behind",
+/// as tmux discards the output it holds for such a client (control_discard).
+pub const S_DISCARD: u8 = 19;
 
 const MAX_FRAME: usize = 64 << 20;
 pub const MAX_CLIENT_FRAME: usize = 1 << 20;

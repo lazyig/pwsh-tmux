@@ -138,10 +138,11 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
   - No client is disconnected for being slow. An attached terminal client has no write
     deadline: a paused terminal, a console selection (Windows QuickEdit) or a stopped
     client is kept for as long as it stays paused, as tmux keeps it. A client that has
-    not identified, a command client and a control client (whose pause-after and "too
-    far behind" rules are unchanged) must still take each frame within 10 seconds, so a
-    peer that is not an attached terminal cannot hold a connection by not reading. The
-    8 MiB limit on queued output stays for every client as a memory bound. Each frame
+    not identified, a command client and a control client must still take each frame
+    within 10 seconds, so a peer that is not an attached terminal cannot hold a
+    connection by not reading (a control client reads on whatever its stdout does, see
+    below).
+    The 8 MiB limit on queued output stays for every client as a memory bound. Each frame
     counts as its bytes, its 5-byte header and 64 bytes for its allocation and its slot
     in the writer's channel (about 60 bytes measured for a bell), so the limit bounds
     memory for small frames as well as large ones. An attached client stays far below
@@ -159,6 +160,38 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
     them without end still reaches the limit and is disconnected, where tmux's buffer
     grows without one. On Windows a write that has waited for a second looks again
     every 50 ms instead of every 5 ms.
+  - A control client whose stdout does not take its output is treated as in tmux 3.8,
+    where the server writes to that stdout itself and keeps what it cannot write yet:
+    the client reads its connection on, keeps the output in a queue of its own that a
+    thread writes to stdout (a pipe, terminal or Windows console), and tells the
+    server what it has written (it acknowledges as a terminal client does). The server
+    applies tmux's rules to what is not written yet. Without pause-after, a client
+    whose oldest pane output not yet written is 300 seconds old (CONTROL_MAXIMUM_AGE),
+    looked at when the pane writes again or when the client writes again, is "too far
+    behind"; so is a client with 64 MiB not written (tmux's 64 MiB limit on buffered
+    replies, CONTROL_MAXIMUM_REPLY_BUFFER), and nothing more is sent to it. It drops
+    what it holds, its last line is `%exit too far behind`, written whenever stdout
+    takes it, and it leaves with tmux's status (0, or 1 after a failed command). With
+    pause-after the pane is paused (`%pause`) and its output no longer ages, as tmux
+    discards it; the size limit still applies. Unlike tmux, the limit counts pane
+    output as well (tmux keeps that in the pane's buffer, without a limit), which bounds
+    the client's memory: the client itself stops reading its connection past 65 MiB,
+    which only a server that does not apply the limit reaches. tmux stops reading a
+    pane whose attached clients are all control clients that cannot take more
+    (server_client_check_pane_buffer), so there such a client holds up the pane's
+    program and is only found too far behind once it writes again or another client
+    keeps the pane read; this server reads the pane on, so the client reaches the
+    limit instead. Output that was being written when it was dropped is still written
+    (tmux also waits up to 10 seconds to write the last 8 KiB it holds), and a client
+    that writes again after a long stop goes on writing what it holds until the
+    server's answer to its first acknowledgement arrives (in a run like tmux's, 300
+    seconds stopped with 300 KB of `yes` output, both clients ended with `%exit too far
+    behind` and status 0; tmux had written 56 KB first, this client 560 KB). A server or
+    client of an older release (which does not know the capability) keeps the earlier
+    behaviour: the client writes each frame to stdout as it reads it, a client that
+    stops reading for 10 seconds is disconnected (`%exit server exited
+    unexpectedly`), and pause-after measures how long the server's own queue for it
+    has waited.
 - **Shell and platform defaults.** `default-shell` is PowerShell, the project's purpose:
   `pwsh`, falling back to `powershell.exe` on Windows and to `$SHELL` (then `/bin/sh`)
   on Unix. On Unix a pane without a command runs its shell as a login shell (argv0 `-` and

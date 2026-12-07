@@ -42,6 +42,14 @@ writer has not reached is cut at that threshold. Only passthrough or OSC 52 clip
 writes (Ms) that keep coming before the last one is written (which do not block the
 client, TTY_NOBLOCK) can still fill it to the limit, which then disconnects the client
 (see COMPATIBILITY.md, "A client that cannot keep up").
+A control client keeps those limits: it reads its connection whatever its stdout
+does and holds the output stdout has not taken itself. The server counts what such a
+client has been sent and has not written (it acknowledges what it writes) and ends it
+as "too far behind", as tmux does, at 64 MiB or when its oldest pane output is 300
+seconds old (without pause-after), and sends it nothing more. The client stops
+reading its connection when it holds more than 65 MiB, so a server that does not end
+it cannot make it grow without limit; that server then drops it at its write
+deadline.
 Command replies have a 4 MiB aggregate limit, including multi-command requests.
 A connection over the 64-connection limit (tmux has none) is closed at once with the
 reply "server has too many clients (limit is 64)", which the client prints to stderr

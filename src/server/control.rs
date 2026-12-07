@@ -8,6 +8,104 @@ use super::*;
 
 const MAX_SUBS_BYTES: usize = 1 << 20;
 
+/// CONTROL_MAXIMUM_AGE: a control client without pause-after whose oldest pane output
+/// not yet written is this old is too far behind.
+pub const CONTROL_MAXIMUM_AGE: Duration = Duration::from_secs(300);
+
+/// Blocks of one pane queued within this long of the last one share its entry (and
+/// its time) in the Backlog, which bounds it by time as well as by bytes.
+const BACKLOG_MERGE: Duration = Duration::from_millis(10);
+
+/// What a control client that queues its output (CAP_CONTROL_ACK) has been sent and has
+/// not written to its stdout yet: tmux's control blocks, whose time says how far behind
+/// the client is. Only counts are kept; the bytes are in the client.
+#[derive(Default, Debug)]
+pub struct Backlog {
+    /// S_OUTPUT payload bytes queued for the client, and how many of them it has written
+    /// (C_ACK).
+    sent: u64,
+    acked: u64,
+    /// For each pane, its %output not written yet: where each block ends and when it was
+    /// queued (control_block's t).
+    panes: HashMap<PaneId, VecDeque<(u64, Instant)>>,
+    /// Over CONTROL_MAX_UNWRITTEN (CLIENT_CONTROL_DISCARD): output is dropped until the
+    /// client is told to discard what it holds.
+    behind: bool,
+}
+
+impl Backlog {
+    /// The client has written `done` bytes.
+    pub fn ack(&mut self, done: u64) {
+        self.acked = self.acked.max(done.min(self.sent));
+        let acked = self.acked;
+        self.panes.retain(|_, q| {
+            while q.front().is_some_and(|(end, _)| *end <= acked) {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+    }
+
+    /// Bytes sent and not written.
+    pub fn unwritten(&self) -> u64 {
+        self.sent - self.acked
+    }
+
+    /// control_check_reply_buffer: whether `len` more bytes may be sent while no more
+    /// than `limit` are unwritten; once they may not, nothing more is (`behind`).
+    pub fn admit(&mut self, len: usize, limit: u64) -> bool {
+        if self.behind || self.unwritten().saturating_add(len as u64) >= limit {
+            self.behind = true;
+            return false;
+        }
+        self.sent += len as u64;
+        true
+    }
+
+    pub fn behind(&self) -> bool {
+        self.behind
+    }
+
+    /// Too far behind by age: nothing more is sent either.
+    pub fn behind_now(&mut self) {
+        self.behind = true;
+    }
+
+    /// The bytes sent last were %output of `pane`, queued at `now`.
+    pub fn stamp(&mut self, pane: PaneId, now: Instant) {
+        let q = self.panes.entry(pane).or_default();
+        match q.back_mut() {
+            Some((end, t)) if now.saturating_duration_since(*t) < BACKLOG_MERGE => *end = self.sent,
+            _ => q.push_back((self.sent, now)),
+        }
+    }
+
+    /// How long the oldest output of `pane` not written yet has waited.
+    pub fn age(&self, pane: PaneId, now: Instant) -> Duration {
+        self.panes.get(&pane).and_then(|q| q.front()).map_or(Duration::ZERO, |(_, t)| now.saturating_duration_since(*t))
+    }
+
+    /// The panes with output not written yet, the one whose output is oldest first.
+    pub fn panes(&self) -> Vec<PaneId> {
+        let mut panes: Vec<(Instant, PaneId)> = self.panes.iter().filter_map(|(p, q)| Some((q.front()?.1, *p))).collect();
+        panes.sort();
+        panes.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// control_discard_pane: the pane's output no longer counts (paused; its bytes are
+    /// still written by the client, but do not age).
+    pub fn forget(&mut self, pane: PaneId) {
+        self.panes.remove(&pane);
+    }
+
+    /// The client drops what it has not written (S_DISCARD): it all counts as written.
+    pub fn discard(&mut self) {
+        self.acked = self.sent;
+        self.panes.clear();
+        self.behind = false;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PaneOutput {
     On,
@@ -42,6 +140,10 @@ pub struct Flags {
     pub panes: HashMap<PaneId, PaneOutput>,
     /// name -> (what, format, last value per target)
     pub subs: BTreeMap<String, (String, String, HashMap<String, String>)>,
+    /// The client queues its output and acknowledges it (CAP_CONTROL_ACK).
+    pub ack: bool,
+    /// With `ack`: what it has not written.
+    pub backlog: std::cell::RefCell<Backlog>,
 }
 
 /// tmux escapes bytes below space and backslash as \ooo in %output.
@@ -141,7 +243,13 @@ impl Server {
     /// %output (or %extended-output with pause-after) for every control client that can
     /// see the pane, honouring per-pane on/off/pause and pausing panes that fall behind.
     pub fn control_output(&mut self, pane: PaneId, data: &[u8]) {
-        let controls: Vec<ClientId> = self.clients.values().filter(|c| c.control > 0 && c.attached && !c.ctl.no_output).map(|c| c.id).collect();
+        self.control_output_at(pane, data, Instant::now());
+    }
+
+    fn control_output_at(&mut self, pane: PaneId, data: &[u8], now: Instant) {
+        // a client told to exit gets no more (CLIENT_EXIT)
+        let controls: Vec<ClientId> = self.clients.values().filter(|c| c.control > 0 && c.attached && !c.ctl.no_output && !c.ctl.exiting.get() && c.ctl.deferred_exit.borrow().is_none())
+            .map(|c| c.id).collect();
         if controls.is_empty() {
             return;
         }
@@ -157,19 +265,81 @@ impl Server {
                 PaneOutput::Off | PaneOutput::Paused => continue,
                 PaneOutput::On => {}
             }
+            // control_check_age, before the block is queued
+            if self.control_check_age(cid, pane, now) {
+                continue;
+            }
+            let c = self.clients.get_mut(&cid).unwrap();
             let line = match c.ctl.pause_after {
-                Some(limit) => {
-                    let lag = c.lag();
-                    if lag >= limit {
-                        c.ctl.panes.insert(pane, PaneOutput::Paused);
-                        self.control_notify_write(cid, &format!("%pause %{pane}"));
-                        continue;
-                    }
+                Some(_) => {
+                    let lag = if c.ctl.ack { c.ctl.backlog.borrow().age(pane, now) } else { c.lag() };
                     format!("%extended-output %{pane} {} : {escaped}\n", lag.as_millis())
                 }
                 None => format!("%output %{pane} {escaped}\n"),
             };
             c.send(S_OUTPUT, line.as_bytes());
+            if c.ctl.ack {
+                c.ctl.backlog.borrow_mut().stamp(pane, now);
+            }
+        }
+    }
+
+    /// control_check_age: with pause-after, a pane whose output has waited that long is
+    /// paused; without, a client whose output has waited CONTROL_MAXIMUM_AGE is too far
+    /// behind. The wait is that of the pane's oldest output the client has not written
+    /// (CAP_CONTROL_ACK), or else of the oldest frame the server has not written to it
+    /// (a client that writes as it reads, which only pause-after looks at). True when
+    /// the pane's output is not to be sent.
+    fn control_check_age(&mut self, cid: ClientId, pane: PaneId, now: Instant) -> bool {
+        let Some(c) = self.clients.get_mut(&cid) else { return true };
+        let age = if c.ctl.ack {
+            let mut b = c.ctl.backlog.borrow_mut();
+            b.ack(c.io.output_acked.load(std::sync::atomic::Ordering::SeqCst));
+            b.age(pane, now)
+        } else if c.ctl.pause_after.is_some() {
+            c.lag()
+        } else {
+            return false;
+        };
+        match c.ctl.pause_after {
+            Some(limit) => {
+                if age < limit {
+                    return false;
+                }
+                c.ctl.panes.insert(pane, PaneOutput::Paused);
+                c.ctl.backlog.borrow_mut().forget(pane);
+                self.control_notify_write(cid, &format!("%pause %{pane}"));
+            }
+            None => {
+                if age < CONTROL_MAXIMUM_AGE {
+                    return false;
+                }
+                c.too_far_behind();
+            }
+        }
+        true
+    }
+
+    /// C_ACK from a control client that queues its output: tmux looks at the age of a
+    /// pane's output as it writes it (control_write_pending), so a client that reads
+    /// again after a long stop is too far behind (or its panes paused) even when nothing
+    /// new comes.
+    pub fn control_acked(&mut self, cid: ClientId) {
+        self.control_acked_at(cid, Instant::now());
+    }
+
+    fn control_acked_at(&mut self, cid: ClientId, now: Instant) {
+        let Some(c) = self.clients.get(&cid).filter(|c| c.ctl.ack && c.attached && !c.ctl.exiting.get() && c.ctl.deferred_exit.borrow().is_none()) else { return };
+        let panes = {
+            let mut b = c.ctl.backlog.borrow_mut();
+            b.ack(c.io.output_acked.load(std::sync::atomic::Ordering::SeqCst));
+            b.panes()
+        };
+        for pane in panes {
+            self.control_check_age(cid, pane, now);
+            if self.clients.get(&cid).is_none_or(|c| c.ctl.deferred_exit.borrow().is_some()) {
+                break;
+            }
         }
     }
 
@@ -528,6 +698,196 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn backlog_ages_what_is_not_written() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut b = Backlog::default();
+        assert_eq!(b.age(1, t0), Duration::ZERO);
+        // a reply, then output of %1 and %2
+        assert!(b.admit(100, 1000));
+        assert!(b.admit(10, 1000));
+        b.stamp(1, t0);
+        assert!(b.admit(10, 1000));
+        b.stamp(2, t0 + s(1));
+        // %1 again, 5 ms later: the same entry
+        assert!(b.admit(10, 1000));
+        b.stamp(1, t0 + Duration::from_millis(5));
+        assert!(b.admit(10, 1000));
+        b.stamp(1, t0 + s(2));
+        assert_eq!(b.unwritten(), 140);
+        assert_eq!(b.age(1, t0 + s(10)), s(10));
+        assert_eq!(b.age(2, t0 + s(10)), s(9));
+        assert_eq!(b.panes(), [1, 2]);
+        // written up to the end of %2's block: %1's merged block is still there
+        b.ack(120);
+        assert_eq!(b.age(1, t0 + s(10)), s(10));
+        assert_eq!(b.age(2, t0 + s(10)), Duration::ZERO);
+        b.ack(130);
+        assert_eq!(b.age(1, t0 + s(10)), s(8));
+        // acknowledgements never go back or past what was sent
+        b.ack(10);
+        b.ack(10_000);
+        assert_eq!(b.unwritten(), 0);
+        assert!(b.panes().is_empty());
+        // paused: the pane's output no longer ages
+        assert!(b.admit(10, 1000));
+        b.stamp(3, t0);
+        b.forget(3);
+        assert_eq!(b.age(3, t0 + s(500)), Duration::ZERO);
+    }
+
+    #[test]
+    fn backlog_size_rule_drops_until_discarded() {
+        let mut b = Backlog::default();
+        assert!(b.admit(600, 1000));
+        assert!(b.admit(399, 1000));
+        // control_check_reply_buffer: size + added >= the limit
+        assert!(!b.admit(1, 1000));
+        assert!(b.behind());
+        // nothing more, even once written
+        b.ack(999);
+        assert!(!b.admit(1, 1000));
+        b.discard();
+        assert!(!b.behind());
+        assert_eq!(b.unwritten(), 0);
+        assert!(b.admit(10, 1000));
+        assert_eq!(b.unwritten(), 10);
+        let mut b = Backlog::default();
+        assert!(b.admit(CONTROL_MAX_UNWRITTEN as usize - 1, CONTROL_MAX_UNWRITTEN));
+        assert!(!b.admit(1, CONTROL_MAX_UNWRITTEN));
+    }
+
+    /// A control client (CAP_CONTROL_ACK) attached to session "c"; its frames and its pane.
+    fn control_fixture(ack: bool) -> (Server, mpsc::Receiver<Event>, mpsc::Receiver<Vec<u8>>, PaneId) {
+        let (mut srv, events) = super::super::security_tests::fixture();
+        let (tx, output) = mpsc::channel();
+        let c = srv.clients.get_mut(&1).unwrap();
+        c.readonly = false;
+        c.acl_readonly = false;
+        c.tx = tx;
+        c.closed = Default::default();
+        c.control = 1;
+        c.ctl.ack = ack;
+        srv.exec(["new-session", "-d", "-s", "c"].map(String::from).to_vec(), &mut Ctx::default()).unwrap();
+        let sid = *srv.sessions.keys().next().unwrap();
+        srv.attach_client(1, sid);
+        let pane = srv.windows[&srv.sessions[&sid].active_window()].active;
+        (srv, events, output, pane)
+    }
+
+    fn frames(output: &mpsc::Receiver<Vec<u8>>) -> Vec<(u8, String)> {
+        output.try_iter().map(|f| (f[0], String::from_utf8_lossy(&f[5..]).into_owned())).collect()
+    }
+
+    #[test]
+    fn control_client_too_far_behind_by_age() {
+        let (mut srv, _events, output, pane) = control_fixture(true);
+        // the server says it knows the capability
+        assert!(frames(&output).contains(&(S_ATTACHED, CAP_CONTROL_ACK.into())));
+        let t0 = Instant::now();
+        srv.control_output_at(pane, b"one", t0);
+        assert_eq!(frames(&output), [(S_OUTPUT, format!("%output %{pane} one\n"))]);
+        // the client writes nothing: younger than CONTROL_MAXIMUM_AGE, still sent
+        srv.control_output_at(pane, b"two", t0 + Duration::from_secs(299));
+        assert_eq!(frames(&output).len(), 1);
+        // written now: what is left is a second old
+        let sent = srv.clients[&1].ctl.backlog.borrow().sent;
+        srv.clients[&1].io.output_acked.store(sent - 1, Ordering::SeqCst);
+        srv.control_output_at(pane, b"three", t0 + Duration::from_secs(300));
+        assert_eq!(frames(&output).len(), 1);
+        // the client stops: "three" waits 300 s
+        srv.control_output_at(pane, b"four", t0 + Duration::from_secs(600));
+        assert!(frames(&output).is_empty(), "the block is not queued");
+        assert_eq!(srv.clients[&1].ctl.deferred_exit.borrow().as_deref(), Some("too far behind"));
+        srv.control_output_at(pane, b"five", t0 + Duration::from_secs(601));
+        srv.control_notify();
+        // drop what is held, then %exit and the exit status (c->retval)
+        assert_eq!(frames(&output), [(S_DISCARD, String::new()), (S_OUTPUT, "%exit too far behind\n".into()), (S_EXIT, "too far behind\x000".into())]);
+    }
+
+    #[test]
+    fn control_client_too_far_behind_when_it_reads_again() {
+        let (mut srv, _events, output, pane) = control_fixture(true);
+        let t0 = Instant::now();
+        srv.control_output_at(pane, b"one", t0);
+        srv.control_output_at(pane, b"two", t0 + Duration::from_secs(1));
+        frames(&output);
+        // C_ACK for "one" after 400 s: "two" has waited too long (control_write_pending)
+        let sent = srv.clients[&1].ctl.backlog.borrow().sent;
+        srv.clients[&1].io.output_acked.store(sent - 10, Ordering::SeqCst);
+        srv.control_acked_at(1, t0 + Duration::from_secs(250));
+        srv.control_notify();
+        assert!(frames(&output).is_empty());
+        srv.control_acked_at(1, t0 + Duration::from_secs(400));
+        srv.control_notify();
+        assert_eq!(frames(&output).last().unwrap().0, S_EXIT);
+    }
+
+    #[test]
+    fn control_client_with_pause_after_is_paused_not_ended() {
+        let (mut srv, _events, output, pane) = control_fixture(true);
+        srv.clients.get_mut(&1).unwrap().ctl.pause_after = Some(Duration::from_secs(5));
+        frames(&output);
+        let t0 = Instant::now();
+        srv.control_output_at(pane, b"one", t0);
+        srv.control_output_at(pane, b"two", t0 + Duration::from_secs(2));
+        let sent = frames(&output);
+        assert_eq!(sent[0], (S_OUTPUT, format!("%extended-output %{pane} 0 : one\n")));
+        assert_eq!(sent[1], (S_OUTPUT, format!("%extended-output %{pane} 2000 : two\n")));
+        srv.control_output_at(pane, b"three", t0 + Duration::from_secs(5));
+        srv.control_notify();
+        assert_eq!(frames(&output), [(S_OUTPUT, format!("%pause %{pane}\n"))]);
+        assert_eq!(srv.clients[&1].ctl.panes.get(&pane), Some(&PaneOutput::Paused));
+        assert!(srv.clients[&1].ctl.deferred_exit.borrow().is_none());
+        // well past CONTROL_MAXIMUM_AGE: still not ended
+        srv.control_pane_action(1, &format!("%{pane}:continue")).unwrap();
+        srv.control_notify();
+        srv.control_output_at(pane, b"four", t0 + Duration::from_secs(1000));
+        srv.control_notify();
+        assert_eq!(frames(&output), [(S_OUTPUT, format!("%continue %{pane}\n")), (S_OUTPUT, format!("%extended-output %{pane} 0 : four\n"))]);
+    }
+
+    #[test]
+    fn control_client_too_far_behind_by_size() {
+        let (srv, _events, output, _) = control_fixture(true);
+        frames(&output);
+        let c = &srv.clients[&1];
+        let chunk = vec![b'x'; 1 << 20];
+        // (as a writer that keeps up would: the 8 MiB queue limit is not this)
+        let written = || c.queued_bytes.store(0, Ordering::SeqCst);
+        for _ in 0..63 {
+            c.send(S_OUTPUT, &chunk);
+            written();
+        }
+        assert_eq!(output.try_iter().count(), 63);
+        // 64 MiB not written: this is dropped, and so is anything after it
+        c.send(S_OUTPUT, &chunk);
+        c.send(S_OUTPUT, b"%begin\n");
+        assert_eq!(output.try_iter().count(), 0);
+        c.finish_exit();
+        assert_eq!(frames(&output), [(S_DISCARD, String::new()), (S_OUTPUT, "%exit too far behind\n".into()), (S_EXIT, "too far behind\x000".into())]);
+    }
+
+    #[test]
+    fn control_client_without_the_capability_is_unchanged() {
+        let (mut srv, _events, output, pane) = control_fixture(false);
+        assert!(!frames(&output).iter().any(|f| f.0 == S_ATTACHED && f.1 == CAP_CONTROL_ACK));
+        let t0 = Instant::now();
+        srv.control_output_at(pane, b"one", t0);
+        srv.control_output_at(pane, b"two", t0 + Duration::from_secs(1000));
+        srv.control_notify();
+        assert_eq!(frames(&output).len(), 2);
+        let chunk = vec![b'x'; 1 << 20];
+        for _ in 0..65 {
+            srv.clients[&1].send(S_OUTPUT, &chunk);
+        }
+        // (the 8 MiB queue limit closes it: nothing reads this one's frames)
+        assert!(srv.clients[&1].ctl.deferred_exit.borrow().is_none());
+    }
 
     #[test]
     fn output_escaping() {
