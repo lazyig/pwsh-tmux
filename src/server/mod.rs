@@ -423,13 +423,17 @@ impl vt100::Callbacks for PaneCb {
         self.bell = true;
         self.events.push(events::OutputEvent::Osc("pane-bell", self.osc.clone()));
     }
-    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+    fn set_window_title(&mut self, screen: &mut vt100::Screen, title: &[u8]) {
+        self.set_pane_title(screen, title, title);
+    }
+    fn set_pane_title(&mut self, _: &mut vt100::Screen, title: &[u8], raw: &[u8]) {
         if self.suppress_title {
             return;
         }
         let title = String::from_utf8_lossy(title).into_owned();
         self.current_title = title.clone();
-        self.events.push(events::OutputEvent::Title(title.clone()));
+        // input_fire_pane_title_changed: the hook gets the title as sent (input.c:2726-2728)
+        self.events.push(events::OutputEvent::Title(String::from_utf8_lossy(raw).into_owned()));
         self.title = Some(title);
     }
     fn reset(&mut self, _: &mut vt100::Screen) {
@@ -548,6 +552,8 @@ impl vt100::Callbacks for PaneCb {
                                     }
                                     self.title_stack.push_back(self.current_title.clone());
                                 }
+                                // screen_pop_title, whatever allow-set-title is; the
+                                // hook gets the stored title (input.c:2198-2211)
                                 Some(0 | 2) => {
                                     if let Some(title) = self.title_stack.pop_back() {
                                         self.current_title = title;
@@ -988,6 +994,8 @@ pub struct Identity {
     /// The client reads an exit status in S_EXIT (CAP_EXIT_STATUS): one of an older
     /// release would print it with the message.
     pub exit_status: bool,
+    /// The client takes the terminal's clear in S_ATTACHED (CAP_ATTACH_CLEAR).
+    pub attach_clear: bool,
 }
 
 impl Identity {
@@ -1393,14 +1401,25 @@ impl Client {
 
     /// S_ATTACHED's payload when the client uses the alternate screen: "\0smcup\0rmcup"
     /// from the terminal's terminfo entry (tty_start_tty and tty_stop_tty send those;
-    /// xterm's also push and pop the window title), or nothing, for the client's usual
-    /// alternate screen. A client of an older release takes any payload but "no-clear"
-    /// for the usual alternate screen.
+    /// xterm's also push and pop the window title), then "\0clear" for a client that
+    /// takes it (tty_start_tty clears with it: screen's is \e[H\e[J), or nothing, for
+    /// the client's usual alternate screen and clear. An empty part is the usual one. A
+    /// client of an older release takes any payload but "no-clear" for the usual
+    /// alternate screen.
     pub fn alternate_screen(&self) -> Vec<u8> {
+        if self.control != 0 {
+            return Vec::new();
+        }
         let cap = |name: &str| self.term_caps.get(name).filter(|v| !v.is_empty() && !v.contains('\0'));
-        match (self.control, cap("smcup"), cap("rmcup")) {
-            (0, Some(smcup), Some(rmcup)) => format!("\0{smcup}\0{rmcup}").into_bytes(),
-            _ => Vec::new(),
+        let (smcup, rmcup) = match (cap("smcup"), cap("rmcup")) {
+            (Some(smcup), Some(rmcup)) => (smcup.as_str(), rmcup.as_str()),
+            _ => ("", ""),
+        };
+        let clear = cap("clear").filter(|_| self.ident.as_ref().is_some_and(|i| i.attach_clear));
+        match clear {
+            Some(clear) => format!("\0{smcup}\0{rmcup}\0{clear}").into_bytes(),
+            None if !smcup.is_empty() => format!("\0{smcup}\0{rmcup}").into_bytes(),
+            None => Vec::new(),
         }
     }
 
@@ -2663,6 +2682,7 @@ impl Server {
                     utf8: get(9) != "0",
                     env,
                     exit_status: caps.contains(&CAP_EXIT_STATUS),
+                    attach_clear: caps.contains(&CAP_ATTACH_CLEAR),
                 };
                 let control = get(7).parse().unwrap_or(0);
                 let colorterm = ident.env.iter().find(|(k, _)| k == "COLORTERM").map(|(_, v)| v.as_str()).unwrap_or("");
@@ -2854,7 +2874,9 @@ impl Server {
         }
         p.send(replies);
         let clip_set = self.pane_input_requests(id, queries, sets, passthrough);
-        if let Some(t) = title.filter(|_| options::is_on(self.opt_pane_str(id, "allow-set-title"))) {
+        // allow-set-title already kept OSC and APC titles out (suppress_title); CSI 23 t
+        // pops the title whatever it is (input.c:2198-2211)
+        if let Some(t) = title {
             self.panes.get_mut(&id).unwrap().title = t;
             redraw = true;
         }

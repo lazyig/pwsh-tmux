@@ -250,6 +250,20 @@ fn input_option_lock_history_default_command_alias_and_clear_attach() {
     f.clients.get_mut(&1).unwrap().attached = false;
     f.opts_server.set("clear-on-attach", "off".into()); f.output.try_iter().for_each(drop); f.attach_client(1, sid);
     assert!(f.output.try_iter().any(|frame| frame[0] == S_ATTACHED && frame.ends_with(b"no-clear")));
+    // tty_start_tty: smcup, then terminfo's clear (screen-256color's is \e[H\e[J), for a
+    // client that takes the clear (CAP_ATTACH_CLEAR)
+    let c = f.clients.get_mut(&1).unwrap();
+    c.ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "screen-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true, attach_clear: false });
+    c.term_caps.insert("smcup".into(), "\x1b[?1049h".into());
+    c.term_caps.insert("rmcup".into(), "\x1b[?1049l".into());
+    c.term_caps.insert("clear".into(), "\x1b[H\x1b[J".into());
+    assert_eq!(c.alternate_screen(), b"\0\x1b[?1049h\0\x1b[?1049l");
+    c.ident.as_mut().unwrap().attach_clear = true;
+    assert_eq!(c.alternate_screen(), b"\0\x1b[?1049h\0\x1b[?1049l\0\x1b[H\x1b[J");
+    c.term_caps.remove("rmcup");
+    assert_eq!(c.alternate_screen(), b"\0\0\0\x1b[H\x1b[J");
+    c.term_caps.remove("clear");
+    assert_eq!(c.alternate_screen(), b"");
 }
 
 #[test]
@@ -411,7 +425,7 @@ fn input_terminal_features_parse_like_tty_parse_features() {
 #[test]
 fn input_client_utf8_comes_from_the_client_and_draws_underscores() {
     let mut f = fixture(); let pane = f.pane; let generation = f.panes[&pane].generation;
-    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: false, env: vec![], exit_status: true });
+    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: false, env: vec![], exit_status: true, attach_clear: true });
     f.opts_session.set("status", "off".into());
     f.pane_data(pane, generation, "a\u{e9}b\u{4e2d}c".as_bytes());
     assert_eq!(f.expand(Default::default(), Some(1), "#{client_utf8}"), "0");
@@ -603,6 +617,12 @@ fn control_strings_end_and_dispatch_as_tmux_does() {
     let pane = f.pane;
     f.panes.get_mut(&pane).unwrap().options.set("allow-set-title", "off".into());
     feed(&mut f, b"\x1b_other\x1b\\\x1b]2;other\x07"); assert_eq!(title(&f), "apctitle");
+    // CSI 22/23 t push and pop the title whatever allow-set-title is (input.c:2187-2212)
+    f.panes.get_mut(&pane).unwrap().options.set("allow-set-title", "on".into());
+    feed(&mut f, b"\x1b]2;AAA\x07\x1b[22;0t\x1b]2;BBB\x07"); assert_eq!(title(&f), "BBB");
+    f.panes.get_mut(&pane).unwrap().options.set("allow-set-title", "off".into());
+    feed(&mut f, b"\x1b[22;2t\x1b]2;CCC\x07\x1b[23;2t"); assert_eq!(title(&f), "BBB");
+    feed(&mut f, b"\x1b[23;0t"); assert_eq!(title(&f), "AAA");
     // a DCS keeps CAN once its data started; only ESC \ ends it, and ESC x keeps x
     feed(&mut f, b"\x1bcA\x1bPzz\x18B|"); assert_eq!(row0(&f), "A");
     feed(&mut f, b"\x1b\\C"); assert_eq!(row0(&f), "AC");
@@ -933,7 +953,7 @@ fn osc7_path_is_sent_to_a_terminal_with_the_osc7_feature() {
 #[test]
 fn attach_asks_for_synchronized_output() {
     let mut f = fixture(); let sid = f.sid;
-    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true });
+    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true, attach_clear: true });
     f.clients.get_mut(&1).unwrap().attached = false;
     f.clients.get_mut(&1).unwrap().terminal.vt100 = true;
     f.output.try_iter().for_each(drop); f.attach_client(1, sid);
@@ -955,7 +975,7 @@ fn attach_asks_for_primary_device_attributes() {
     // tty_send_requests asks for DA1; tty_keys_device_attributes adds margins, rectfill,
     // sixel and clipboard from a VT420 or later reply, once
     let mut f = fixture(); let sid = f.sid;
-    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true });
+    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true, attach_clear: true });
     f.clients.get_mut(&1).unwrap().attached = false;
     f.clients.get_mut(&1).unwrap().terminal.vt100 = true;
     for feat in ["margins", "rectfill", "sixel"] {
@@ -975,7 +995,7 @@ fn attach_asks_for_primary_device_attributes() {
 fn readonly_clients_read_terminal_replies() {
     // the DECRPM 2026 reply is a terminal reply, not input: read-only clients get sync too
     let mut f = fixture(); let sid = f.sid;
-    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true });
+    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true, attach_clear: true });
     f.clients.get_mut(&1).unwrap().attached = false;
     f.clients.get_mut(&1).unwrap().terminal.vt100 = true;
     f.attach_client(1, sid);
@@ -1504,7 +1524,7 @@ fn escape_waits_at_least_500ms_while_terminal_replies_are_awaited() {
     // and the key typed straight after it are one Meta key, as in tmux (here a request a
     // later reply shows will not be answered is not waited for: the next test)
     let mut f = fixture(); let sid = f.sid;
-    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true });
+    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true, attach_clear: true });
     f.clients.get_mut(&1).unwrap().attached = false;
     f.clients.get_mut(&1).unwrap().terminal.vt100 = true;
     f.attach_client(1, sid);
@@ -1532,7 +1552,7 @@ fn escape_waits_at_least_500ms_while_terminal_replies_are_awaited() {
 /// A VT100-like client attaching: it is sent the requests (tty_send_requests).
 fn attach_vt100() -> Fixture {
     let mut f = fixture(); let sid = f.sid;
-    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true });
+    f.clients.get_mut(&1).unwrap().ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "xterm-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true, attach_clear: true });
     f.clients.get_mut(&1).unwrap().attached = false;
     f.clients.get_mut(&1).unwrap().terminal.vt100 = true;
     f.attach_client(1, sid);

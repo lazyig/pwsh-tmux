@@ -90,7 +90,8 @@ showing the pane. `set-buffer -w` and `load-buffer -w` write `Ms` to the target 
 after five seconds. Clipboard reads depend on the outer terminal permitting OSC
 52 queries. `allow-passthrough on` permits tmux DCS wrappers from visible panes;
 `all` also permits hidden panes in the client's session. `allow-set-title` gates
-application pane titles; `alternate-screen` gates application screen switching.
+application pane titles (OSC 0/2 and APC; as in tmux, a CSI 23 t pop of the title stack
+is not gated); `alternate-screen` gates application screen switching.
 `clear-on-attach off` keeps the client in its normal screen and scrolls its
 previous contents into terminal scrollback.
 

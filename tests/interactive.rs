@@ -393,6 +393,28 @@ fn detach_attach_and_nesting() {
     assert_eq!((status.exit_code(), status.signal()), (1, None));
 }
 
+/// tty_start_tty clears the terminal with terminfo's clear after smcup: screen-256color's
+/// is \e[H\e[J, not xterm's \e[H\e[2J.
+#[cfg(unix)]
+#[test]
+fn attach_clears_with_terminfo_clear() {
+    let info = std::process::Command::new("infocmp").args(["-1", "screen-256color"]).output();
+    if !info.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("\tclear=\\E[H\\E[J,")) {
+        return;
+    }
+    let ctx = Ctx::new("attachclear");
+    ctx.ok(&["new-session", "-d", "-s", "c"]);
+    let mut cb = portable_pty::CommandBuilder::new(binary());
+    cb.args(["attach", "-t", "c"]);
+    isolate_pty(&mut cb);
+    cb.env("PWSH_TMUX_SOCKET", &ctx.socket);
+    cb.env("TERM", "screen-256color");
+    let t = Term::spawn(cb, 80, 24);
+    t.wait_screen("attached", |s| s.contains("[c]"));
+    let raw = t.raw_text();
+    assert!(raw.starts_with("\x1b[?1049h\x1b[H\x1b[J\x1b"), "{raw:?}");
+}
+
 /// The client's exit status follows its exit reason as tmux 3.8's does (client.c): a
 /// session that goes ends its clients with "[exited]" and the client's retval, 0 here.
 #[test]

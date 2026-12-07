@@ -27,6 +27,11 @@ pub trait Callbacks {
     /// This callback is called when the terminal requests the window title
     /// to be set (typically with `\e]2;<title>\a`)
     fn set_window_title(&mut self, _: &mut crate::Screen, _title: &[u8]) {}
+    /// OSC 0/2 or APC title: `title` cleaned as tmux's clean_name, `raw` as the pane sent
+    /// it (input_fire_pane_title_changed gets the raw one).
+    fn set_pane_title(&mut self, screen: &mut crate::Screen, title: &[u8], _raw: &[u8]) {
+        self.set_window_title(screen, title);
+    }
     /// RIS (ESC c) reset the screen.
     fn reset(&mut self, _: &mut crate::Screen) {}
     /// ESC k name ST (screen's window name), already checked and cleaned as tmux does.
