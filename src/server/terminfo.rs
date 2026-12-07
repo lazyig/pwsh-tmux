@@ -230,18 +230,31 @@ pub(super) fn unvis(s: &str) -> String {
     out
 }
 
-/// tty_term_strip: terminfo $<..> padding goes.
-fn strip_padding(s: &str) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(i) = rest.find("$<") {
-        out.push_str(&rest[..i]);
-        rest = match rest[i..].find('>') {
-            Some(j) => &rest[i + j + 1..],
-            None => "",
-        };
+/// tty_term_strip (tty-term.c:304-331): terminfo $<..> padding goes. As in tmux, the
+/// character after a padding is kept whatever it is (so a second padding straight after
+/// one keeps its "$"), and a padding with no ">" ends the string.
+pub(crate) fn strip_padding(s: &str) -> String {
+    if !s.contains('$') {
+        return s.to_string();
     }
-    out.push_str(rest);
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && chars.get(i + 1) == Some(&'<') {
+            while i < chars.len() && chars[i] != '>' {
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+            if i == chars.len() {
+                break;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
     out
 }
 
@@ -403,6 +416,9 @@ mod tests {
         apply(&mut codes, &["Se@".into(), "Tc".into(), "colors=16".into(), "colors=x".into()], false);
         assert_eq!((&codes[at("Se")], &codes[at("Tc")], &codes[at("colors")]), (&Value::Missing, &Value::Flag(true), &Value::Num(16)));
         assert_eq!(strip_padding("\x1b[H$<50>\x1b[2J$<1/>"), "\x1b[H\x1b[2J");
+        // tty_term_strip keeps the character after a padding, and stops at one not closed
+        assert_eq!(strip_padding("a$<1>$<2>b$c$<3"), "a$<2>b$c");
+        assert_eq!(strip_padding("no padding $ here"), "no padding $ here");
         // the features' capabilities ("::" is a literal colon)
         let mut f = Features::default();
         f.add("usstyle,mouse");

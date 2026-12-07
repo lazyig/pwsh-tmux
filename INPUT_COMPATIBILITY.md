@@ -93,7 +93,8 @@ after five seconds. Clipboard reads depend on the outer terminal permitting OSC
 application pane titles (OSC 0/2 and APC; as in tmux, a CSI 23 t pop of the title stack
 is not gated); `alternate-screen` gates application screen switching.
 `clear-on-attach off` keeps the client in its normal screen and scrolls its
-previous contents into terminal scrollback.
+previous contents into terminal scrollback; detaching clears it with the terminal's
+`clear` (tty_stop_tty).
 
 `codepoint-widths` accepts individual characters, `U+XXXX` and
 `U+XXXX-U+YYYY` ranges with widths 0, 1 or 2; malformed entries are ignored and

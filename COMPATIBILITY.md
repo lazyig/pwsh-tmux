@@ -459,6 +459,14 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
   terminfo database does not know is accepted on every platform, where tmux 3.8 refuses it
   with "missing or unsuitable terminal". A terminal terminfo does know is refused without
   `clear` or `cup`; Windows console clients have no terminfo, so this happens on Unix only.
+  Attaching and detaching write the terminal's own `smcup`, `clear` and `rmcup` (after
+  terminal-overrides, with terminfo's `$<..>` padding removed) where tmux writes them, so
+  a terminal without `smcup` and `rmcup` (vt100, vt220, linux, ansi) stays on its one
+  screen and is cleared on attach and on detach, and `clear=` writes no clear. A
+  terminal terminfo does not describe (any Windows console) gets `\e[?1049h`,
+  `\e[H\e[2J` and `\e[?1049l` where terminal-overrides give none. A client of 0.5.6 or
+  earlier keeps those usual sequences, with the terminal's `smcup` and `rmcup` when it
+  has both, and does not clear before `rmcup`.
 - **Tests.** The `grid_metadata` tests run on Unix only, because their panes run `printf`.
 - **Server shutdown on Windows.** On Unix the server unlinks its socket before the last
   reply, so a new client starts a fresh server. On Windows a client connecting to a named
