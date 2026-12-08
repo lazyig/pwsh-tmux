@@ -453,6 +453,19 @@ fn leave_terminal(raw: &mut Option<term::RawMode>, screen: &Screen, out: &mut im
     }
 }
 
+/// The line a client prints as it leaves the terminal. With clear-on-attach off it stays
+/// on the alternate screen, where Windows Terminal can keep the newline mode the client
+/// had set (DISABLE_NEWLINE_AUTO_RETURN) for a moment: the carriage return is written
+/// there, so the next line starts at the left as on Unix.
+fn exit_line(text: &str) {
+    if cfg!(windows) {
+        print!("{text}\r\n");
+        let _ = std::io::stdout().flush();
+    } else {
+        println!("{text}");
+    }
+}
+
 /// control_wait_exit: waits for an empty line or the end of the input. `ends` hears of
 /// them from the thread that reads the input; without one the input is read here. An
 /// empty line read before this was called went to the server, as tmux's server reads
@@ -981,7 +994,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
             Ok((S_EXIT, p)) => {
                 leave_terminal(&mut raw, &screen, &mut out);
                 let (msg, code) = split_exit(&p);
-                println!("{}", String::from_utf8_lossy(msg));
+                exit_line(&String::from_utf8_lossy(msg));
                 // The input thread is blocked in a terminal read; exit without joining it.
                 std::process::exit(code);
             }
@@ -1070,7 +1083,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 // CLIENT_EXIT_LOST_SERVER: the connection ended with no exit message
                 if raw.is_some() {
                     leave_terminal(&mut raw, &screen, &mut out);
-                    println!("[server exited unexpectedly]");
+                    exit_line("[server exited unexpectedly]");
                 } else if g.control > 0 {
                     // what the server sent before it went
                     if let Some(c) = &control_out {

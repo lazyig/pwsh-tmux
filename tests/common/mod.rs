@@ -19,6 +19,7 @@ pub fn binary() -> std::ffi::OsString {
 pub fn home() -> String {
     static HOME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HOME.get_or_init(|| {
+        sweep_stale_test_files();
         let dir = std::env::temp_dir().join(format!("pwsh-tmux-test-home-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // zsh starts its new-user wizard in a home without startup files, which would
@@ -45,6 +46,26 @@ pub fn home() -> String {
     .clone()
 }
 static HOME_DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Removes what earlier test runs left in the temporary directory and could not remove
+/// themselves: a test binary that fails ends with process::exit, which on Windows runs no
+/// atexit handler. Only names the tests make, and only those an hour old, so a run going
+/// on at the same time keeps its files.
+fn sweep_stale_test_files() {
+    const PREFIXES: [&str; 5] = ["pwsh-tmux-test-home-", "pwsh-tmux-ext-ai-", "pwsh-tmux-ext-agents-", "pt-spawncwd-", "t-wide-last-column-"];
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !PREFIXES.iter().any(|p| name.starts_with(p)) {
+            continue;
+        }
+        let Ok(meta) = e.metadata() else { continue };
+        if meta.modified().is_ok_and(|m| m < hour_ago) {
+            let _ = if meta.is_dir() { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) };
+        }
+    }
+}
 
 /// The environment every launch of the binary gets: the empty home, no XDG config or
 /// state directory, no agent directories, no outer tmux and the extensions of an `ext`

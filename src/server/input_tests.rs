@@ -676,6 +676,9 @@ fn screen_k_renames_the_window_only_with_allow_rename() {
     let wid = f.window_of(pane).unwrap();
     let name = |f: &Fixture| f.windows[&wid].name.clone();
     let before = name(&f);
+    // (a Windows pane does not take ESC k strings, which ConPTY breaks: this checks what
+    // they do where they arrive whole; the Windows side is checked below)
+    f.panes.get_mut(&pane).unwrap().parser.set_esc_k_strings(true);
     // OSC titles never rename the window; ESC k is ignored with allow-rename off
     f.panes.get_mut(&pane).unwrap().options.set("allow-rename", "on".into());
     f.ev.renamed.clear();
@@ -699,10 +702,30 @@ fn screen_k_renames_the_window_only_with_allow_rename() {
 }
 
 #[test]
+fn esc_k_names_a_window_except_on_windows() {
+    // ConPTY passes ESC k on but turns the name into text and drops the ST, so a Windows
+    // pane takes ESC k as an unknown escape: the name stays text, nothing is renamed and
+    // later output is not swallowed by a string that never ends
+    let mut f = fixture(); let pane = f.pane;
+    let wid = f.window_of(pane).unwrap();
+    f.panes.get_mut(&pane).unwrap().options.set("allow-rename", "on".into());
+    let before = f.windows[&wid].name.clone();
+    feed(&mut f, b"\x1bcA\x1bkname\x1b\\B|");
+    if cfg!(windows) {
+        assert_eq!(f.windows[&wid].name, before);
+        assert_eq!(row0(&f), "AnameB|");
+    } else {
+        assert_eq!(f.windows[&wid].name, "name");
+        assert_eq!(row0(&f), "AB|");
+    }
+}
+
+#[test]
 fn output_flags_what_change_detection_reports() {
     // the server loop skips change detection after a turn with only pane output unless
     // the output flagged something it reports: a window named (ESC k) or laid out again
     let mut f = fixture(); let pane = f.pane;
+    f.panes.get_mut(&pane).unwrap().parser.set_esc_k_strings(true);
     f.panes.get_mut(&pane).unwrap().options.set("allow-rename", "on".into());
     f.detect_changes(None);
     assert!(!f.ev.unreported);

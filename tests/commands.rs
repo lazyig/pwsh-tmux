@@ -1269,13 +1269,19 @@ fn run_shell_paste_and_display_flags() {
     // typed keys go to the mode)
     ctx.ok(&["copy-mode", "-q", "-t", "r"]);
     ctx.wait_shell_ready("r");
+    // a short prompt of our own: one holding a long working directory leaves too little of
+    // the line for what is pasted, which then wraps (keys_config_and_capture)
+    ctx.ok(&["send-keys", "-t", "r", "-l", sh("PS1='$ '", "function prompt { '$ ' }")]);
+    ctx.ok(&["send-keys", "-t", "r", "Enter"]);
+    wait_for("short prompt", || ctx.capture("r").trim_end().ends_with("\n$"));
+    let joined = || ctx.ok(&["capture-pane", "-p", "-J", "-t", "r"]);
     // paste-buffer passes control characters through vis(3) unless -S (typed at the prompt)
     ctx.ok(&["set-buffer", "x\u{1b}y"]);
     ctx.ok(&["paste-buffer", "-t", "r"]);
-    wait_for("vis paste", || ctx.capture("r").contains("x^[y"));
+    wait_for("vis paste", || joined().contains("x^[y"));
     ctx.ok(&["set-buffer", "zplain"]);
     ctx.ok(&["paste-buffer", "-S", "-t", "r"]);
-    wait_for("raw paste", || ctx.capture("r").contains("x^[yzplain"));
+    wait_for("raw paste", || joined().contains("x^[yzplain"));
 }
 
 #[test]
