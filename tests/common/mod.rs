@@ -25,10 +25,26 @@ pub fn home() -> String {
         // hold up every pane whose shell is zsh
         let _ = std::fs::write(dir.join(".zshrc"), "");
         let dir = if cfg!(unix) { std::fs::canonicalize(&dir).unwrap() } else { dir };
+        // the directories Windows programs keep their data in: PowerShell writes its
+        // module analysis cache (Microsoft\Windows\PowerShell\ModuleAnalysisCache) under
+        // LOCALAPPDATA, and where that is not set to an existing directory it writes it
+        // relative to its working directory, which is the repository
+        let _ = std::fs::create_dir_all(dir.join("AppData").join("Local"));
+        let _ = std::fs::create_dir_all(dir.join("AppData").join("Roaming"));
+        // the directory is removed when the test binary exits (every server is gone by then)
+        extern "C" fn remove_home() {
+            let _ = std::fs::remove_dir_all(HOME_DIR.get().map(String::as_str).unwrap_or_default());
+        }
+        unsafe extern "C" {
+            fn atexit(cb: extern "C" fn()) -> i32;
+        }
+        let _ = HOME_DIR.set(dir.to_string_lossy().into_owned());
+        unsafe { atexit(remove_home) };
         dir.to_string_lossy().into_owned()
     })
     .clone()
 }
+static HOME_DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// The environment every launch of the binary gets: the empty home, no XDG config or
 /// state directory, no agent directories, no outer tmux and the extensions of an `ext`
@@ -46,6 +62,9 @@ pub fn test_env() -> Vec<(&'static str, Option<String>)> {
     env.extend([("XDG_STATE_HOME", None), ("CLAUDE_CONFIG_DIR", None), ("CODEX_HOME", None)]);
     if cfg!(windows) {
         env.push(("USERPROFILE", Some(home())));
+        let appdata = std::path::Path::new(&home()).join("AppData");
+        env.push(("LOCALAPPDATA", Some(appdata.join("Local").to_string_lossy().into_owned())));
+        env.push(("APPDATA", Some(appdata.join("Roaming").to_string_lossy().into_owned())));
     }
     env
 }
