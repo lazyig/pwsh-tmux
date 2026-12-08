@@ -1539,19 +1539,43 @@ impl Client {
                 None => Vec::new(),
             };
         }
-        let (smcup, rmcup, clear) = if self.term_caps.from_terminfo() {
-            // tty_putcode writes a string up to its NUL, and nothing for one it lacks
-            let exact = |name: &str| self.term_caps.get(name).map_or("", |v| v.split('\0').next().unwrap_or_default());
-            (exact("smcup"), exact("rmcup"), exact("clear"))
-        } else {
-            let (smcup, rmcup) = pair.unwrap_or((USUAL_SMCUP, USUAL_RMCUP));
-            (smcup, rmcup, cap("clear").map_or(USUAL_CLEAR, String::as_str))
-        };
+        let (smcup, rmcup, clear) = self.screen_caps();
         if clear_on_attach {
             format!("\0{smcup}\0{rmcup}\0{clear}").into_bytes()
         } else {
             format!("no-clear\0{clear}").into_bytes()
         }
+    }
+
+    /// The terminal's smcup, rmcup and clear as the client writes them (see attached_payload).
+    fn screen_caps(&self) -> (&str, &str, &str) {
+        let cap = |name: &str| self.term_caps.get(name).filter(|v| !v.is_empty() && !v.contains('\0'));
+        if self.term_caps.from_terminfo() {
+            // tty_putcode writes a string up to its NUL, and nothing for one it lacks
+            let exact = |name: &str| self.term_caps.get(name).map_or("", |v| v.split('\0').next().unwrap_or_default());
+            (exact("smcup"), exact("rmcup"), exact("clear"))
+        } else {
+            let pair = match (cap("smcup"), cap("rmcup")) {
+                (Some(smcup), Some(rmcup)) => Some((smcup.as_str(), rmcup.as_str())),
+                _ => None,
+            };
+            let (smcup, rmcup) = pair.unwrap_or((USUAL_SMCUP, USUAL_RMCUP));
+            (smcup, rmcup, cap("clear").map_or(USUAL_CLEAR, String::as_str))
+        }
+    }
+
+    /// S_SCREEN's payload: clear-on-attach as it is now, and the terminal's smcup, rmcup,
+    /// clear and E3. tmux reads the option in tty_start_tty and tty_stop_tty (tty.c:357,
+    /// 487, 512), so the client has to know its value at detach time; and
+    /// server_lock_client (server-fn.c:211-214) writes smcup, clear and E3 itself.
+    pub fn screen_payload(&self, clear_on_attach: bool) -> Vec<u8> {
+        let (smcup, rmcup, clear) = self.screen_caps();
+        let e3 = if self.term_caps.from_terminfo() {
+            self.term_caps.get("E3").map_or("", |v| v.split('\0').next().unwrap_or_default())
+        } else {
+            self.term_caps.get("E3").filter(|v| !v.is_empty() && !v.contains('\0')).map_or("\x1b[3J", String::as_str)
+        };
+        format!("{}\0{smcup}\0{rmcup}\0{clear}\0{e3}", if clear_on_attach { "on" } else { "off" }).into_bytes()
     }
 
     /// A control client that queues its output is too far behind (control_check_age,
@@ -4463,6 +4487,10 @@ impl Server {
             // a control client that queues its output is told the server knows it
             let payload = c.attached_payload(clear);
             c.send(S_ATTACHED, &payload);
+            if c.control == 0 && c.ident.as_ref().is_some_and(|i| i.attach_clear) {
+                let screen = c.screen_payload(clear);
+                c.send(S_SCREEN, &screen);
+            }
             self.start_terminal_queries(cid);
         }
         let writable = !self.client_is_readonly(Some(cid));

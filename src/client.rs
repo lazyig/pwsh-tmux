@@ -353,11 +353,14 @@ struct Screen {
     /// written as tmux writes it on the alternate screen: after smcup when the client
     /// comes back from a suspend or shell, and before rmcup.
     own: bool,
+    /// The terminal's E3 (clear the scrollback), which server_lock_client writes after smcup
+    /// and clear; none when the server did not give it (S_SCREEN).
+    e3: Vec<u8>,
 }
 
 impl Default for Screen {
     fn default() -> Self {
-        Screen { alternate: true, smcup: USUAL_SMCUP.into(), rmcup: USUAL_RMCUP.into(), clear: USUAL_CLEAR.into(), own: false }
+        Screen { alternate: true, smcup: USUAL_SMCUP.into(), rmcup: USUAL_RMCUP.into(), clear: USUAL_CLEAR.into(), own: false, e3: Vec::new() }
     }
 }
 
@@ -384,6 +387,24 @@ impl Screen {
             _ => {}
         }
         s
+    }
+
+    /// S_SCREEN: "on" or "off", then the terminal's smcup, rmcup, clear and E3, as they are.
+    /// What tmux does when it starts and stops the tty follows clear-on-attach as it is then.
+    fn from_screen(payload: &[u8]) -> Option<Screen> {
+        let parts: Vec<&[u8]> = payload.split(|b| *b == 0).collect();
+        let [mode, smcup, rmcup, clear, e3] = parts[..] else { return None };
+        let alternate = match mode { b"on" => true, b"off" => false, _ => return None };
+        Some(Screen { alternate, smcup: smcup.to_vec(), rmcup: rmcup.to_vec(), clear: clear.to_vec(), own: true, e3: e3.to_vec() })
+    }
+
+    /// server_lock_client after tty_stop_tty: smcup, clear and E3, whatever clear-on-attach
+    /// says, so the lock command runs on the alternate screen (server-fn.c:211-214).
+    fn lock(&self, out: &mut impl Write) {
+        for s in [&self.smcup, &self.clear, &self.e3] {
+            let _ = out.write_all(s);
+        }
+        let _ = out.flush();
     }
 
     /// tty_start_tty with clear-on-attach on: smcup, then clear (tty.c:357-359).
@@ -533,8 +554,32 @@ mod tests {
     }
 
     #[test]
+    fn screen_follows_clear_on_attach_at_detach_and_lock_enters_alternate_screen() {
+        let written = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut out = Vec::new();
+            f(&mut out);
+            String::from_utf8(out).unwrap()
+        };
+        // attached with clear-on-attach on, then set off: tty_stop_tty (tty.c:512-515) clears
+        // and leaves the alternate screen alone
+        let on = Screen::from_attached(b"\0S\0R\0C");
+        let off = Screen::from_screen(b"off\0S\0R\0C\0E").unwrap();
+        assert!(written(&|o| on.stop(o)).ends_with("R\x1b[?2031l"));
+        assert!(written(&|o| off.stop(o)).ends_with("C\x1b[?2031l") && !written(&|o| off.stop(o)).contains('R'));
+        // attached with it off, then on: smcup and rmcup are the terminal's own
+        let on = Screen::from_screen(b"on\0S\0R\0C\0E").unwrap();
+        assert_eq!(written(&|o| on.resume(o)), "SC");
+        assert!(written(&|o| on.stop(o)).contains("C\x1b[?2004l") && written(&|o| on.stop(o)).ends_with("R\x1b[?2031l"));
+        assert_eq!(Screen::from_screen(b"on\0S\0R\0C"), None);
+        assert_eq!(Screen::from_screen(b"maybe\0S\0R\0C\0E"), None);
+        // server_lock_client (server-fn.c:211-214): smcup, clear and E3 whatever the option says
+        assert_eq!(written(&|o| off.lock(o)), "SCE");
+        assert_eq!(written(&|o| on.lock(o)), "SCE");
+    }
+
+    #[test]
     fn attached_payload_gives_terminfo_sequences() {
-        let screen = |alternate: bool, smcup: &str, rmcup: &str, clear: &str, own: bool| Screen { alternate, smcup: smcup.into(), rmcup: rmcup.into(), clear: clear.into(), own };
+        let screen = |alternate: bool, smcup: &str, rmcup: &str, clear: &str, own: bool| Screen { alternate, smcup: smcup.into(), rmcup: rmcup.into(), clear: clear.into(), own, e3: Vec::new() };
         let usual = Screen::default();
         assert_eq!(usual, screen(true, "\x1b[?1049h", "\x1b[?1049l", "\x1b[H\x1b[2J", false));
         // from an older server, or to a terminal without terminfo: the usual ones
@@ -940,6 +985,9 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 // The input thread is blocked in a terminal read; exit without joining it.
                 std::process::exit(code);
             }
+            Ok((S_SCREEN, p)) if g.control == 0 => {
+                if let Some(s) = Screen::from_screen(&p) { screen = s; }
+            }
             Ok((S_SUSPEND, _)) => {
                 paused.set(true);
                 leave_terminal(&mut raw, &screen, &mut out);
@@ -972,6 +1020,8 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 // give the reader a moment to leave its wait
                 thread::sleep(Duration::from_millis(150));
                 leave_terminal(&mut raw, &screen, &mut out);
+                // a console that turned VT processing off with leave_terminal would print them
+                if cfg!(unix) { screen.lock(&mut out); }
                 let cmd = String::from_utf8_lossy(&p).into_owned();
                 let _ = crate::server::procinfo::shell_command(&cmd).status();
                 raw = term::RawMode::enter().ok();

@@ -609,6 +609,7 @@ fn fit_style(mut st: Style, f: &super::features::Features) -> Style {
     if !f.has("overline") {
         st.attrs &= !crate::cells::OVERLINE;
     }
+    st.attrs = f.fit_attrs(st.attrs);
     st
 }
 
@@ -2265,9 +2266,11 @@ impl Server {
                 path_update = Some(path);
             }
         }
+        let default_terminal = self.opt_server("default-terminal");
         let ext_keys = self.opt_server("extended-keys");
         let c = self.clients.get_mut(&cid).unwrap();
-        let feats = c.features.clone();
+        let mut feats = c.features.clone();
+        feats.set_default_terminal(&default_terminal);
         let mut next = next;
         if !feats.has("mouse") {
             next.modes.mouse = 0;
