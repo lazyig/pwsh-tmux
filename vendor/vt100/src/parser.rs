@@ -11,6 +11,8 @@ pub struct Parser<CB: crate::Callbacks = ()> {
     dcs_handler: bool,
     dcs_ignore: bool,
     input_limit: usize,
+    /// ESC k starts a string; off, it is an unknown escape (see [`Parser::set_esc_k_strings`]).
+    esc_k_strings: bool,
     screen: crate::screen::WrappedScreen<CB>,
     /// See [`Parser::stamp`].
     stamp: u64,
@@ -73,10 +75,19 @@ impl<CB: crate::Callbacks> Parser<CB> {
         Self {
             parser: vte::Parser::new(),
             string: alloc::vec::Vec::new(), string_kind: None, string_overflow: false,
-            escape: false, csi_start: false, dcs_handler: false, dcs_ignore: false, input_limit: 1048575,
+            escape: false, csi_start: false, dcs_handler: false, dcs_ignore: false, input_limit: 1048575, esc_k_strings: true,
             screen: crate::screen::WrappedScreen { screen, callbacks },
             stamp: next_stamp(),
         }
+    }
+
+    /// Whether ESC k starts a string that renames the window (the default, as in tmux's
+    /// input.c). Off, ESC k is an escape sequence nothing handles, and the text after it is
+    /// printed: for ConPTY, which passes on only the ESC k introducer and turns the name
+    /// into ordinary text without the ST, so a string started by it would take the output
+    /// that follows (up to the next ESC) as a window name.
+    pub fn set_esc_k_strings(&mut self, on: bool) {
+        self.esc_k_strings = on;
     }
 
     /// A number this parser's state has had since it last changed, and no other parser's
@@ -163,7 +174,7 @@ impl<CB: crate::Callbacks> Parser<CB> {
             let mut after_escape = false;
             if self.escape {
                 self.escape = false;
-                if matches!(b, b']' | b'P' | b'_' | b'k' | b'X' | b'^') {
+                if matches!(b, b']' | b'P' | b'_' | b'X' | b'^') || b == b'k' && self.esc_k_strings {
                     // ESC cancels whatever vte was in the middle of
                     self.parser.advance(&mut self.screen, b"\x1b\\");
                     self.string_kind = Some(if b == b'^' { b'X' } else { b });
@@ -446,6 +457,20 @@ mod tests {
         let mut p = Parser::new_with_callbacks(NonZeroU16::new(4).unwrap(), NonZeroU16::new(10).unwrap(), 20, Log::default());
         for chunk in chunks { p.process(chunk); }
         alloc::format!("{:?}\n{:?}\n{:?}", p.screen(), p.screen().contents_formatted(), p.callbacks().0)
+    }
+
+    #[test]
+    fn esc_k_without_strings_prints_the_name() {
+        // ConPTY passes ESC k but not the ST: with ESC k strings off the name is text
+        // and nothing is renamed; the stray ESC \ is ignored
+        let mut p = Parser::new_with_callbacks(NonZeroU16::new(4).unwrap(), NonZeroU16::new(20).unwrap(), 0, Log::default());
+        p.set_esc_k_strings(false);
+        p.process(b"A\x1bkname2\x1b\\B\x1bkopen");
+        assert_eq!(p.screen().contents(), "Aname2Bopen");
+        assert!(p.callbacks().0.is_empty(), "{:?}", p.callbacks().0);
+        p.set_esc_k_strings(true);
+        p.process(b"\x1bkn\x1b\\C");
+        assert_eq!(p.screen().contents(), "Aname2BopenC");
     }
 
     #[test]

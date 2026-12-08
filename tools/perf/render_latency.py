@@ -8,7 +8,7 @@ Env: REPS (default 5), WORK (scratch directory, default a new temporary one; the
   as fast as it can), STEADY_SECS, FLOOD_SECS, KEYS_N.
 
 cat/seq: the pane runs `cat FILE` / `seq 1 2000000`, then prints ENDMARK and records the
-  time (date +%s%N, CLOCK_REALTIME) right after the marker's write returned. Latency is
+  time (time.time_ns(), CLOCK_REALTIME) right after the marker's write returned. Latency is
   the time the attached client's pty received the marker minus that timestamp. Also the
   total time, the server CPU (utime+stime) and the client's bytes.
 flood: the pane writes 'S<seq> T<ns>' lines as fast as it can for FLOOD_SECS: how stale
@@ -23,7 +23,7 @@ Implementations alternate order per repetition.
 """
 import ctypes, fcntl, json, os, pty, random, re, signal, struct, subprocess, sys, termios, threading, time
 
-import tempfile
+import tempfile, shlex
 HERE = os.environ.get('WORK') or tempfile.mkdtemp(prefix='render-latency-')
 REPS = int(os.environ.get('REPS', '5'))
 DATA = f'{HERE}/data'
@@ -35,6 +35,12 @@ READ_RATE = float(os.environ.get('READ_RATE', '0'))
 CLK = os.sysconf('SC_CLK_TCK')
 ESC = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\|\x1b[()*+][0-~]|\x1b[ -/]*[0-~]')
 KEYS = b'jkwyz'
+# writes ENDMARK and, right after that write returns, the time in nanoseconds since the
+# epoch to the file given (busybox date has no %N); the interpreter starts before the write,
+# so its start-up does not count
+def endmark_cmd(ts):
+    code = f"import os,time;os.write(1,b'END'b'MARK\\n');t=time.time_ns();open({ts!r},'w').write(str(t))"
+    return shlex.quote(sys.executable) + ' -c ' + shlex.quote(code)
 ENV = dict(os.environ, TERM='xterm-256color', SHELL='/bin/sh', LANG='C.UTF-8')
 for k in ('TMUX', 'PWSH_TMUX', 'PWSH_TMUX_PANE'):
     ENV.pop(k, None)
@@ -237,7 +243,7 @@ def t_bulk(impl, what, tag):
         time.sleep(0.3)
         mk = cl.watch(rb'ENDMARK')
         c0 = impl.cpu(); t0 = time.time_ns(); b0 = cl.total
-        impl.c('new-window', '-t', 's:', '-n', 'tp', f"{src}; printf 'END''MARK\\n'; date +%s%N > {ts}; exec cat")
+        impl.c('new-window', '-t', 's:', '-n', 'tp', f"{src}; {endmark_cmd(ts)}; exec cat")
         t1 = cl.wait_key(mk, b'ENDMARK', 300)
         # the server is still busy until the client has the last frame: let it settle
         time.sleep(0.3)

@@ -318,6 +318,19 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
   of its shell, as in 3.8 (on Windows it stays the last program found); `respawn-pane`
   and `respawn-window` keep the pane's shell, as 3.8 does, whatever `default-shell` is
   now. The choose-tree search never matches a dead pane by its command, on either.
+  Also on Windows, ConPTY reports the console title as OSC 0, so a program that sets it
+  (`cmd`'s `title`, `SetConsoleTitle`, `$Host.UI.RawUI.WindowTitle`) replaces the pane
+  title as any OSC 0 does, and after that the shell's path (`powershell.exe`) can come
+  back whenever ConPTY reports the title again; `allow-set-title off` keeps the title
+  that was set. The pane title cannot be told from a title the program sent itself.
+  ConPTY also does not pass `ESC k name ST` on: it sends the `ESC k` introducer alone
+  and the name as ordinary text, without the ST (`A ESC k name2 ESC \ B` arrives as
+  `A ESC k name2 B`), so a string started there would take the output that follows,
+  up to the next ESC, as a window name (`Aname2B`; with no later ESC the name never
+  ends). On Windows `ESC k` therefore starts no string: it is ignored, the name is
+  printed where the program wrote it, and `allow-rename` does not rename a window
+  from the pane's output, where tmux 3.8 renames it. `rename-window` and
+  `automatic-rename` are not affected.
   `automatic-rename` compares the expanded
   `automatic-rename-format` with the window's name and, when they differ, sets it
   through clean_name again (window_set_name), so a program named `a\b` gives a window
