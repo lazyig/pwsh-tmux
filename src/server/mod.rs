@@ -660,6 +660,10 @@ pub struct Pane {
     pub killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     pub size: (u16, u16),
     pub pid: Option<u32>,
+    /// When `pid` started (Windows), to tell its children from those of a process that
+    /// reused its PID.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub pid_time: Option<u64>,
     pub start_path: String,
     pub title: String,
     pub dead: Option<(Option<i32>, u64)>,
@@ -742,7 +746,39 @@ impl Pane {
         crate::copymode::Backing::frozen(self.parser.screen().clone())
     }
 
+    /// Ends the pane's shell and, on Windows, everything it started that is still
+    /// running (what the SIGHUP to the pane's process group does on Unix; conhost does
+    /// not end programs whose console it loses).
     pub fn kill(&mut self) {
+        let table = Pane::process_table();
+        self.kill_in(table.as_ref());
+    }
+
+    /// One process snapshot to end several panes with (Windows; None elsewhere).
+    pub fn process_table() -> Option<procinfo::ProcessTable> {
+        #[cfg(windows)]
+        {
+            Some(procinfo::win::snapshot())
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// [`Pane::kill`] with the snapshot taken by the caller, before anything of the panes
+    /// it covers is ended: the descendants are found first (by parent PID and creation
+    /// time, as PIDs are reused) and ended children first, then the shell.
+    pub fn kill_in(&mut self, table: Option<&procinfo::ProcessTable>) {
+        #[cfg(windows)]
+        if let (Some(table), Some(root)) = (table, self.pid) {
+            let own = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+            for victim in table.pane_victims(root, self.pid_time, std::process::id(), &own) {
+                procinfo::win::terminate(victim);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = table;
         if let Some(k) = self.killer.as_mut() {
             let _ = k.kill();
         }
@@ -822,6 +858,18 @@ impl Pane {
             return String::new();
         }
         self.current_dir()
+    }
+}
+
+/// A pane that is dropped without having been killed (a server that ends or unwinds,
+/// a test) must not leave its programs and its console host behind either. After a kill
+/// this finds nothing left to end.
+#[cfg(windows)]
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.output.close();
+        self.kill();
+        self.kill_host();
     }
 }
 
@@ -3823,9 +3871,10 @@ impl Server {
 
     fn shutdown(&mut self) {
         let ids: Vec<PaneId> = self.panes.keys().copied().collect();
+        let table = Pane::process_table();
         for id in ids {
             if let Some(p) = self.panes.get_mut(&id) {
-                p.kill();
+                p.kill_in(table.as_ref());
                 p.kill_host();
             }
         }
@@ -4016,6 +4065,10 @@ impl Server {
                 killer,
                 size: (cols, rows),
                 pid,
+                #[cfg(windows)]
+                pid_time: pid.and_then(procinfo::win::created),
+                #[cfg(not(windows))]
+                pid_time: None,
                 start_path: dir.clone(),
                 title,
                 dead: None,

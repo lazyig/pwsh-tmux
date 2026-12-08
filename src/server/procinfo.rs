@@ -399,7 +399,7 @@ pub fn pane_programs(panes: &[(Option<u32>, Option<i32>)]) -> Vec<(Option<String
         if panes.iter().all(|(pid, _)| pid.is_none()) {
             return vec![(None, None); panes.len()];
         }
-        let table = win::ProcessTable::snapshot();
+        let table = win::snapshot();
         // the working directory comes from the shell's OSC 7 reports instead
         panes.iter().map(|&(pid, _)| (pid.and_then(|p| table.deepest_descendant(p)).map(|n| program_name(&n)), None)).collect()
     }
@@ -580,6 +580,190 @@ mod darwin {
     }
 }
 
+/// A process snapshot indexed by parent. Parent PIDs outlive their processes and may
+/// name a process that reused the PID, so a process only counts as a child of P when it
+/// was not created before P (creation times come from `created`, read lazily; a time
+/// that cannot be read never rules a child out). Platform independent so it can be
+/// tested everywhere; the Windows code supplies the list and the times.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct ProcessTable {
+    names: std::collections::HashMap<u32, String>,
+    /// Children of each pid in snapshot order (a process naming itself as its parent is
+    /// left out).
+    children: std::collections::HashMap<u32, Vec<u32>>,
+    created: Box<dyn Fn(u32) -> Option<u64>>,
+    times: std::cell::RefCell<std::collections::HashMap<u32, Option<u64>>>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ProcessTable {
+    /// `procs` is (pid, parent pid, executable name).
+    pub fn from_list(procs: Vec<(u32, u32, String)>, created: Box<dyn Fn(u32) -> Option<u64>>) -> ProcessTable {
+        let mut names = std::collections::HashMap::with_capacity(procs.len());
+        let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+        for (pid, parent, name) in procs {
+            if pid != parent {
+                children.entry(parent).or_default().push(pid);
+            }
+            // a pid listed twice keeps its first name, as a linear search would
+            names.entry(pid).or_insert(name);
+        }
+        ProcessTable { names, children, created, times: Default::default() }
+    }
+
+    fn time(&self, pid: u32) -> Option<u64> {
+        *self.times.borrow_mut().entry(pid).or_insert_with(|| (self.created)(pid))
+    }
+
+    /// Descendants of `root` as (pid, depth), parents before their children, skipping
+    /// (with their subtrees) those `skip(pid, name)` names. `root_time` is the root's
+    /// creation time when known (a root that has exited is not in the snapshot); a live
+    /// root whose time differs from it is another process on a reused PID and has no
+    /// descendants here. Without any time for the root, an exited root has none either.
+    pub fn descendants(&self, root: u32, root_time: Option<u64>, skip: &dyn Fn(u32, &str) -> bool) -> Vec<(u32, usize)> {
+        let live = self.names.contains_key(&root);
+        let now = if live { self.time(root) } else { None };
+        let start = match (root_time, now) {
+            (Some(r), Some(n)) if r != n => return Vec::new(),
+            (r, n) => n.or(r),
+        };
+        if !live && start.is_none() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![(root, 0usize, start)];
+        // A snapshot can contain cycles through reused PIDs even though a live process
+        // tree cannot: visit each PID once.
+        let mut visited = std::collections::HashSet::from([root]);
+        while let Some((pid, depth, ptime)) = stack.pop() {
+            for &child in self.children.get(&pid).map(Vec::as_slice).unwrap_or_default() {
+                let name = self.names.get(&child).map(String::as_str).unwrap_or_default();
+                if skip(child, name) {
+                    continue;
+                }
+                let ctime = self.time(child);
+                if matches!((ctime, ptime), (Some(c), Some(p)) if c < p) {
+                    continue; // older than its "parent": that PID was reused
+                }
+                if !visited.insert(child) {
+                    continue;
+                }
+                out.push((child, depth + 1));
+                stack.push((child, depth + 1, ctime.or(ptime)));
+            }
+        }
+        out
+    }
+
+    /// Executable name of the deepest descendant of `root` (the latest found among
+    /// equally deep ones), ignoring console hosts; `root` itself when it has none.
+    pub fn deepest_descendant(&self, root: u32) -> Option<String> {
+        let mut best = (0usize, root);
+        let hosts = |_: u32, n: &str| n.eq_ignore_ascii_case("conhost.exe") || n.eq_ignore_ascii_case("openconsole.exe");
+        for (pid, depth) in self.descendants(root, None, &hosts) {
+            if depth >= best.0 {
+                best = (depth, pid);
+            }
+        }
+        self.names.get(&best.1).cloned()
+    }
+
+    /// The processes to end with a pane whose shell is `root` (created at `root_time`),
+    /// children before their parents: its descendants, except this server and anything
+    /// running the server's own image (`own_image`, a pwsh-tmux client or a server
+    /// started from the pane, which is not the pane's to end).
+    pub fn pane_victims(&self, root: u32, root_time: Option<u64>, me: u32, own_image: &str) -> Vec<u32> {
+        let skip = |pid: u32, name: &str| pid == me || (!own_image.is_empty() && name.eq_ignore_ascii_case(own_image));
+        let mut v: Vec<u32> = self.descendants(root, root_time, &skip).into_iter().map(|d| d.0).collect();
+        v.reverse();
+        v
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::ProcessTable;
+    use std::collections::HashMap;
+
+    fn table(procs: &[(u32, u32, &str)], times: &[(u32, u64)]) -> ProcessTable {
+        let times: HashMap<u32, u64> = times.iter().copied().collect();
+        ProcessTable::from_list(procs.iter().map(|&(a, b, n)| (a, b, n.to_string())).collect(), Box::new(move |p| times.get(&p).copied()))
+    }
+
+    #[test]
+    fn reused_parent_ids_cannot_cycle_descendant_traversal() {
+        let t = table(&[(1, 3, "shell.exe"), (2, 1, "child.exe"), (3, 2, "leaf.exe")], &[]);
+        assert_eq!(t.deepest_descendant(1).as_deref(), Some("leaf.exe"));
+    }
+
+    #[test]
+    fn cycles_with_times_are_cut_where_a_child_is_older() {
+        // 1 -> 2 -> 3 -> 1: pid 1 was reused (newest), so 3 (older) is not its child
+        let t = table(&[(1, 3, "a"), (2, 1, "b"), (3, 2, "c")], &[(1, 300), (2, 310), (3, 320)]);
+        assert_eq!(t.descendants(1, None, &|_, _| false), vec![(2, 1), (3, 2)]);
+        let t = table(&[(1, 3, "a"), (2, 1, "b"), (3, 2, "c")], &[(1, 330), (2, 310), (3, 320)]);
+        assert!(t.descendants(1, None, &|_, _| false).is_empty());
+    }
+
+    #[test]
+    fn ignores_console_hosts_and_keeps_leaf_commands() {
+        let t = table(&[(1, 1, "shell.exe"), (2, 1, "conhost.exe"), (3, 1, "child.exe"), (4, 3, "tool.exe")], &[]);
+        assert_eq!(t.deepest_descendant(1).as_deref(), Some("tool.exe"));
+        assert_eq!(t.deepest_descendant(99), None);
+    }
+
+    #[test]
+    fn one_table_answers_many_panes() {
+        let t = table(
+            &[(10, 1, "pwsh.exe"), (11, 10, "OpenConsole.exe"), (12, 10, "vim.exe"), (20, 1, "pwsh.exe"), (21, 20, "node.exe"), (22, 21, "esbuild.exe"), (23, 20, "git.exe"), (30, 1, "pwsh.exe")],
+            &[],
+        );
+        assert_eq!(t.deepest_descendant(10).as_deref(), Some("vim.exe"));
+        assert_eq!(t.deepest_descendant(20).as_deref(), Some("esbuild.exe"));
+        assert_eq!(t.deepest_descendant(30).as_deref(), Some("pwsh.exe"));
+    }
+
+    #[test]
+    fn an_orphan_of_a_reused_parent_pid_is_not_a_descendant() {
+        // ping (started 100) was a child of pid 50, which died; pid 50 is now a powershell
+        // started at 500, and the pane's own shell is 7 (started 90) with child 8 (95)
+        let t = table(&[(7, 1, "pwsh.exe"), (8, 7, "ping.exe"), (50, 1, "pwsh.exe"), (51, 50, "ping.exe")], &[(7, 90), (8, 95), (50, 500), (51, 100)]);
+        assert_eq!(t.deepest_descendant(50).as_deref(), Some("pwsh.exe"));
+        assert_eq!(t.deepest_descendant(7).as_deref(), Some("ping.exe"));
+    }
+
+    #[test]
+    fn deep_chains_and_missing_times() {
+        let procs: Vec<(u32, u32, String)> = (1..=200u32).map(|i| (i, i.saturating_sub(1).max(1), format!("p{i}.exe"))).collect();
+        let t = ProcessTable::from_list(procs, Box::new(|p| (p % 2 == 0).then_some(p as u64))); // odd pids: no time
+        assert_eq!(t.deepest_descendant(1).as_deref(), Some("p200.exe"));
+        assert_eq!(t.descendants(1, None, &|_, _| false).len(), 199);
+    }
+
+    #[test]
+    fn victims_are_the_panes_descendants_children_first() {
+        let t = table(&[(1, 0, "server.exe"), (7, 1, "pwsh.exe"), (8, 7, "ping.exe"), (9, 8, "x.exe"), (10, 7, "pwsh-tmux.exe"), (11, 10, "y.exe"), (12, 1, "other.exe")], &[]);
+        assert_eq!(t.pane_victims(7, None, 1, "pwsh-tmux.exe"), vec![9, 8]);
+        // the server itself is never a victim, nor what hangs below it
+        assert_eq!(t.pane_victims(7, None, 8, "pwsh-tmux.exe"), Vec::<u32>::new());
+        assert_eq!(t.pane_victims(7, None, 8, ""), vec![11, 10]);
+    }
+
+    #[test]
+    fn an_exited_shell_keeps_its_orphans_only_with_its_time_and_not_on_a_reused_pid() {
+        let procs = &[(8, 7, "ping.exe"), (20, 7, "old.exe")];
+        // shell 7 is gone: the recorded time identifies its children
+        let t = table(procs, &[(8, 95), (20, 10)]);
+        assert_eq!(t.pane_victims(7, Some(90), 1, ""), vec![8]);
+        assert!(t.pane_victims(7, None, 1, "").is_empty());
+        // pid 7 now lives again with another start time: not ours
+        let t = table(&[(7, 1, "pwsh.exe"), (8, 7, "ping.exe")], &[(7, 500), (8, 95)]);
+        assert!(t.pane_victims(7, Some(90), 1, "").is_empty());
+        // the same process: its tree
+        assert_eq!(t.pane_victims(7, Some(500), 1, ""), Vec::<u32>::new());
+    }
+}
+
 #[cfg(windows)]
 pub mod win {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -702,98 +886,28 @@ pub mod win {
         }
     }
 
-    /// One process snapshot, indexed by parent, for looking up many panes at once.
-    pub struct ProcessTable {
-        names: std::collections::HashMap<u32, String>,
-        /// Children of each pid in snapshot order (a process naming itself as its
-        /// parent is left out).
-        children: std::collections::HashMap<u32, Vec<u32>>,
-    }
-
-    impl ProcessTable {
-        pub fn snapshot() -> ProcessTable {
-            ProcessTable::from_list(processes())
-        }
-
-        pub fn from_list(procs: Vec<(u32, u32, String)>) -> ProcessTable {
-            let mut names = std::collections::HashMap::with_capacity(procs.len());
-            let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
-            for (pid, parent, name) in procs {
-                if pid != parent {
-                    children.entry(parent).or_default().push(pid);
-                }
-                // a pid listed twice keeps its first name, as a linear search would
-                names.entry(pid).or_insert(name);
+    /// Creation time (FILETIME ticks) of a process, None when it cannot be opened
+    /// (exited, or a protected process).
+    pub fn created(pid: u32) -> Option<u64> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
             }
-            ProcessTable { names, children }
-        }
-
-        /// Executable name of the deepest descendant of `root` (the latest found among
-        /// equally deep ones), ignoring console hosts; `root` itself when it has none.
-        pub fn deepest_descendant(&self, root: u32) -> Option<String> {
-            let mut best = (0usize, root);
-            let mut stack = vec![(root, 0usize)];
-            // Parent IDs outlive their processes and may refer to a reused PID.
-            // A snapshot can therefore contain cycles, even though a live process
-            // tree cannot. Visit each PID once to bound both memory and traversal.
-            let mut visited = std::collections::HashSet::from([root]);
-            while let Some((pid, depth)) = stack.pop() {
-                for &child in self.children.get(&pid).map(Vec::as_slice).unwrap_or_default() {
-                    let name = self.names.get(&child).map(String::as_str).unwrap_or_default();
-                    if name.eq_ignore_ascii_case("conhost.exe") || name.eq_ignore_ascii_case("openconsole.exe") {
-                        continue;
-                    }
-                    if !visited.insert(child) {
-                        continue;
-                    }
-                    if depth + 1 >= best.0 {
-                        best = (depth + 1, child);
-                    }
-                    stack.push((child, depth + 1));
-                }
-            }
-            self.names.get(&best.1).cloned()
+            let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut c, mut x, mut k, mut u) = (zero, zero, zero, zero);
+            let ok = GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u);
+            CloseHandle(h);
+            (ok != 0).then(|| ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64)
         }
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::ProcessTable;
-
-        fn deepest(procs: Vec<(u32, u32, String)>, root: u32) -> Option<String> {
-            ProcessTable::from_list(procs).deepest_descendant(root)
-        }
-
-        #[test]
-        fn reused_parent_ids_cannot_cycle_descendant_traversal() {
-            let procs = vec![(1, 3, "shell.exe".into()), (2, 1, "child.exe".into()), (3, 2, "leaf.exe".into())];
-            assert_eq!(deepest(procs, 1).as_deref(), Some("leaf.exe"));
-        }
-
-        #[test]
-        fn ignores_console_hosts_and_keeps_leaf_commands() {
-            let procs = vec![(1, 1, "shell.exe".into()), (2, 1, "conhost.exe".into()), (3, 1, "child.exe".into()), (4, 3, "tool.exe".into())];
-            assert_eq!(deepest(procs.clone(), 1).as_deref(), Some("tool.exe"));
-            assert_eq!(deepest(procs, 99), None);
-        }
-
-        #[test]
-        fn one_table_answers_many_panes() {
-            let procs = vec![
-                (10, 1, "pwsh.exe".into()),
-                (11, 10, "OpenConsole.exe".into()),
-                (12, 10, "vim.exe".into()),
-                (20, 1, "pwsh.exe".into()),
-                (21, 20, "node.exe".into()),
-                (22, 21, "esbuild.exe".into()),
-                (23, 20, "git.exe".into()),
-                (30, 1, "pwsh.exe".into()),
-            ];
-            let t = ProcessTable::from_list(procs);
-            assert_eq!(t.deepest_descendant(10).as_deref(), Some("vim.exe"));
-            assert_eq!(t.deepest_descendant(20).as_deref(), Some("esbuild.exe"));
-            assert_eq!(t.deepest_descendant(30).as_deref(), Some("pwsh.exe"));
-        }
+    /// One snapshot of every process; creation times are read only for the processes a
+    /// lookup visits.
+    pub fn snapshot() -> super::ProcessTable {
+        super::ProcessTable::from_list(processes(), Box::new(created))
     }
 }
 

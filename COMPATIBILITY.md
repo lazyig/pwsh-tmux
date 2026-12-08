@@ -652,6 +652,16 @@ These do not match tmux 3.8 yet:
   late, and a new pane's window name is first checked once that lookup has found its
   program. Window names are otherwise checked as tmux does: when the active pane changes
   (output, a mode, another active pane), at most every 500 ms.
+- **Ending a pane's programs on Windows.** tmux closes the pane's pty and the process
+  group gets SIGHUP, which ends what the pane started. ConPTY does not end programs
+  whose console is lost, so killing a pane (kill-pane, kill-window, kill-session,
+  kill-server, `respawn-pane -k`, the server exiting) takes a process snapshot first and
+  ends the shell's descendants (children before parents), then the shell and its console
+  host. A process counts as a child only if it was not created before its parent (PIDs
+  are reused); the same rule applies to `pane_current_command`. Programs that left the
+  tree (their parent ended earlier and its PID was reused) are not found, and a
+  pwsh-tmux process started from the pane is left running. A server that is killed
+  from outside cannot clean up.
 
 ## Earlier baseline: tmux 3.6a
 
