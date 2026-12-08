@@ -52,12 +52,11 @@ static HOME_DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// atexit handler. Only names the tests make, and only those an hour old, so a run going
 /// on at the same time keeps its files.
 fn sweep_stale_test_files() {
-    const PREFIXES: [&str; 5] = ["pwsh-tmux-test-home-", "pwsh-tmux-ext-ai-", "pwsh-tmux-ext-agents-", "pt-spawncwd-", "t-wide-last-column-"];
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
     let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if !PREFIXES.iter().any(|p| name.starts_with(p)) {
+        if !is_test_temp_name(&name) {
             continue;
         }
         let Ok(meta) = e.metadata() else { continue };
@@ -65,6 +64,29 @@ fn sweep_stale_test_files() {
             let _ = if meta.is_dir() { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) };
         }
     }
+}
+
+/// Whether a name in the temporary directory is one the tests make: a `pwsh-tmux-` name
+/// of theirs (not the server's runtime directory `pwsh-tmux-UID`, which a test must never
+/// remove), a
+/// `pt-NAME-PID` or `p1fix-NAME-PID` file (with an extension), or one named after a
+/// [`Ctx`] socket, `t-NAME-PID-SEQ` with a suffix (`-conf`, `.conf`, ` config directory`).
+#[allow(dead_code)]
+pub fn is_test_temp_name(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    const OURS: [&str; 8] = ["pwsh-tmux-test-home-", "pwsh-tmux-ext-", "pwsh-tmux-it-started-", "pwsh-tmux-slow-", "pwsh-tmux-ctlthrottle-",
+        "pwsh-tmux-ctlpause-", "pwsh-tmux-out-", "pwsh-tmux-render-check-"];
+    if OURS.iter().any(|p| name.starts_with(p)) {
+        return true;
+    }
+    let base = name.split(['.', ' ']).next().unwrap_or_default();
+    if let Some(rest) = base.strip_prefix("pt-").or_else(|| base.strip_prefix("p1fix-")) {
+        return rest.rsplit_once('-').is_some_and(|(word, pid)| !word.is_empty() && digits(pid));
+    }
+    // t-NAME-PID-SEQ, then nothing or -SUFFIX
+    let Some(rest) = base.strip_prefix("t-") else { return false };
+    let parts: Vec<&str> = rest.split('-').collect();
+    (1..parts.len().saturating_sub(1)).any(|i| digits(parts[i]) && digits(parts[i + 1]))
 }
 
 /// The environment every launch of the binary gets: the empty home, no XDG config or

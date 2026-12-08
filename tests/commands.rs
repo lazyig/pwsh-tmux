@@ -1795,6 +1795,17 @@ fn bind_key_splits_separate_arguments_like_cmd_parse_from_arguments() {
 }
 
 #[test]
+fn stale_test_files_are_told_from_other_files() {
+    for name in ["pwsh-tmux-test-home-123", "pwsh-tmux-ext-ai-start-77", "pt-spawncwd-4184", "pt-buf-9.txt", "p1fix-env-12",
+        "t-cfgwait-123-4-cwd", "t-spawncwd-55-0-d", "t-wq-9-12-conf", "t-wide-last-column-1-2.bin", "t-k-1-2", "t-x-1-2 config directory"] {
+        assert!(is_test_temp_name(name), "{name}");
+    }
+    for name in ["t-notes.txt", "t-1", "tmp123", "pt-", "pt-report.pdf", "pt-x-abc", "p1fix-", "~DF1234.TMP", "rust_mozprofile", "t-a-b-c", "pwsh-tmux-1000", "pwsh-tmux-S-1-5-21-1"] {
+        assert!(!is_test_temp_name(name), "{name}");
+    }
+}
+
+#[test]
 fn set_hook_is_set_option_and_show_hooks_scopes() {
     let ctx = Ctx::new("p1fix-hooks");
     ctx.ok(&["new-session", "-d", "-s", "m", "sleep 100"]);
