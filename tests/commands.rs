@@ -4193,6 +4193,11 @@ fn option_targets_and_break_pane_names() {
     // tmux; on Windows Start-Sleep runs in the shell itself)
     if cfg!(unix) {
         wait_for("sleep runs", || ctx.fmt("s:0.1", "#{pane_current_command}") == "sleep");
+    } else {
+        // nothing to wait for there, and the name check that follows the break (the shell
+        // is what runs, so it renames the window "powershell") is not what this checks:
+        // the name break-pane gave it (cmd-break-pane.c:170)
+        ctx.ok(&["set", "-g", "automatic-rename", "off"]);
     }
     ctx.ok(&["break-pane", "-d", "-s", "s:0.1", "-t", "s:"]);
     let name = ctx.ok(&["list-windows", "-t", "s", "-F", "#{window_name}"]);
