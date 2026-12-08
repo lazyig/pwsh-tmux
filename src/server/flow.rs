@@ -217,7 +217,12 @@ impl Flow {
             } else {
                 idle = None;
             }
-            if now.duration_since(progress) >= t.stall || now.duration_since(start) >= t.cap {
+            // (the stall is for a main loop that does not handle what was read. Bytes in the
+            // kernel with nothing in flight are for a reader that has not had the cpu to take
+            // them: on a loaded machine that took longer than the stall, and the exit passed
+            // the output of a program that had printed and gone. Only the cap ends that wait.)
+            let reader_starved = s.in_flight == 0 && pending();
+            if (now.duration_since(progress) >= t.stall && !reader_starved) || now.duration_since(start) >= t.cap {
                 return;
             }
             // woken by the reader and the main loop; the kernel's bytes are polled
@@ -809,6 +814,27 @@ mod tests {
         drop(out);
         let settled = waiter.join().unwrap();
         assert!(settled >= gone && settled - gone < Duration::from_secs(2));
+    }
+
+    /// A reader that has not had the cpu to take what the terminal holds is no stalled
+    /// main loop: only the cap ends the wait (ai-run -w lost the output of `echo kept` to
+    /// the stall on a loaded machine).
+    #[cfg(unix)]
+    #[test]
+    fn settle_waits_past_the_stall_for_bytes_the_reader_has_not_taken() {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        // SAFETY: two descriptors
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: just opened, owned here
+        let (r, mut w) = unsafe { (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) };
+        let pending = Pending { fd: Some(Arc::new(r)) };
+        let (_out, flow) = Output::new();
+        w.write_all(b"kept").unwrap();
+        let start = Instant::now();
+        flow.settle_with(|| pending.any(), Timing { quiet: Duration::from_millis(2), stall: Duration::from_millis(100), cap: Duration::from_millis(600) });
+        assert!(start.elapsed() >= Duration::from_millis(550), "gave up after {:?}", start.elapsed());
     }
 
     #[test]
