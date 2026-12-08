@@ -418,6 +418,20 @@ impl Screen {
     }
 }
 
+/// tty_stop_tty: the terminal's modes come back and the screen is left as it was. tmux
+/// restores the termios first (tty.c:479), which does not change what the sequences
+/// do. A Windows console turns VT processing off with its old mode, so there the
+/// sequences go first; written after it, conhost would print them as text.
+fn leave_terminal(raw: &mut Option<term::RawMode>, screen: &Screen, out: &mut impl Write) {
+    if cfg!(windows) {
+        screen.stop(out);
+        drop(raw.take());
+    } else {
+        drop(raw.take());
+        screen.stop(out);
+    }
+}
+
 /// control_wait_exit: waits for an empty line or the end of the input. `ends` hears of
 /// them from the thread that reads the input; without one the input is read here. An
 /// empty line read before this was called went to the server, as tmux's server reads
@@ -762,8 +776,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 if raw.is_some() {
                     if code != 0 {
                         // attach failed after we went raw
-                        drop(raw.take());
-                        screen.stop(&mut out);
+                        leave_terminal(&mut raw, &screen, &mut out);
                         eprintln!("{text}");
                         return 1;
                     }
@@ -904,8 +917,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
             }
             Ok((S_EXEC, p)) => {
                 // detach-client -E: the shell command replaces the client
-                drop(raw.take());
-                screen.stop(&mut out);
+                leave_terminal(&mut raw, &screen, &mut out);
                 let p = String::from_utf8_lossy(&p).into_owned();
                 let (cmd, shell) = p.split_once('\0').unwrap_or((p.as_str(), ""));
                 let shell = if shell.is_empty() { crate::server::procinfo::default_shell() } else { shell.to_string() };
@@ -922,8 +934,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 std::process::exit(c.status().ok().and_then(|s| s.code()).unwrap_or(1));
             }
             Ok((S_EXIT, p)) => {
-                drop(raw.take());
-                screen.stop(&mut out);
+                leave_terminal(&mut raw, &screen, &mut out);
                 let (msg, code) = split_exit(&p);
                 println!("{}", String::from_utf8_lossy(msg));
                 // The input thread is blocked in a terminal read; exit without joining it.
@@ -931,8 +942,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
             }
             Ok((S_SUSPEND, _)) => {
                 paused.set(true);
-                drop(raw.take());
-                screen.stop(&mut out);
+                leave_terminal(&mut raw, &screen, &mut out);
                 #[cfg(unix)]
                 unsafe {
                     hangup.set_suspended(true);
@@ -961,8 +971,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 }
                 // give the reader a moment to leave its wait
                 thread::sleep(Duration::from_millis(150));
-                drop(raw.take());
-                screen.stop(&mut out);
+                leave_terminal(&mut raw, &screen, &mut out);
                 let cmd = String::from_utf8_lossy(&p).into_owned();
                 let _ = crate::server::procinfo::shell_command(&cmd).status();
                 raw = term::RawMode::enter().ok();
@@ -984,8 +993,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 // an extension command). Should this not get done, the signal's alarm
                 // ends the client with the same status.
                 if attached {
-                    drop(raw.take());
-                    screen.stop(&mut out);
+                    leave_terminal(&mut raw, &screen, &mut out);
                     match hangup.ending() {
                         Some(term::Ending::LostTty) => { let _ = writeln!(out, "[lost tty]"); }
                         Some(term::Ending::Terminated) => { let _ = writeln!(out, "[terminated]"); }
@@ -1010,10 +1018,8 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
             }
             Err(_) => {
                 // CLIENT_EXIT_LOST_SERVER: the connection ended with no exit message
-                let was_attached = raw.is_some();
-                drop(raw.take());
-                if was_attached {
-                    screen.stop(&mut out);
+                if raw.is_some() {
+                    leave_terminal(&mut raw, &screen, &mut out);
                     println!("[server exited unexpectedly]");
                 } else if g.control > 0 {
                     // what the server sent before it went
