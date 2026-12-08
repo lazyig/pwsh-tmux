@@ -689,6 +689,9 @@ pub struct Pane {
     /// The conhost.exe hosting this pane's pseudoconsole (Windows).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub host_pid: Option<u32>,
+    /// When that conhost.exe was created, so a PID it left behind is not ended later.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub host_time: Option<u64>,
     pub track: PaneTrack,
     /// Floating pane flags (float::OVER_ZOOM and friends; tmux PANE_FLOATOVERZOOM...).
     pub fflags: u8,
@@ -746,9 +749,11 @@ impl Pane {
         crate::copymode::Backing::frozen(self.parser.screen().clone())
     }
 
-    /// Ends the pane's shell and, on Windows, everything it started that is still
-    /// running (what the SIGHUP to the pane's process group does on Unix; conhost does
-    /// not end programs whose console it loses).
+    /// Ends the pane's shell and, on Windows, what it started that is still attached to
+    /// the pane's console (what the SIGHUP to the pane's process group does on Unix;
+    /// conhost does not end programs whose console it loses). Programs with a console or
+    /// a window of their own, and GUI programs, are left, as setsid and nohup ones are.
+    /// For explicit kills; a shell that exited by itself ends nothing ([`Pane::kill_shell`]).
     pub fn kill(&mut self) {
         let table = Pane::process_table();
         self.kill_in(table.as_ref());
@@ -766,6 +771,14 @@ impl Pane {
         }
     }
 
+    /// Ends the pane's shell only: what a pane whose shell exited by itself needs (bash
+    /// does not HUP its jobs then either), and what a dropped pane gets.
+    pub fn kill_shell(&mut self) {
+        if let Some(k) = self.killer.as_mut() {
+            let _ = k.kill();
+        }
+    }
+
     /// [`Pane::kill`] with the snapshot taken by the caller, before anything of the panes
     /// it covers is ended: the descendants are found first (by parent PID and creation
     /// time, as PIDs are reused) and ended children first, then the shell.
@@ -773,23 +786,22 @@ impl Pane {
         #[cfg(windows)]
         if let (Some(table), Some(root)) = (table, self.pid) {
             let own = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
-            for victim in table.pane_victims(root, self.pid_time, std::process::id(), &own) {
+            for victim in table.pane_victims(root, self.pid_time, std::process::id(), &own, &procinfo::win::is_gui) {
                 procinfo::win::terminate(victim);
             }
         }
         #[cfg(not(windows))]
         let _ = table;
-        if let Some(k) = self.killer.as_mut() {
-            let _ = k.kill();
-        }
+        self.kill_shell();
     }
 
     /// Ends the pseudoconsole host too: older conhost builds (Windows 10, Server 2022)
-    /// can block ClosePseudoConsole or spin when their client goes away.
+    /// can block ClosePseudoConsole or spin when their client goes away. Only the process
+    /// created when the pane was: a dead pane can outlive its host, and the PID be reused.
     pub fn kill_host(&mut self) {
         #[cfg(windows)]
-        if let Some(pid) = self.host_pid.take() {
-            procinfo::win::terminate(pid);
+        if let (Some(pid), Some(time)) = (self.host_pid.take(), self.host_time) {
+            procinfo::win::terminate_created(pid, time);
         }
     }
 
@@ -862,13 +874,14 @@ impl Pane {
 }
 
 /// A pane that is dropped without having been killed (a server that ends or unwinds,
-/// a test) must not leave its programs and its console host behind either. After a kill
-/// this finds nothing left to end.
+/// a test) must not leave its shell and its console host behind. Its programs are not
+/// ended here: a shell that exited by itself ends nothing, and explicit kills end them
+/// before the pane is dropped.
 #[cfg(windows)]
 impl Drop for Pane {
     fn drop(&mut self) {
         self.output.close();
-        self.kill();
+        self.kill_shell();
         self.kill_host();
     }
 }
@@ -3281,7 +3294,7 @@ impl Server {
                     c.overlay = None;
                     c.dirty = true;
                 }
-                self.destroy_pane(id);
+                self.destroy_pane_as(id, false);
             }
             return;
         }
@@ -3319,7 +3332,7 @@ impl Server {
         if let Some(wid) = self.window_of(id).filter(|w| self.windows.get(w).is_some_and(|w| w.panes() == [id])) {
             self.fire_window("window-layout-changed", wid);
         }
-        self.kill_pane(id);
+        self.kill_pane_as(id, false);
     }
 
     fn job_done(&mut self, id: u32, status: i32, output: String) {
@@ -3970,6 +3983,10 @@ impl Server {
         let host_pid = procinfo::win::children_named(std::process::id(), "conhost.exe").into_iter().find(|p| !hosts_before.contains(p));
         #[cfg(not(windows))]
         let host_pid = None;
+        #[cfg(windows)]
+        let host_time = host_pid.and_then(procinfo::win::created);
+        #[cfg(not(windows))]
+        let host_time = None;
         // spawn_pane: with no command, the shell as a login shell (argv0 "-" and its
         // name; Unix only, and not PowerShell, which is given -NoLogo)
         #[cfg(unix)]
@@ -4085,6 +4102,7 @@ impl Server {
                 current_path: std::cell::RefCell::new(if cfg!(unix) { std::fs::canonicalize(&dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or(dir) } else { dir }),
                 cwd_seq: 0,
                 host_pid,
+                host_time,
                 track: PaneTrack { argv: start_argv, shell: shell.clone(), ..Default::default() },
                 fflags: self.panes.get(&id).map_or(0, |p| p.fflags),
             },
@@ -4124,11 +4142,21 @@ impl Server {
 
     /// Removes a pane's process and state without touching layouts.
     pub fn destroy_pane(&mut self, id: PaneId) {
+        self.destroy_pane_as(id, true);
+    }
+
+    /// [`Server::destroy_pane`]; `programs` false for a pane whose shell exited by
+    /// itself, which ends none of its programs (Pane::kill_shell).
+    pub fn destroy_pane_as(&mut self, id: PaneId, programs: bool) {
         // new-pane -W waiting for a pane that never exited: 128 + SIGHUP
         let status = self.panes.get(&id).and_then(|p| p.dead).map(|d| d.0.unwrap_or(129));
         self.finish_pane_waits(id, status);
         if let Some(mut p) = self.panes.remove(&id) {
-            p.kill();
+            if programs {
+                p.kill();
+            } else {
+                p.kill_shell();
+            }
             release(p);
         }
         self.echo.forget(id);
@@ -4143,6 +4171,11 @@ impl Server {
 
     /// Kills a pane and removes it from its window (closing the window/session if empty).
     pub fn kill_pane(&mut self, id: PaneId) {
+        self.kill_pane_as(id, true);
+    }
+
+    /// [`Server::kill_pane`]; `programs` false when the shell exited by itself.
+    fn kill_pane_as(&mut self, id: PaneId, programs: bool) {
         let wid = self.window_of(id);
         // server_kill_pane: window_push_zoom unzooms (with its events) before closing the
         // pane's cell, and window_pop_zoom zooms again a window the pane floated above
@@ -4154,7 +4187,7 @@ impl Server {
             }
             self.unzoom_window(wid);
         }
-        self.destroy_pane(id);
+        self.destroy_pane_as(id, programs);
         let Some(wid) = wid else { return };
         if !self.windows.contains_key(&wid) {
             return;

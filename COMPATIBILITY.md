@@ -653,15 +653,26 @@ These do not match tmux 3.8 yet:
   program. Window names are otherwise checked as tmux does: when the active pane changes
   (output, a mode, another active pane), at most every 500 ms.
 - **Ending a pane's programs on Windows.** tmux closes the pane's pty and the process
-  group gets SIGHUP, which ends what the pane started. ConPTY does not end programs
-  whose console is lost, so killing a pane (kill-pane, kill-window, kill-session,
-  kill-server, `respawn-pane -k`, the server exiting) takes a process snapshot first and
-  ends the shell's descendants (children before parents), then the shell and its console
-  host. A process counts as a child only if it was not created before its parent (PIDs
-  are reused); the same rule applies to `pane_current_command`. Programs that left the
-  tree (their parent ended earlier and its PID was reused) are not found, and a
-  pwsh-tmux process started from the pane is left running. A server that is killed
-  from outside cannot clean up.
+  group gets SIGHUP, which ends what the pane started and left attached; programs that
+  detached (setsid, nohup) survive, and a shell that exits by itself does not HUP its
+  jobs. ConPTY ends nothing when its console goes away, so pwsh-tmux ends programs only
+  for explicit kills: kill-pane, kill-window, kill-session, kill-server,
+  `respawn-pane -k` and the server exiting while panes still run. It takes a process
+  snapshot first and ends the shell's descendants that are attached to the pane's
+  console (children before parents), then the shell and its console host (only the
+  process it created: its creation time is checked). Left running, with their
+  subtrees, like setsid/nohup programs: a program with a console of its own (it has a
+  conhost.exe or OpenConsole.exe child created after it: `Start-Process ping`,
+  `-WindowStyle Hidden`, `cmd /c start`), and GUI programs (the Subsystem field of the
+  image's PE header is WINDOWS_GUI; an image that cannot be read counts as a console
+  program). `Start-Process -NoNewWindow` shares the pane's console and is ended. A
+  pane whose shell died (remain-on-exit) still ends the console-attached programs it
+  left when it is killed. Normal shell exit (`exit`, remain-on-exit off) ends nothing
+  beyond the console host. A process counts as a child only if it was not created before
+  its parent (PIDs are reused); the same rule applies to `pane_current_command`.
+  Programs that left the tree (their parent ended earlier and its PID was reused) are
+  not found, and a pwsh-tmux process started from the pane is left running. A server
+  that is killed from outside cannot clean up.
 
 ## Earlier baseline: tmux 3.6a
 

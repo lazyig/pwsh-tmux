@@ -668,22 +668,63 @@ impl ProcessTable {
         self.names.get(&best.1).cloned()
     }
 
-    /// The processes to end with a pane whose shell is `root` (created at `root_time`),
-    /// children before their parents: its descendants, except this server and anything
-    /// running the server's own image (`own_image`, a pwsh-tmux client or a server
-    /// started from the pane, which is not the pane's to end).
-    pub fn pane_victims(&self, root: u32, root_time: Option<u64>, me: u32, own_image: &str) -> Vec<u32> {
-        let skip = |pid: u32, name: &str| pid == me || (!own_image.is_empty() && name.eq_ignore_ascii_case(own_image));
+    /// Whether `pid` owns a console of its own: a console host (conhost.exe or
+    /// OpenConsole.exe) is its child, created after it (Windows makes the host of a new
+    /// console a child of the process that asked for it: `Start-Process ping`,
+    /// `-WindowStyle Hidden`, `cmd /c start`). A process attached to its parent's console
+    /// (`-NoNewWindow`, a plain command) has none.
+    fn owns_console(&self, pid: u32) -> bool {
+        let born = self.time(pid);
+        self.children.get(&pid).map(Vec::as_slice).unwrap_or_default().iter().any(|&c| {
+            let name = self.names.get(&c).map(String::as_str).unwrap_or_default();
+            (name.eq_ignore_ascii_case("conhost.exe") || name.eq_ignore_ascii_case("openconsole.exe")) && !matches!((self.time(c), born), (Some(c), Some(b)) if c < b)
+        })
+    }
+
+    /// The processes to end when the pane whose shell is `root` (created at `root_time`)
+    /// is killed, children before their parents: the descendants still attached to the
+    /// pane's console, which is what the SIGHUP to the pane's process group reaches on
+    /// Unix. Left alone, with their subtrees, as setsid or nohup programs are: a process
+    /// with a console of its own ([`Self::owns_console`]), a GUI program (`is_gui`), this
+    /// server (`me`) and anything running the server's own image (`own_image`, a
+    /// pwsh-tmux client or a server started from the pane, which is not the pane's to end).
+    pub fn pane_victims(&self, root: u32, root_time: Option<u64>, me: u32, own_image: &str, is_gui: &dyn Fn(u32) -> bool) -> Vec<u32> {
+        let skip = |pid: u32, name: &str| pid == me || (!own_image.is_empty() && name.eq_ignore_ascii_case(own_image)) || self.owns_console(pid) || is_gui(pid);
         let mut v: Vec<u32> = self.descendants(root, root_time, &skip).into_iter().map(|d| d.0).collect();
         v.reverse();
         v
     }
 }
 
+/// The Subsystem field of a PE image's optional header (IMAGE_SUBSYSTEM_WINDOWS_GUI is
+/// 2, WINDOWS_CUI 3), read through the DOS header's e_lfanew; None for anything that is
+/// not a readable PE32 or PE32+ image.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn pe_subsystem<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<u16> {
+    use std::io::SeekFrom;
+    let mut dos = [0u8; 64];
+    r.read_exact(&mut dos).ok()?;
+    if &dos[..2] != b"MZ" {
+        return None;
+    }
+    let lfanew = u32::from_le_bytes(dos[60..64].try_into().ok()?);
+    r.seek(SeekFrom::Start(u64::from(lfanew))).ok()?;
+    // "PE\0\0", the 20-byte file header, then the optional header up to its Subsystem
+    let mut nt = [0u8; 24 + 70];
+    r.read_exact(&mut nt).ok()?;
+    if &nt[..4] != b"PE\0\0" || !matches!(u16::from_le_bytes([nt[24], nt[25]]), 0x10b | 0x20b) {
+        return None;
+    }
+    // Subsystem is at offset 68 of the optional header in both PE32 and PE32+
+    Some(u16::from_le_bytes([nt[24 + 68], nt[24 + 69]]))
+}
+
 #[cfg(test)]
 mod table_tests {
     use super::ProcessTable;
     use std::collections::HashMap;
+
+    const NO_GUI: fn(u32) -> bool = |_| false;
 
     fn table(procs: &[(u32, u32, &str)], times: &[(u32, u64)]) -> ProcessTable {
         let times: HashMap<u32, u64> = times.iter().copied().collect();
@@ -743,10 +784,10 @@ mod table_tests {
     #[test]
     fn victims_are_the_panes_descendants_children_first() {
         let t = table(&[(1, 0, "server.exe"), (7, 1, "pwsh.exe"), (8, 7, "ping.exe"), (9, 8, "x.exe"), (10, 7, "pwsh-tmux.exe"), (11, 10, "y.exe"), (12, 1, "other.exe")], &[]);
-        assert_eq!(t.pane_victims(7, None, 1, "pwsh-tmux.exe"), vec![9, 8]);
+        assert_eq!(t.pane_victims(7, None, 1, "pwsh-tmux.exe", &NO_GUI), vec![9, 8]);
         // the server itself is never a victim, nor what hangs below it
-        assert_eq!(t.pane_victims(7, None, 8, "pwsh-tmux.exe"), Vec::<u32>::new());
-        assert_eq!(t.pane_victims(7, None, 8, ""), vec![11, 10]);
+        assert_eq!(t.pane_victims(7, None, 8, "pwsh-tmux.exe", &NO_GUI), Vec::<u32>::new());
+        assert_eq!(t.pane_victims(7, None, 8, "", &NO_GUI), vec![11, 10]);
     }
 
     #[test]
@@ -754,18 +795,95 @@ mod table_tests {
         let procs = &[(8, 7, "ping.exe"), (20, 7, "old.exe")];
         // shell 7 is gone: the recorded time identifies its children
         let t = table(procs, &[(8, 95), (20, 10)]);
-        assert_eq!(t.pane_victims(7, Some(90), 1, ""), vec![8]);
-        assert!(t.pane_victims(7, None, 1, "").is_empty());
+        assert_eq!(t.pane_victims(7, Some(90), 1, "", &NO_GUI), vec![8]);
+        assert!(t.pane_victims(7, None, 1, "", &NO_GUI).is_empty());
         // pid 7 now lives again with another start time: not ours
         let t = table(&[(7, 1, "pwsh.exe"), (8, 7, "ping.exe")], &[(7, 500), (8, 95)]);
-        assert!(t.pane_victims(7, Some(90), 1, "").is_empty());
+        assert!(t.pane_victims(7, Some(90), 1, "", &NO_GUI).is_empty());
         // the same process: its tree
-        assert_eq!(t.pane_victims(7, Some(500), 1, ""), Vec::<u32>::new());
+        assert_eq!(t.pane_victims(7, Some(500), 1, "", &NO_GUI), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn programs_with_their_own_console_are_left_with_their_subtree() {
+        // pane shell 7; 8 is ping attached to the pane's console (child 40); 20
+        // (Start-Process ping) has its own conhost 21 and a child 22; 30 (cmd /c start)
+        // has OpenConsole 31 and a child 32
+        let t = table(
+            &[(7, 1, "pwsh.exe"), (8, 7, "ping.exe"), (20, 7, "ping.exe"), (21, 20, "conhost.exe"), (22, 20, "x.exe"), (30, 7, "cmd.exe"), (31, 30, "OpenConsole.exe"), (32, 30, "y.exe"), (40, 8, "z.exe")],
+            &[(7, 10), (8, 20), (20, 30), (21, 31), (22, 32), (30, 40), (31, 41), (32, 42), (40, 50)],
+        );
+        assert_eq!(t.pane_victims(7, Some(10), 1, "", &NO_GUI), vec![40, 8]);
+    }
+
+    #[test]
+    fn a_console_host_older_than_its_parent_is_a_reused_pid() {
+        // conhost 21 names parent 20 but started before 20: 20 reused a pid, and shares the pane's console
+        let t = table(&[(7, 1, "pwsh.exe"), (20, 7, "ping.exe"), (21, 20, "conhost.exe")], &[(7, 10), (20, 300), (21, 100)]);
+        assert_eq!(t.pane_victims(7, Some(10), 1, "", &NO_GUI), vec![20]);
+        // a host whose time cannot be read counts
+        let t = table(&[(7, 1, "pwsh.exe"), (20, 7, "ping.exe"), (21, 20, "conhost.exe")], &[(7, 10), (20, 300)]);
+        assert!(t.pane_victims(7, Some(10), 1, "", &NO_GUI).is_empty());
+    }
+
+    #[test]
+    fn gui_programs_and_their_subtrees_are_left_alone() {
+        let t = table(&[(7, 1, "pwsh.exe"), (8, 7, "notepad.exe"), (9, 8, "helper.exe"), (10, 7, "ping.exe")], &[]);
+        let gui = |p: u32| p == 8;
+        assert_eq!(t.pane_victims(7, None, 1, "", &gui), vec![10]);
+    }
+
+    #[test]
+    fn a_no_new_window_child_is_ended() {
+        // Start-Process -NoNewWindow ping: in the pane's console, no host of its own
+        let t = table(&[(7, 1, "pwsh.exe"), (8, 7, "ping.exe"), (3, 1, "conhost.exe"), (4, 1, "OpenConsole.exe")], &[]);
+        assert_eq!(t.pane_victims(7, None, 1, "", &NO_GUI), vec![8]);
+    }
+
+    #[test]
+    fn an_orphan_of_a_dead_shell_is_ended_unless_it_has_its_own_console() {
+        let t = table(&[(8, 7, "ping.exe"), (20, 7, "ping.exe"), (21, 20, "conhost.exe")], &[(8, 95), (20, 96), (21, 97)]);
+        assert_eq!(t.pane_victims(7, Some(90), 1, "", &NO_GUI), vec![8]);
+        // pid 7 reused by a newer process: its children are not the pane's
+        let t = table(&[(7, 1, "pwsh.exe"), (8, 7, "ping.exe")], &[(7, 500), (8, 600)]);
+        assert!(t.pane_victims(7, Some(90), 1, "", &NO_GUI).is_empty());
+    }
+
+    fn pe(magic: u16, subsystem: u16, lfanew: u32) -> Vec<u8> {
+        let mut b = vec![0u8; lfanew as usize + 24 + 96];
+        b[..2].copy_from_slice(b"MZ");
+        b[60..64].copy_from_slice(&lfanew.to_le_bytes());
+        let nt = lfanew as usize;
+        b[nt..nt + 4].copy_from_slice(b"PE\0\0");
+        b[nt + 24..nt + 26].copy_from_slice(&magic.to_le_bytes());
+        b[nt + 24 + 68..nt + 24 + 70].copy_from_slice(&subsystem.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn the_subsystem_is_read_from_the_pe_header() {
+        use super::pe_subsystem;
+        use std::io::Cursor;
+        assert_eq!(pe_subsystem(&mut Cursor::new(pe(0x10b, 2, 0x80))), Some(2));
+        assert_eq!(pe_subsystem(&mut Cursor::new(pe(0x20b, 3, 0x100))), Some(3));
+        // truncated, not MZ, not PE, unknown optional header magic, empty
+        assert_eq!(pe_subsystem(&mut Cursor::new(pe(0x20b, 3, 0x100)[..0x100 + 40].to_vec())), None);
+        let mut b = pe(0x20b, 2, 0x80);
+        b[0] = b'X';
+        assert_eq!(pe_subsystem(&mut Cursor::new(b)), None);
+        let mut b = pe(0x20b, 2, 0x80);
+        b[0x80] = b'Q';
+        assert_eq!(pe_subsystem(&mut Cursor::new(b)), None);
+        assert_eq!(pe_subsystem(&mut Cursor::new(pe(0x107, 2, 0x80))), None);
+        assert_eq!(pe_subsystem(&mut Cursor::new(Vec::<u8>::new())), None);
+        // e_lfanew past the end
+        assert_eq!(pe_subsystem(&mut Cursor::new(pe(0x20b, 2, 0x80)[..64].to_vec())), None);
     }
 }
 
 #[cfg(windows)]
 pub mod win {
+    use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -889,19 +1007,63 @@ pub mod win {
     /// Creation time (FILETIME ticks) of a process, None when it cannot be opened
     /// (exited, or a protected process).
     pub fn created(pid: u32) -> Option<u64> {
-        use windows_sys::Win32::Foundation::FILETIME;
-        use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
                 return None;
             }
-            let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-            let (mut c, mut x, mut k, mut u) = (zero, zero, zero, zero);
-            let ok = GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u);
+            let t = created_of(h);
             CloseHandle(h);
-            (ok != 0).then(|| ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64)
+            t
         }
+    }
+
+    /// Whether the process runs a GUI-subsystem image (read from the PE header of its
+    /// file); false when the image cannot be found or read, so it counts as a console
+    /// program.
+    pub fn is_gui(pid: u32) -> bool {
+        use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+        const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;
+        let path = unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut buf = vec![0u16; 32768];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(h);
+            if ok == 0 {
+                return false;
+            }
+            std::ffi::OsString::from_wide(&buf[..len as usize])
+        };
+        std::fs::File::open(path).ok().and_then(|mut f| super::pe_subsystem(&mut f)) == Some(IMAGE_SUBSYSTEM_WINDOWS_GUI)
+    }
+
+    /// Ends `pid` only while it is still the process created at `created` (FILETIME
+    /// ticks): the check and the termination use one handle, so a reused PID is safe.
+    pub fn terminate_created(pid: u32, created: u64) {
+        use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return;
+            }
+            if created_of(h) == Some(created) {
+                TerminateProcess(h, 1);
+            }
+            CloseHandle(h);
+        }
+    }
+
+    unsafe fn created_of(h: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetProcessTimes;
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut c, mut x, mut k, mut u) = (zero, zero, zero, zero);
+        (unsafe { GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u) } != 0).then(|| ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64)
     }
 
     /// One snapshot of every process; creation times are read only for the processes a
