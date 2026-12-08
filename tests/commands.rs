@@ -3915,14 +3915,22 @@ fn spawn_directories_fall_back_to_home_and_resolve() {
     let d = dir.to_string_lossy().into_owned();
     let home = common::home();
     ctx.ok(&["-f", sh("/dev/null", "NUL"), "new-session", "-d", "-s", "s", "-c", &d, "sleep 100"]);
+    // (the directory of a shell that has not run `sleep` yet is not settled: zsh at its start
+    // is for a moment in the directory above, as a shell is in tmux; so wait for it, and say
+    // what it was when it never came)
+    let reads = |args: &[&str], want: &str| {
+        let mut last = String::new();
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wait_for(&format!("{args:?} to give {want:?}"), || { last = ctx.ok(args); last == want })));
+        assert!(found.is_ok(), "{args:?}: {last:?}, not {want:?}");
+    };
     ctx.ok(&["new-window", "-d", "-n", "nx", "-c", &format!("{d}/nope"), "sleep 100"]);
-    assert_eq!(ctx.fmt("s:nx", "#{pane_current_path}"), home);
+    reads(&["display-message", "-p", "-t", "s:nx", "#{pane_current_path}"], &format!("{home}\n"));
     // relative to the command client's directory
     assert!(ctx.command().current_dir(&dir).args(["split-window", "-d", "-t", "s:0", "-c", "sub/..", "sleep 100"]).status().unwrap().success());
     ctx.ok(&["new-window", "-d", "-n", "dot", "-c", &format!("{d}/."), "sleep 100"]);
     if cfg!(unix) {
-        assert_eq!(ctx.ok(&["list-panes", "-t", "s:0", "-F", "#{pane_current_path}"]), format!("{d}\n{d}\n"));
-        assert_eq!(ctx.fmt("s:dot", "#{pane_current_path}"), d);
+        reads(&["list-panes", "-t", "s:0", "-F", "#{pane_current_path}"], &format!("{d}\n{d}\n"));
+        reads(&["display-message", "-p", "-t", "s:dot", "#{pane_current_path}"], &format!("{d}\n"));
     } else {
         let sub = dir.join("sub/..").to_string_lossy().into_owned();
         assert_eq!(ctx.ok(&["list-panes", "-t", "s:0", "-F", "#{pane_current_path}"]), format!("{d}\n{sub}\n"));
