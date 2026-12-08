@@ -11,6 +11,16 @@ fn start(ctx: &Ctx, name: &str) -> Term {
     t
 }
 
+/// Gives the session's pane a title of its own that a program cannot change: the title a
+/// console starts with depends on who runs the test (on Windows an elevated session has
+/// "Administrator: " or "관리자: " before it, wide characters that shift every column
+/// of a row that shows the title: the status line, a pane border), and a shell sets it
+/// when it starts (OSC 0/2).
+fn fix_title(ctx: &Ctx, target: &str) {
+    ctx.ok(&["set", "-g", "allow-set-title", "off"]);
+    ctx.ok(&["select-pane", "-t", target, "-T", "title"]);
+}
+
 #[test]
 fn readonly_terminal_blocks_keys_paste_mouse_and_shared_resize() {
     let ctx = Ctx::new("readonly-input");
@@ -1494,6 +1504,7 @@ fn display_prompt_flags_completion_and_mouse_like_tmux_3_8() {
 fn display_menu_popup_positions_and_pane_prompt_like_tmux_3_8() {
     let ctx = Ctx::new("display-pos38");
     let t = start(&ctx, "s");
+    fix_title(&ctx, "s");
     let client = ctx.ok(&["list-clients", "-F", "#{client_name}"]).trim().to_string();
     let rows = || t.contents().lines().map(str::to_string).collect::<Vec<_>>();
     let row_of = |pat: &str| rows().iter().position(|l| l.contains(pat));
@@ -1827,6 +1838,7 @@ fn floating_pane_above_the_active_floating_pane_hides_its_cursor() {
 fn pane_status_lines_fit_what_floating_panes_leave_visible() {
     let ctx = Ctx::new("float-status-width");
     let t = start(&ctx, "sw");
+    fix_title(&ctx, "sw");
     ctx.ok(&["set", "-g", "status", "off"]);
     ctx.ok(&["set", "-g", "pane-border-status", "top"]);
     ctx.ok(&["set", "-g", "pane-border-format", "#[align=left]L#{pane_index}#[align=right]R#{pane_index}"]);
@@ -1885,6 +1897,7 @@ fn modal_panes_keep_their_drags_and_status_clicks() {
 fn floating_pane_default_mouse_bindings_and_pane_list() {
     let ctx = Ctx::new("float-bind");
     let t = start(&ctx, "fb");
+    ctx.ok(&["set", "-g", "allow-set-title", "off"]); // (the titles are set below)
     ctx.ok(&["set", "-g", "mouse", "on"]);
     t.wait_screen("mouse mode on", |_| t.raw_text().contains("\x1b[?1006h"));
     ctx.ok(&["select-pane", "-T", "t0"]);

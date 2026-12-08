@@ -154,6 +154,16 @@ impl Ctx {
         wait_for(&format!("prompt in {target}"), || !self.ok(&["capture-pane", "-p", "-t", target]).trim().is_empty());
     }
 
+    /// Waits until the pane's shell reads what is typed: it has run a command whose output
+    /// (a line of just "pt-42") is not what was typed. A prompt on the screen is not yet that:
+    /// a shell that reads a profile (Windows PowerShell) may still be starting, and keys sent
+    /// before it reads are dropped or taken in another mode.
+    pub fn wait_shell_ready(&self, target: &str) {
+        self.ok(&["send-keys", "-t", target, "-l", sh("echo pt-$((6*7))", "echo pt-$(6*7)")]);
+        self.ok(&["send-keys", "-t", target, "Enter"]);
+        wait_for(&format!("a shell reading keys in {target}"), || self.capture(target).lines().any(|l| l.trim_end() == "pt-42"));
+    }
+
     pub fn capture(&self, target: &str) -> String {
         self.ok(&["capture-pane", "-p", "-t", target])
     }
