@@ -2603,3 +2603,47 @@ fn the_title_needs_tsl_and_fsl_not_the_title_feature() {
         assert_eq!(out.contains("\x1b]7;file://h/p\x07"), want, "{feats} {caps:?}: {out:?}");
     }
 }
+
+#[test]
+fn moving_windows_and_panes_redraws_only_the_sessions_concerned() {
+    // server_link_window and server_unlink_window redraw the session group of the
+    // destination and of the source (server-fn.c, cmd-move-window.c), break-pane both
+    // sessions' (cmd-break-pane.c:193-198), join-pane the two windows and the destination
+    // session (cmd-join-pane.c:520-529): a client of another session is not redrawn
+    let mut f = fixture();
+    run(&mut f, &["new-session", "-d", "-s", "other"]);
+    assert!(!sets_flag(&mut f, &["link-window", "-d", "-s", "other:0", "-t", "other:7"]));
+    assert!(!sets_flag(&mut f, &["move-window", "-d", "-s", "other:7", "-t", "other:8"]));
+    run(&mut f, &["split-window", "-d", "-t", "other:0"]);
+    assert!(!sets_flag(&mut f, &["break-pane", "-d", "-s", "other:0.1", "-t", "other:5"]));
+    assert!(!sets_flag(&mut f, &["join-pane", "-d", "-s", "other:5", "-t", "other:0"]));
+    // the sessions it does touch are redrawn
+    assert!(sets_flag(&mut f, &["link-window", "-d", "-s", "other:0", "-t", "input:7"]));
+    assert!(sets_flag(&mut f, &["move-window", "-d", "-s", "input:7", "-t", "other:9"]));
+}
+
+#[test]
+fn select_pane_handles_last_pane_before_the_other_flags() {
+    // cmd_select_pane_exec: -l first (cmd-select-pane.c:162-197); with it -T, -m and -P are
+    // not looked at, -e and -d act on the last pane, -e before -d
+    let mut f = fixture();
+    let first = f.pane;
+    run(&mut f, &["split-window", "-t", &format!("%{first}")]);
+    let second = f.client_active_pane(1).unwrap();
+    assert_ne!(first, second);
+    run(&mut f, &["select-pane", "-l", "-T", "ignored", "-m"]);
+    assert_eq!(f.client_active_pane(1), Some(first));
+    assert_eq!(f.marked, None);
+    assert_ne!(f.panes[&first].title, "ignored");
+    assert_ne!(f.panes[&second].title, "ignored");
+    // -l -d: the last pane (the one that was active) loses input, the active one keeps it
+    run(&mut f, &["select-pane", "-l", "-d", "-e"]);
+    assert!(f.panes[&second].options.get("@input-disabled").is_none_or(|v| !options::is_on(v)));
+    run(&mut f, &["select-pane", "-l", "-d"]);
+    assert!(f.panes[&second].options.get("@input-disabled").is_some_and(options::is_on));
+    assert_eq!(f.client_active_pane(1), Some(first));
+    // a direction finds the pane that -T then titles, without selecting it
+    run(&mut f, &["select-pane", "-D", "-T", "below"]);
+    assert_eq!(f.panes[&second].title, "below");
+    assert_eq!(f.client_active_pane(1), Some(first));
+}

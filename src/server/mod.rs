@@ -2485,6 +2485,15 @@ impl Server {
         }
     }
 
+    /// server_redraw_session_group: the session and the others of its group.
+    pub fn mark_group_dirty(&mut self, sid: SessId) {
+        let group = self.sessions.get(&sid).and_then(|s| s.group);
+        let sids: Vec<SessId> = self.sessions.values().filter(|s| s.id == sid || (group.is_some() && s.group == group)).map(|s| s.id).collect();
+        for s in sids {
+            self.mark_session_dirty(s);
+        }
+    }
+
     pub fn mark_all_dirty(&mut self) {
         for c in self.clients.values_mut() {
             c.dirty = true;

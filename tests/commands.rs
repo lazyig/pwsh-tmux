@@ -4590,3 +4590,32 @@ fn respawn_keeps_the_panes_shell() {
     assert_eq!(ctx.fmt("r:1", "#{pane_current_command}"), "othersh");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn respawn_window_keeps_the_first_pane_and_makes_it_active() {
+    // spawn.c:143: sc->wp0 = TAILQ_FIRST(&w->panes), not the active pane
+    let ctx = Ctx::new("respawn-first");
+    ctx.ok(&["new-session", "-d", "-s", "r", "-x", "80", "-y", "24"]);
+    let first = ctx.fmt("r", "#{pane_id}");
+    ctx.ok(&["split-window", "-t", "r"]);
+    assert_ne!(ctx.fmt("r", "#{pane_id}"), first, "the new pane is active");
+    ctx.ok(&["respawn-window", "-k", "-t", "r"]);
+    assert_eq!(ids(&ctx, "r"), [first.clone()]);
+    assert_eq!(ctx.fmt("r", "#{pane_id}"), first);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_exec_ed_soon_after_the_window_was_checked_renames_it() {
+    // check_window_name: a check less than NAME_INTERVAL after the last one waits for the
+    // timer with PANE_CHANGED kept (names.c:73-87), so it sees the program the shell exec'd
+    let ctx = Ctx::new("rename-exec");
+    ctx.ok(&["new-session", "-d", "-s", "n", "-x", "80", "-y", "24", "sh"]);
+    ctx.wait_prompt("n");
+    ctx.ok(&["send-keys", "-t", "n", "exec sleep 30", "Enter"]);
+    let start = std::time::Instant::now();
+    while ctx.fmt("n", "#W") != "sleep" {
+        assert!(start.elapsed() < Duration::from_millis(2500), "window is still named {}", ctx.fmt("n", "#W"));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

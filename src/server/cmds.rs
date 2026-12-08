@@ -1718,7 +1718,7 @@ impl Server {
         false
     }
 
-    fn select_dir(&mut self, t: Target, dir: Dir) -> Result<(), String> {
+    fn find_dir(&mut self, t: Target, dir: Dir) -> Result<Option<PaneId>, String> {
         let wid = t.wid.unwrap();
         let pane = t.pane.unwrap();
         let (mut rects, _) = self.rects(wid);
@@ -1742,13 +1742,7 @@ impl Server {
             }
             (cur != pane).then_some(cur)
         });
-        // cmd_select_pane_exec: nothing for the active pane (cmd-select-pane.c:274), else
-        // cmd_select_pane_redraw even when a modal pane keeps the focus
-        if let Some(n) = n.filter(|n| *n != self.windows[&wid].active) {
-            self.select_pane(wid, n);
-            self.mark_window_dirty(wid);
-        }
-        Ok(())
+        Ok(n)
     }
 
     /// popup_modify: display-popup on a client with a popup open changes that popup: its
@@ -2708,8 +2702,12 @@ impl Server {
                     let (ssid, sidx) = (src.sid.unwrap(), src.idx.unwrap());
                     // link first so the window isn't destroyed when unlinked
                     self.link(dsid, idx, wid, !o.has('d'));
-                    // the source index may have shifted (-a/-b): find the old link by window id
-                    let old = self.sessions.get(&ssid).and_then(|s| s.links.iter().find(|(i, w)| **w == wid && !(ssid == dsid && **i == idx)).map(|(i, _)| *i));
+                    // the source's own winlink goes (server_unlink_window(src, wl)), not another
+                    // link of the same window; -a/-b shifted it when it sits at or after the
+                    // new index
+                    let shifted = (o.has('a') || o.has('b')) && ssid == dsid && sidx >= idx;
+                    let sidx = if shifted { sidx + 1 } else { sidx };
+                    let old = self.sessions.get(&ssid).filter(|s| s.links.get(&sidx) == Some(&wid)).map(|_| sidx);
                     if let Some(sidx) = old.filter(|_| ssid != dsid || sidx != idx) {
                         let s = self.sessions.get_mut(&ssid).unwrap();
                         if ssid == dsid && s.active == sidx {
@@ -2722,7 +2720,13 @@ impl Server {
                 }
                 // recalculate_sizes: the window now shows on the destination's clients
                 self.update_session_size(dsid);
-                self.mark_all_dirty();
+                // server_link_window redraws the destination's session group,
+                // server_unlink_window (move-window) the source's (cmd-move-window.c:99-105,
+                // server-fn.c): no other client
+                self.mark_group_dirty(dsid);
+                if cmd == "move-window" {
+                    self.mark_group_dirty(src.sid.unwrap_or(dsid));
+                }
                 Ok(Flow::Next)
             }
             "swap-window" => {
@@ -2861,7 +2865,9 @@ impl Server {
                 let pane = if cmd == "respawn-window" {
                     // kill all other panes
                     let w = &self.windows[&wid];
-                    let keep = w.active;
+                    // spawn.c:143: sc->wp0 = TAILQ_FIRST(&w->panes), the first pane, not the active
+                    // one; it becomes the active pane (spawn.c:153-154)
+                    let keep = w.panes().first().copied().unwrap_or(w.active);
                     let alive: Vec<PaneId> = w.panes().into_iter().filter(|p| *p != keep).collect();
                     // a pane is active while it has a process (empty panes have none)
                     if !o.has('k') && w.panes().iter().any(|p| self.panes.get(p).is_some_and(|x| x.dead.is_none() && x.pid.is_some())) {
@@ -2873,6 +2879,7 @@ impl Server {
                     }
                     let w = self.windows.get_mut(&wid).unwrap();
                     w.layout = Node::Leaf(keep);
+                    w.active = keep;
                     w.zoomed = false;
                     w.zoom_pane = None;
                     w.modal = None;
@@ -3091,6 +3098,24 @@ impl Server {
                 let tt = self.resolve_pane(ctx, t)?;
                 let wid = tt.wid.unwrap();
                 let pane = tt.pane.unwrap();
+                // cmd_select_pane_exec runs -l first (cmd-select-pane.c:162-197), before the
+                // marked pane, -P, -g, the directions, -e, -d and -T: with -l those are not
+                // looked at (-e and -d act on the last pane), the last pane is selected
+                if o.has('l') {
+                    // the last pane, or the other one of two panes (spawned without a visit)
+                    let last = self.last_pane_of(wid).ok_or("no last pane")?;
+                    if o.has('e') || o.has('d') {
+                        // -e wins over -d (cmd-select-pane.c:171-179)
+                        let v = if o.has('e') { "off" } else { "on" };
+                        self.panes.get_mut(&last).unwrap().options.set("@input-disabled", v.into());
+                        self.mark_window_dirty(wid);
+                        return Ok(Flow::Next);
+                    }
+                    // a redraw only when the last pane became active (window_set_active_pane)
+                    self.select_pane(wid, last);
+                    ctx.pane = Some(last);
+                    return Ok(Flow::Next);
+                }
                 if o.has('m') || o.has('M') {
                     let last = self.marked.filter(|p| self.panes.contains_key(p));
                     self.marked = if o.has('M') || self.marked == Some(pane) { None } else { Some(pane) };
@@ -3104,30 +3129,9 @@ impl Server {
                     }
                     return Ok(Flow::Next);
                 }
-                if let Some(title) = o.get('T') {
-                    let title = self.expand(tt, ctx.client, title);
-                    // screen_set_title: clean_name refuses a title with control characters
-                    // and the pane keeps its title
-                    let Some(clean) = clean_title(&title) else { return Ok(Flow::Next) };
-                    let p = self.panes.get_mut(&pane).unwrap();
-                    p.title = clean;
-                    let mut ev = self.payload_pane(pane);
-                    ev.str("new_title", title);
-                    self.fire("pane-title-changed", ev);
-                    self.mark_window_dirty(wid);
-                    return Ok(Flow::Next);
-                }
-                if o.has('d') || o.has('e') {
-                    // input disable/enable: stored as a pane option; the borders and
-                    // status are redrawn
-                    let v = if o.has('d') { "on" } else { "off" };
-                    self.panes.get_mut(&pane).unwrap().options.set("@input-disabled", v.into());
-                    self.mark_window_dirty(wid);
-                    return Ok(Flow::Next);
-                }
                 if let Some(style) = o.get('P') {
                     // deprecated -P: the pane's window-style and window-active-style, a
-                    // pane redraw only (PANE_REDRAW, no redraw flag)
+                    // pane redraw only (PANE_REDRAW, no redraw flag); the rest goes on
                     let v = options::validate("window-style", Some(style), None).map_err(|_| format!("bad style: {style}"))?;
                     let p = self.panes.get_mut(&pane).unwrap();
                     p.options.set("window-style", v.clone());
@@ -3139,24 +3143,39 @@ impl Server {
                     ctx.out.push('\n');
                     return Ok(Flow::Next);
                 }
+                // -L -R -U -D find the neighbour, which the rest acts on: -e, -d and -T
+                // set it up, else it is selected
+                let zoomed = self.windows[&wid].zoomed;
+                let mut pane = pane;
                 if let Some((_, d)) = DIRS.iter().find(|(c, _)| o.has(*c)) {
-                    let zoomed = self.windows[&wid].zoomed;
-                    let active = self.windows[&wid].active;
-                    self.select_dir(tt, *d)?;
-                    ctx.pane = Some(self.windows[&wid].active);
-                    ctx.skip_after = ctx.pane == Some(active);
-                    if o.has('Z') && zoomed {
-                        // window_pop_zoom, after window-pane-changed
-                        self.flush_active_pane(wid);
-                        self.rezoom_window(wid, None);
+                    match self.find_dir(tt, *d)? {
+                        Some(n) => pane = n,
+                        None => return Ok(Flow::Next),
+                    }
+                }
+                if o.has('e') || o.has('d') {
+                    // input disable/enable: stored as a pane option; the borders and
+                    // status are redrawn (-e before -d, as cmd-select-pane.c:241-251)
+                    let v = if o.has('e') { "off" } else { "on" };
+                    self.panes.get_mut(&pane).unwrap().options.set("@input-disabled", v.into());
+                    if let Some(w) = self.window_of(pane) {
+                        self.mark_window_dirty(w);
                     }
                     return Ok(Flow::Next);
                 }
-                if o.has('l') {
-                    // a redraw only when the last pane became active (window_set_active_pane)
-                    let last = self.last_pane_of(wid).ok_or("no last pane")?;
-                    self.select_pane(wid, last);
-                    ctx.pane = Some(last);
+                if let Some(title) = o.get('T') {
+                    let title = self.expand(tt, ctx.client, title);
+                    // screen_set_title: clean_name refuses a title with control characters
+                    // and the pane keeps its title
+                    let Some(clean) = clean_title(&title) else { return Ok(Flow::Next) };
+                    let p = self.panes.get_mut(&pane).unwrap();
+                    p.title = clean;
+                    let mut ev = self.payload_pane(pane);
+                    ev.str("new_title", title);
+                    self.fire("pane-title-changed", ev);
+                    if let Some(w) = self.window_of(pane) {
+                        self.mark_window_dirty(w);
+                    }
                     return Ok(Flow::Next);
                 }
                 // the pane becomes active in its window; the session's current window
@@ -3165,7 +3184,7 @@ impl Server {
                 // when a modal pane keeps the focus (cmd_select_pane_redraw)
                 if self.windows.get(&wid).is_some_and(|w| w.has_pane(pane)) {
                     ctx.skip_after = self.windows[&wid].active == pane;
-                    let zoomed = self.windows[&wid].zoomed && !ctx.skip_after;
+                    let zoomed = zoomed && !ctx.skip_after;
                     if !ctx.skip_after {
                         self.select_pane(wid, pane);
                         self.mark_window_dirty(wid);
@@ -3184,7 +3203,7 @@ impl Server {
                 let wid = wt.wid.unwrap();
                 let last = self.last_pane_of(wid).ok_or("no last pane")?;
                 if o.has('d') || o.has('e') {
-                    let v = if o.has('d') { "on" } else { "off" };
+                    let v = if o.has('e') { "off" } else { "on" };
                     self.panes.get_mut(&last).unwrap().options.set("@input-disabled", v.into());
                     self.mark_window_dirty(wid);
                     return Ok(Flow::Next);
@@ -3434,7 +3453,10 @@ impl Server {
                     }
                     self.update_session_size(dsid);
                     self.pane_moved_now(pane);
-                    self.mark_all_dirty();
+                    // server_link_window and server_unlink_window redraw the destination's and
+                    // the source's session groups
+                    self.mark_group_dirty(ssid);
+                    self.mark_group_dirty(dsid);
                     if o.has('P') {
                         let fmt = o.get('F').unwrap_or("#{session_name}:#{window_index}.#{pane_index}");
                         let line = self.expand_for_pane(pane, fmt);
@@ -3473,7 +3495,10 @@ impl Server {
                 self.pane_resized_now(pane);
                 self.detect_window_created(nwid);
                 self.pane_moved_now(pane);
-                self.mark_all_dirty();
+                // server_redraw_session and server_status_session_group of both sessions
+                // (cmd-break-pane.c:193-198)
+                self.mark_group_dirty(ssid);
+                self.mark_group_dirty(dsid);
                 if o.has('P') {
                     let fmt = o.get('F').unwrap_or("#{session_name}:#{window_index}.#{pane_index}");
                     let line = self.expand_for_pane(pane, fmt);
@@ -3584,7 +3609,13 @@ impl Server {
                     dw.set_active(spane);
                 }
                 self.apply_layout(dwid);
-                self.mark_all_dirty();
+                // cmd-join-pane.c:520-529: server_redraw_window of both windows, then the
+                // destination session's redraw (or status with -d)
+                self.redraw_window(swid);
+                self.redraw_window(dwid);
+                if let Some(sid) = dst.sid {
+                    self.mark_session_dirty(sid);
+                }
                 // layout_assign_pane resizes the panes; the new active pane and window
                 // (without -d the destination window becomes current: session_select),
                 // pane-moved, then the layouts of both windows (cmd-join-pane.c)

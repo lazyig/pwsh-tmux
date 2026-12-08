@@ -329,6 +329,16 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
   pane's exit is not a change that makes the name be checked. In any format, as in 3.8,
   a `#{W:}` loop or `#{N/w:}` without a session and a `#{P:}` loop without a window
   stop the expansion where they are (what came before is kept).
+  The name is checked as names.c does: when the active pane changed it is checked at
+  once, unless the last check was within 500 ms, in which case a timer checks it after
+  the rest of the interval with the change still pending, so a program the shell started
+  in between is the one named. A `send-keys 'sleep 5' Enter` from outside whose echo
+  reaches the server before the shell has forked is checked while the shell is still the
+  foreground program, so the window keeps the shell's name on both (on Linux 1 to 4 of 20
+  windows are renamed in tmux 3.4 and here alike, with bash or dash as the shell). One
+  measurement on macOS showed tmux renaming 62 of 64 and this server 3 of 64; that
+  difference could not be reproduced on Linux and the macOS timing is not understood (it
+  needs a run on a Mac).
   Popup titles (`display-popup -T`) and floating-pane titles (`new-pane -T`, as
   `select-pane -T`) go through clean_name only where 3.8 has it: a popup title never, so it
   keeps backslashes on both; a floating pane's title as above. The other escapes (tab,
