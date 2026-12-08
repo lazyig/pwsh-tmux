@@ -585,11 +585,17 @@ fn keys_config_and_capture() {
     ctx.wait_prompt("k");
     ctx.ok(&["send-keys", "-t", "k", "-l", "echo literal-Enter"]);
     ctx.ok(&["send-keys", "-t", "k", "-H", "0d"]);
-    wait_for("literal", || ctx.capture("k").matches("literal-Enter").count() >= 2);
+    // a short prompt of our own: the shell's may hold the working directory, which can fill
+    // the line so that what is typed after it wraps (a shell's own wrap is not joined by -J)
+    ctx.ok(&["send-keys", "-t", "k", "-l", sh("PS1='$ '", "function prompt { '$ ' }")]);
+    ctx.ok(&["send-keys", "-t", "k", "Enter"]);
+    wait_for("short prompt", || ctx.capture("k").trim_end().ends_with("\n$"));
+    let joined = || ctx.ok(&["capture-pane", "-p", "-J", "-t", "k"]);
+    wait_for("literal", || joined().matches("literal-Enter").count() >= 2);
     ctx.ok(&["send-keys", "-t", "k", "-N", "3", "x"]);
-    wait_for("repeat", || ctx.capture("k").contains("xxx"));
+    wait_for("repeat", || joined().contains("xxx"));
     ctx.ok(&["send-keys", "-t", "k", "C-u"]);
-    let all = ctx.ok(&["capture-pane", "-p", "-t", "k", "-S", "-", "-E", "-"]);
+    let all = ctx.ok(&["capture-pane", "-p", "-J", "-t", "k", "-S", "-", "-E", "-"]);
     // the plain-text fast path agrees with the cell-based -N output, minus trailing blanks
     // (retried: the shell may still be redrawing between the two captures)
     wait_for("plain capture == -N capture", || {
@@ -600,7 +606,7 @@ fn keys_config_and_capture() {
     assert!(all.contains("literal-Enter"));
     let esc = ctx.ok(&["capture-pane", "-p", "-e", "-t", "k"]);
     assert!(!esc.is_empty());
-    ctx.ok(&["capture-pane", "-t", "k", "-b", "cap"]);
+    ctx.ok(&["capture-pane", "-J", "-t", "k", "-b", "cap"]);
     assert!(ctx.ok(&["show-buffer", "-b", "cap"]).contains("literal-Enter"));
 }
 
