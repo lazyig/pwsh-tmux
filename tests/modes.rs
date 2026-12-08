@@ -768,6 +768,13 @@ fn mode_tree_right_click_menus_send_keys_to_the_mode() {
     t.mouse(0, 6, tag, false);
     t.mouse(0, 6, tag, true);
     t.wait_screen("tagged", |s| s.contains("second*") || s.contains("1*:") || s.lines().any(|l| l.contains("1: second") && l.contains('*')));
+    // (the first menu is gone: a press while it is still up is its own, not the next menu's)
+    t.wait_screen("first menu gone", |s| !s.contains("Kill Tagged"));
+    // after the double click time since the first right press: the menu took the clicks
+    // after it, so the click state still holds that press, and a second right press within
+    // the time is a SecondClick3Pane, with no menu (as in tmux, where the overlay takes them
+    // first too)
+    std::thread::sleep(Duration::from_millis(400));
     // outside the list: the menu that scrolls the previews; Cancel leaves the mode
     t.mouse(2, 50, 30, false);
     t.wait_screen("outside menu", |s| s.contains("Scroll Left") && s.contains("Scroll Right"));

@@ -585,11 +585,17 @@ fn keys_config_and_capture() {
     ctx.wait_prompt("k");
     ctx.ok(&["send-keys", "-t", "k", "-l", "echo literal-Enter"]);
     ctx.ok(&["send-keys", "-t", "k", "-H", "0d"]);
-    wait_for("literal", || ctx.capture("k").matches("literal-Enter").count() >= 2);
+    // a short prompt of our own: the shell's may hold the working directory, which can fill
+    // the line so that what is typed after it wraps (a shell's own wrap is not joined by -J)
+    ctx.ok(&["send-keys", "-t", "k", "-l", sh("PS1='$ '", "function prompt { '$ ' }")]);
+    ctx.ok(&["send-keys", "-t", "k", "Enter"]);
+    wait_for("short prompt", || ctx.capture("k").trim_end().ends_with("\n$"));
+    let joined = || ctx.ok(&["capture-pane", "-p", "-J", "-t", "k"]);
+    wait_for("literal", || joined().matches("literal-Enter").count() >= 2);
     ctx.ok(&["send-keys", "-t", "k", "-N", "3", "x"]);
-    wait_for("repeat", || ctx.capture("k").contains("xxx"));
+    wait_for("repeat", || joined().contains("xxx"));
     ctx.ok(&["send-keys", "-t", "k", "C-u"]);
-    let all = ctx.ok(&["capture-pane", "-p", "-t", "k", "-S", "-", "-E", "-"]);
+    let all = ctx.ok(&["capture-pane", "-p", "-J", "-t", "k", "-S", "-", "-E", "-"]);
     // the plain-text fast path agrees with the cell-based -N output, minus trailing blanks
     // (retried: the shell may still be redrawing between the two captures)
     wait_for("plain capture == -N capture", || {
@@ -600,7 +606,7 @@ fn keys_config_and_capture() {
     assert!(all.contains("literal-Enter"));
     let esc = ctx.ok(&["capture-pane", "-p", "-e", "-t", "k"]);
     assert!(!esc.is_empty());
-    ctx.ok(&["capture-pane", "-t", "k", "-b", "cap"]);
+    ctx.ok(&["capture-pane", "-J", "-t", "k", "-b", "cap"]);
     assert!(ctx.ok(&["show-buffer", "-b", "cap"]).contains("literal-Enter"));
 }
 
@@ -868,6 +874,16 @@ fn control_mode_flow_and_subscriptions() {
     };
     let text = || out.lock().unwrap().clone();
     let clear = || out.lock().unwrap().clear();
+    // a command of this client that has been answered: everything the server did for the
+    // client before it (a flag set, output sent) has been written ahead of that answer. (A
+    // pause of 300 ms was not enough on a loaded machine.)
+    let mut synced = 0;
+    let mut sync = |send: &mut dyn FnMut(&str)| {
+        synced += 1;
+        let tag = format!("sync-{synced}");
+        send(&format!("display-message -p {tag}"));
+        wait_for(&tag, || text().lines().any(|l| l == tag));
+    };
     wait_for("attached", || text().contains("%session-changed"));
     // pause / continue one pane
     send(&format!("refresh-client -A '{pane}:pause'"));
@@ -875,21 +891,21 @@ fn control_mode_flow_and_subscriptions() {
     clear();
     ctx.ok(&["send-keys", "-t", "c", "echo paused-out", "Enter"]);
     wait_for("pane output", || ctx.capture("c").matches("paused-out").count() >= 2);
-    std::thread::sleep(Duration::from_millis(300));
+    sync(&mut send);
     assert!(!text().contains("%output"), "output while paused: {}", text());
     send(&format!("refresh-client -A '{pane}:continue'"));
     wait_for("%continue", || text().contains(&format!("%continue {pane}")));
     // no-output flag
     send("refresh-client -f no-output");
-    std::thread::sleep(Duration::from_millis(300));
+    sync(&mut send);
     clear();
     ctx.ok(&["send-keys", "-t", "c", "echo hidden-out", "Enter"]);
     wait_for("pane output", || ctx.capture("c").matches("hidden-out").count() >= 2);
-    std::thread::sleep(Duration::from_millis(300));
+    sync(&mut send);
     assert!(!text().contains("%output"));
     // pause-after switches to %extended-output
     send("refresh-client -f '!no-output,pause-after=5'");
-    std::thread::sleep(Duration::from_millis(300));
+    sync(&mut send);
     ctx.ok(&["send-keys", "-t", "c", "echo ext-out", "Enter"]);
     wait_for("%extended-output", || text().lines().any(|l| l.starts_with(&format!("%extended-output {pane} ")) && l.contains(" : ")));
     // subscriptions report changes
@@ -1249,6 +1265,10 @@ fn run_shell_paste_and_display_flags() {
     assert!(ctx.fails(&["display-message", "-p", "-F", "x", "y"]).contains("only one of -F or argument"));
     assert_eq!(ctx.ok(&["display-message", "-p", "-j", "{ \"b\": 1, \"a\": [ {\"t\": true} ] }"]), "{\"a\":[{\"t\":true}],\"b\":1}\n");
     assert!(ctx.fails(&["display-message", "-p", "-j", "{\"a\":01}"]).contains("invalid number"));
+    // (the failed `run-shell -b` above showed its message in view mode over the pane, where
+    // typed keys go to the mode)
+    ctx.ok(&["copy-mode", "-q", "-t", "r"]);
+    ctx.wait_shell_ready("r");
     // paste-buffer passes control characters through vis(3) unless -S (typed at the prompt)
     ctx.ok(&["set-buffer", "x\u{1b}y"]);
     ctx.ok(&["paste-buffer", "-t", "r"]);
@@ -3908,14 +3928,22 @@ fn spawn_directories_fall_back_to_home_and_resolve() {
     let d = dir.to_string_lossy().into_owned();
     let home = common::home();
     ctx.ok(&["-f", sh("/dev/null", "NUL"), "new-session", "-d", "-s", "s", "-c", &d, "sleep 100"]);
+    // (the directory of a shell that has not run `sleep` yet is not settled: zsh at its start
+    // is for a moment in the directory above, as a shell is in tmux; so wait for it, and say
+    // what it was when it never came)
+    let reads = |args: &[&str], want: &str| {
+        let mut last = String::new();
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wait_for(&format!("{args:?} to give {want:?}"), || { last = ctx.ok(args); last == want })));
+        assert!(found.is_ok(), "{args:?}: {last:?}, not {want:?}");
+    };
     ctx.ok(&["new-window", "-d", "-n", "nx", "-c", &format!("{d}/nope"), "sleep 100"]);
-    assert_eq!(ctx.fmt("s:nx", "#{pane_current_path}"), home);
+    reads(&["display-message", "-p", "-t", "s:nx", "#{pane_current_path}"], &format!("{home}\n"));
     // relative to the command client's directory
     assert!(ctx.command().current_dir(&dir).args(["split-window", "-d", "-t", "s:0", "-c", "sub/..", "sleep 100"]).status().unwrap().success());
     ctx.ok(&["new-window", "-d", "-n", "dot", "-c", &format!("{d}/."), "sleep 100"]);
     if cfg!(unix) {
-        assert_eq!(ctx.ok(&["list-panes", "-t", "s:0", "-F", "#{pane_current_path}"]), format!("{d}\n{d}\n"));
-        assert_eq!(ctx.fmt("s:dot", "#{pane_current_path}"), d);
+        reads(&["list-panes", "-t", "s:0", "-F", "#{pane_current_path}"], &format!("{d}\n{d}\n"));
+        reads(&["display-message", "-p", "-t", "s:dot", "#{pane_current_path}"], &format!("{d}\n"));
     } else {
         let sub = dir.join("sub/..").to_string_lossy().into_owned();
         assert_eq!(ctx.ok(&["list-panes", "-t", "s:0", "-F", "#{pane_current_path}"]), format!("{d}\n{sub}\n"));
@@ -4168,6 +4196,11 @@ fn option_targets_and_break_pane_names() {
     // tmux; on Windows Start-Sleep runs in the shell itself)
     if cfg!(unix) {
         wait_for("sleep runs", || ctx.fmt("s:0.1", "#{pane_current_command}") == "sleep");
+    } else {
+        // nothing to wait for there, and the name check that follows the break (the shell
+        // is what runs, so it renames the window "powershell") is not what this checks:
+        // the name break-pane gave it (cmd-break-pane.c:170)
+        ctx.ok(&["set", "-g", "automatic-rename", "off"]);
     }
     ctx.ok(&["break-pane", "-d", "-s", "s:0.1", "-t", "s:"]);
     let name = ctx.ok(&["list-windows", "-t", "s", "-F", "#{window_name}"]);

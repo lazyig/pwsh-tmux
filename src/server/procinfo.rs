@@ -1406,7 +1406,11 @@ mod shell_tests {
             // d): a program the shell pipes to gets $OutputEncoding (ASCII in Windows
             // PowerShell 5.1, as in a pane; UTF-8 in 7), and reads NUL as the job's input
             "findstr" => {
-                let (code, out) = run(&format!("echo 'x{text}' | findstr x"));
+                // $OutputEncoding is set here, as the shell has it without a profile: a profile
+                // runs first and often sets it, to [Text.Encoding]::UTF8, whose mark findstr then
+                // reads as part of the line (and finds no x in it, status 1), as it would in a pane
+                let encoding = if pwsh7 { "New-Object System.Text.UTF8Encoding $false" } else { "New-Object System.Text.ASCIIEncoding" };
+                let (code, out) = run(&format!("$OutputEncoding = {encoding}; echo 'x{text}' | findstr x"));
                 assert_eq!(code, Some(0), "{shell}: {out:?}");
                 let want = if pwsh7 { format!("x{text}") } else { "x??".to_string() };
                 assert!(out.contains(&want), "{shell}: {out:?}");

@@ -739,7 +739,11 @@ fn a_wait_whose_client_went_runs_nothing_more() {
         std::thread::sleep(Duration::from_millis(400));
         child.kill().unwrap();
         child.wait().unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        // the server learns that the client went when its reader thread has the cpu and
+        // sees the end of the connection: a wait that ends before that still has its client
+        // (a pause of 50 ms was too short on a loaded machine; nothing shows the server
+        // having noticed, a command client has no session to list)
+        std::thread::sleep(Duration::from_millis(500));
         ag.step(&go);
         ag.wait_text(&p, &hit);
         std::thread::sleep(Duration::from_millis(300));
