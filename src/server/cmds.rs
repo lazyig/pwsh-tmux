@@ -2674,8 +2674,17 @@ impl Server {
                 let src = self.resolve_window(ctx, o.get('s'))?;
                 let wid = src.wid.unwrap();
                 let (dsid, didx, dwl) = self.find_index(ctx, t)?;
+                // winlink_shuffle_up moves the run of used indices from the new one up to
+                // the first free index: the source's winlink moves with it when it is in
+                // that run (same session, at or after the new index, no gap before it)
+                let mut src_shifted = false;
                 let idx = if o.has('a') || o.has('b') {
                     let wl = dwl.unwrap_or(self.sessions[&dsid].active);
+                    let first = if o.has('b') { wl } else { wl + 1 };
+                    if let (Some(ssid), Some(sidx)) = (src.sid, src.idx) {
+                        let links = &self.sessions[&dsid].links;
+                        src_shifted = ssid == dsid && sidx >= first && (first..=sidx).all(|i| links.contains_key(&i));
+                    }
                     self.shuffle_up(dsid, wl, o.has('b'))
                 } else {
                     match didx {
@@ -2703,10 +2712,8 @@ impl Server {
                     // link first so the window isn't destroyed when unlinked
                     self.link(dsid, idx, wid, !o.has('d'));
                     // the source's own winlink goes (server_unlink_window(src, wl)), not another
-                    // link of the same window; -a/-b shifted it when it sits at or after the
-                    // new index
-                    let shifted = (o.has('a') || o.has('b')) && ssid == dsid && sidx >= idx;
-                    let sidx = if shifted { sidx + 1 } else { sidx };
+                    // link of the same window, where -a/-b's shuffle left it
+                    let sidx = if src_shifted { sidx + 1 } else { sidx };
                     let old = self.sessions.get(&ssid).filter(|s| s.links.get(&sidx) == Some(&wid)).map(|_| sidx);
                     if let Some(sidx) = old.filter(|_| ssid != dsid || sidx != idx) {
                         let s = self.sessions.get_mut(&ssid).unwrap();

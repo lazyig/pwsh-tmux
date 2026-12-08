@@ -2623,6 +2623,26 @@ fn moving_windows_and_panes_redraws_only_the_sessions_concerned() {
 }
 
 #[test]
+fn move_window_before_or_after_unlinks_the_source_where_the_shuffle_left_it() {
+    // winlink_shuffle_up moves only the run of used indices up to the first free one: a
+    // source past a gap stays where it was (as tmux 3.8: 0, 1, 3 then -b 3 to 0 gives 0,
+    // 1, 2)
+    let mut f = fixture();
+    run(&mut f, &["new-session", "-d", "-s", "g"]);
+    run(&mut f, &["new-window", "-d", "-t", "g:1"]);
+    run(&mut f, &["new-window", "-d", "-t", "g:3"]);
+    let w3 = f.sessions.values().find(|s| s.name == "g").unwrap().links[&3];
+    run(&mut f, &["move-window", "-b", "-s", "g:3", "-t", "g:0"]);
+    let g = f.sessions.values().find(|s| s.name == "g").unwrap();
+    assert_eq!(g.links.keys().copied().collect::<Vec<_>>(), vec![0, 1, 2]);
+    assert_eq!(g.links[&0], w3);
+    // a source inside the run moves with it and is unlinked there
+    run(&mut f, &["move-window", "-a", "-s", "g:2", "-t", "g:0"]);
+    let g = f.sessions.values().find(|s| s.name == "g").unwrap();
+    assert_eq!(g.links.len(), 3);
+}
+
+#[test]
 fn select_pane_handles_last_pane_before_the_other_flags() {
     // cmd_select_pane_exec: -l first (cmd-select-pane.c:162-197); with it -T, -m and -P are
     // not looked at, -e and -d act on the last pane, -e before -d
