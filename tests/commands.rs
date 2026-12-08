@@ -1805,6 +1805,9 @@ fn set_hook_is_set_option_and_show_hooks_scopes() {
     assert_eq!(ctx.ok(&["show-hooks", "-g", "-p", "-t", "m"]), "pane-exited[0] display-message x\n");
     assert_eq!(ctx.fmt("m", "#{O/p:#{option_name};}"), "pane-exited;");
     assert_eq!(ctx.ok(&["show-hooks", "-p", "-t", "f"]), "");
+    // an automatic rename of m's window would fire the hook before rename-window does
+    // (on Windows the program is found about a second after the pane starts)
+    ctx.ok(&["set-option", "-w", "-t", "m:0", "automatic-rename", "off"]);
     ctx.ok(&["set-hook", "-w", "-t", "m", "window-renamed", "set -g @wr yes"]);
     assert_eq!(ctx.ok(&["show-hooks", "-w", "-t", "m"]), "window-renamed[0] set-option -g @wr yes\n");
     assert_eq!(ctx.ok(&["show-hooks", "-w", "-t", "f"]), "");
