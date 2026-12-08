@@ -57,6 +57,16 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.5.8 follows tmux 3.8 in more places: `respawn-window` keeps the window's first
+pane, `select-pane -l` comes before its other flags, moving or linking windows and panes
+redraws only the sessions concerned, text attributes follow the terminal's capabilities
+(italics without `sitm` as standout), `clear-on-attach` is read when the client detaches,
+the lock command runs on the alternate screen, and window names are checked between the
+reads of a burst (on macOS a command sent with `send-keys` now names its window). A pane
+whose program exits no longer loses its last output (`ai-run -w`). On Windows ESC k is
+ignored (ConPTY breaks it) and the client's last line ends with CR LF. The server log has
+timestamps.
+
 Version 0.5.7 matches tmux 3.8 more closely in titles, terminal features, window names
 and control mode. The outer title is checked only when tmux redraws (not on every
 output), an empty title is sent, OSC 7 is passed on, and terminal features follow the
