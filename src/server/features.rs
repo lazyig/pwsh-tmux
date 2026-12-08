@@ -79,9 +79,65 @@ pub struct Features {
     listed: u32,
     removed: u32,
     on: u32,
+    /// The attribute capabilities of a terminal terminfo describes (None: no terminfo, a
+    /// Windows console, which takes every attribute as it is).
+    attrs: Option<AttrCaps>,
+    /// default-terminal is screen or screen-*: tty_set_italics then writes smso, not sitm.
+    screen_term: bool,
+}
+
+/// What a terminal can do for the text attributes tty_attributes writes (tty.c:2727-2760): the
+/// SGR number each capability sets, 0 for a capability the terminal lacks. A capability that
+/// is not a plain SGR (CSI, a number and m) counts as the usual number.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct AttrCaps {
+    bold: u8,
+    dim: u8,
+    sitm: u8,
+    smso: u8,
+    blink: u8,
+    rev: u8,
+    invis: u8,
+    smul: u8,
+}
+
+/// The SGR number a capability sets, `usual` when it is some other sequence, 0 when missing.
+fn sgr_number(v: &super::terminfo::Value, usual: u8) -> u8 {
+    let super::terminfo::Value::Str(s) = v else { return 0 };
+    if s.is_empty() { return 0; }
+    s.strip_prefix("\x1b[").and_then(|r| r.split('m').next().filter(|_| r.contains('m'))).and_then(|n| n.parse().ok()).unwrap_or(usual)
 }
 
 impl Features {
+    /// tty_set_italics reads default-terminal each time it writes italics.
+    pub fn set_default_terminal(&mut self, name: &str) {
+        self.screen_term = name == "screen" || name.starts_with("screen-");
+    }
+
+    /// The attributes tty_attributes can write to this terminal (tty.c:2694-2760): bold, dim,
+    /// blink, hidden and underline need their capabilities; italics are sitm (unless
+    /// default-terminal is screen), else smso, which a terminal with the usual standout shows
+    /// as reverse video; reverse is rev, else smso. An attribute without any is not written.
+    pub fn fit_attrs(&self, attrs: u16) -> u16 {
+        use crate::cells::{BLINK, BOLD, DIM, HIDDEN, INVERSE, ITALIC, UNDERLINE};
+        let Some(c) = self.attrs else { return attrs };
+        let mut out = attrs;
+        for (bit, number) in [(BOLD, c.bold), (DIM, c.dim), (BLINK, c.blink), (HIDDEN, c.invis), (UNDERLINE, c.smul)] {
+            if number == 0 { out &= !bit; }
+        }
+        if attrs & ITALIC != 0 && (c.sitm == 0 || self.screen_term) {
+            // smso: SGR 3 on a screen terminal's own entry, else the standout, as reverse
+            out &= !ITALIC;
+            match c.smso {
+                0 => {}
+                3 => out |= ITALIC,
+                _ => out |= INVERSE,
+            }
+        }
+        if attrs & INVERSE != 0 && c.rev == 0 && c.smso == 0 { out &= !INVERSE; }
+        out
+    }
+
     /// What the terminal can do: a feature's capabilities are there (or, for 256, utf8,
     /// ignorefkeys and sixel, the feature is listed), or a colors stand-in. Runs for every
     /// style drawn, so a bit test.
@@ -157,6 +213,7 @@ impl Features {
                 }
             }
         }
+        let no_terminfo = info.is_empty();
         let codes = describe_with(info, term, table, self);
         let has = |name: &str| code(name).is_some_and(|i| codes[i] != Value::Missing);
         let mut on = (self.on & COLOURS) | (self.listed & (bit("ignorefkeys") | bit("sixel") | bit("utf8")));
@@ -181,6 +238,10 @@ impl Features {
                 on |= bit(f);
             }
         }
+        self.attrs = (!no_terminfo).then(|| {
+            let at = |name: &str, usual: u8| code(name).map_or(0, |i| sgr_number(&codes[i], usual));
+            AttrCaps { bold: at("bold", 1), dim: at("dim", 2), sitm: at("sitm", 3), smso: at("smso", 7), blink: at("blink", 5), rev: at("rev", 7), invis: at("invis", 8), smul: at("smul", 4) }
+        });
         self.on = on;
     }
 
@@ -420,6 +481,41 @@ mod tests {
     fn entries() -> TestEntries {
         TestEntries::new(&[("xterm-256color", XTERM), ("tmux-256color", XTERM), ("linux", LINUX), ("screen", SCREEN),
             ("rxvt-unicode-256color", RXVT), ("vt52", VT52), ("dumb", &[])])
+    }
+
+    /// tty_attributes (tty.c:2727-2760) writes an attribute only with its capability, and
+    /// tty_set_italics writes smso where there is no sitm (or default-terminal is screen):
+    /// bold italic is bold then standout (reverse) on linux and vt100.
+    #[test]
+    fn attributes_follow_the_terminals_capabilities() {
+        use crate::cells::{BLINK, BOLD, DIM, HIDDEN, INVERSE, ITALIC, UNDERLINE};
+        const ALL: u16 = BOLD | DIM | ITALIC | UNDERLINE | INVERSE | BLINK | HIDDEN;
+        let _t = TestEntries::new(&[
+            ("linux", &["bold=\\E[1m", "dim=\\E[2m", "blink=\\E[5m", "smul=\\E[4m", "smso=\\E[7m", "rev=\\E[7m", "kmous=\\E[M"]),
+            ("vt100", &["bold=\\E[1m10002>", "blink=\\E[5m10002>", "smul=\\E[4m10002>", "smso=\\E[7m10002>", "rev=\\E[7m10002>"]),
+            ("xterm-256color", &["bold=\\E[1m", "dim=\\E[2m", "sitm=\\E[3m", "blink=\\E[5m", "smul=\\E[4m", "smso=\\E[7m", "rev=\\E[7m", "invis=\\E[8m"]),
+            ("screen", &["bold=\\E[1m", "sitm=\\E[3m", "smso=\\E[3m", "smul=\\E[4m"]),
+        ]);
+        let fit = |term: &str, screen: bool, attrs: u16| {
+            let mut f = settled(term, "", &[], &[], "").0;
+            f.set_default_terminal(if screen { "screen-256color" } else { "tmux-256color" });
+            f.fit_attrs(attrs)
+        };
+        // linux: no sitm (italics are standout), no invis
+        assert_eq!(fit("linux", false, BOLD | ITALIC), BOLD | INVERSE);
+        assert_eq!(fit("linux", false, ALL), BOLD | DIM | UNDERLINE | INVERSE | BLINK);
+        // vt100 has no dim either (its padding is stripped from the numbers)
+        assert_eq!(fit("vt100", false, ALL), BOLD | UNDERLINE | INVERSE | BLINK);
+        // xterm has sitm and invis; screen as default-terminal asks for smso instead
+        assert_eq!(fit("xterm-256color", false, ALL), ALL);
+        assert_eq!(fit("xterm-256color", true, ITALIC), INVERSE);
+        // screen's own smso is italics (SGR 3); it has no rev, so reverse is smso too, and no
+        // dim, blink or invis
+        assert_eq!(fit("screen", false, ALL), BOLD | ITALIC | UNDERLINE | INVERSE);
+        assert_eq!(fit("screen", true, ITALIC), ITALIC);
+        // no terminfo (a Windows console): as they are
+        let _t = TestEntries::new(&[("linux", &[])]);
+        assert_eq!(fit("linux", false, ALL), ALL);
     }
 
     /// tty_term_create strips $<..> padding from every string capability (tty-term.c:599);

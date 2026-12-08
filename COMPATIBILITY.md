@@ -545,6 +545,24 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
   `\e[H\e[2J` and `\e[?1049l` where terminal-overrides give none. A client of 0.5.6 or
   earlier keeps those usual sequences, with the terminal's `smcup` and `rmcup` when it
   has both, and does not clear before `rmcup`.
+  `clear-on-attach` is read when the terminal is started and stopped, as in tmux, so a
+  client attached before `set -g clear-on-attach off` clears and does not leave the
+  alternate screen when it detaches (and the other way round): the server sends the new
+  value to the client when the option changes (`S_SCREEN`). A client of 0.5.7 or earlier
+  keeps the value it had at attach. The lock command runs on the alternate screen on
+  Unix: after stopping the terminal, the client writes `smcup`, `clear` and `E3` (as tmux
+  does, whatever `clear-on-attach` says), and `rmcup` and the usual start come after the
+  command. A Windows console runs it on the normal screen, as a console cannot take
+  sequences with its VT mode off.
+  Text attributes follow the capabilities as in tmux (tty_attributes): `bold`, `dim`,
+  `blink`, `invis` and `smul` are written only when the terminal has them, reverse is
+  `rev` else `smso`, and italics are `sitm` unless `default-terminal` is `screen` or
+  `screen-*` or the terminal has no `sitm`, where tmux writes `smso`: bold italic on linux
+  or vt100 is bold and reverse, as tmux draws it. Two differences stay. A capability that
+  is not a plain `CSI n m` sequence is drawn as the usual SGR number, and an attribute
+  change goes out as one `\e[0;..m` with the colours, where tmux writes each capability
+  and `sgr0` (`\e[m` and, with `smacs` in the entry, `\017`) separately: the terminal
+  shows the same. A Windows console, with no terminfo, gets every attribute.
   Underline colour follows `Setulc1` and `Setulc` as in tmux (tty_check_us): a colour that
   is not RGB goes out with `Setulc1`, and with `Setulc` as the RGB colour tmux converts it
   to when `Setulc1` is missing (so `Setulc@` keeps indexed colours and `Setulc1@` turns
