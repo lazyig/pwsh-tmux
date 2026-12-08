@@ -35,8 +35,12 @@ READ_RATE = float(os.environ.get('READ_RATE', '0'))
 CLK = os.sysconf('SC_CLK_TCK')
 ESC = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\|\x1b[()*+][0-~]|\x1b[ -/]*[0-~]')
 KEYS = b'jkwyz'
-# nanoseconds since the epoch (busybox date has no %N); read after the interpreter has started
-TSCMD = shlex.quote(sys.executable) + " -c 'import time;print(time.time_ns())'"
+# writes ENDMARK and, right after that write returns, the time in nanoseconds since the
+# epoch to the file given (busybox date has no %N); the interpreter starts before the write,
+# so its start-up does not count
+def endmark_cmd(ts):
+    code = f"import os,time;os.write(1,b'END'b'MARK\\n');t=time.time_ns();open({ts!r},'w').write(str(t))"
+    return shlex.quote(sys.executable) + ' -c ' + shlex.quote(code)
 ENV = dict(os.environ, TERM='xterm-256color', SHELL='/bin/sh', LANG='C.UTF-8')
 for k in ('TMUX', 'PWSH_TMUX', 'PWSH_TMUX_PANE'):
     ENV.pop(k, None)
@@ -239,7 +243,7 @@ def t_bulk(impl, what, tag):
         time.sleep(0.3)
         mk = cl.watch(rb'ENDMARK')
         c0 = impl.cpu(); t0 = time.time_ns(); b0 = cl.total
-        impl.c('new-window', '-t', 's:', '-n', 'tp', f"{src}; printf 'END''MARK\\n'; {TSCMD} > {ts}; exec cat")
+        impl.c('new-window', '-t', 's:', '-n', 'tp', f"{src}; {endmark_cmd(ts)}; exec cat")
         t1 = cl.wait_key(mk, b'ENDMARK', 300)
         # the server is still busy until the client has the last frame: let it settle
         time.sleep(0.3)
