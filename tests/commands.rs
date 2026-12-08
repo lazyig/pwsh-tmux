@@ -1265,6 +1265,9 @@ fn run_shell_paste_and_display_flags() {
     assert!(ctx.fails(&["display-message", "-p", "-F", "x", "y"]).contains("only one of -F or argument"));
     assert_eq!(ctx.ok(&["display-message", "-p", "-j", "{ \"b\": 1, \"a\": [ {\"t\": true} ] }"]), "{\"a\":[{\"t\":true}],\"b\":1}\n");
     assert!(ctx.fails(&["display-message", "-p", "-j", "{\"a\":01}"]).contains("invalid number"));
+    // (the failed `run-shell -b` above showed its message in view mode over the pane, where
+    // typed keys go to the mode)
+    ctx.ok(&["copy-mode", "-q", "-t", "r"]);
     ctx.wait_shell_ready("r");
     // paste-buffer passes control characters through vis(3) unless -S (typed at the prompt)
     ctx.ok(&["set-buffer", "x\u{1b}y"]);
