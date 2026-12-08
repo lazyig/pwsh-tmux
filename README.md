@@ -57,6 +57,19 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.5.7 matches tmux 3.8 more closely in titles, terminal features, window names
+and control mode. The outer title is checked only when tmux redraws (not on every
+output), an empty title is sent, OSC 7 is passed on, and terminal features follow the
+terminfo capabilities (mouse with `kmous`, VT100-like terminals get bpaste, focus and
+title) with `client_termfeatures` listed as tmux lists it. Attach and detach write the
+terminal's own `smcup`, `clear` and `rmcup` without terminfo padding. Automatic names
+follow tmux (an empty name is set, a pane's exit keeps the name). A control client whose
+stdout does not keep up holds its panes back instead of being disconnected after 10
+seconds, and ends with `%exit too far behind` after 300 seconds as in tmux. On Windows a
+classic console is restored on detach, and killing a pane ends the programs attached to
+its console (not those with their own console or window, nor GUI programs). Client and
+server should both be 0.5.7; restart existing servers.
+
 Version 0.5.6 lets a Windows client that is not elevated attach to the same user's server
 started elevated in another logon session (an administrator's OpenSSH login); 0.5.5 and
 earlier refused it as "owned by another user". Both need 0.5.6: restart such a server.
