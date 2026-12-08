@@ -874,6 +874,16 @@ fn control_mode_flow_and_subscriptions() {
     };
     let text = || out.lock().unwrap().clone();
     let clear = || out.lock().unwrap().clear();
+    // a command of this client that has been answered: everything the server did for the
+    // client before it (a flag set, output sent) has been written ahead of that answer. (A
+    // pause of 300 ms was not enough on a loaded machine.)
+    let mut synced = 0;
+    let mut sync = |send: &mut dyn FnMut(&str)| {
+        synced += 1;
+        let tag = format!("sync-{synced}");
+        send(&format!("display-message -p {tag}"));
+        wait_for(&tag, || text().lines().any(|l| l == tag));
+    };
     wait_for("attached", || text().contains("%session-changed"));
     // pause / continue one pane
     send(&format!("refresh-client -A '{pane}:pause'"));
@@ -881,21 +891,21 @@ fn control_mode_flow_and_subscriptions() {
     clear();
     ctx.ok(&["send-keys", "-t", "c", "echo paused-out", "Enter"]);
     wait_for("pane output", || ctx.capture("c").matches("paused-out").count() >= 2);
-    std::thread::sleep(Duration::from_millis(300));
+    sync(&mut send);
     assert!(!text().contains("%output"), "output while paused: {}", text());
     send(&format!("refresh-client -A '{pane}:continue'"));
     wait_for("%continue", || text().contains(&format!("%continue {pane}")));
     // no-output flag
     send("refresh-client -f no-output");
-    std::thread::sleep(Duration::from_millis(300));
+    sync(&mut send);
     clear();
     ctx.ok(&["send-keys", "-t", "c", "echo hidden-out", "Enter"]);
     wait_for("pane output", || ctx.capture("c").matches("hidden-out").count() >= 2);
-    std::thread::sleep(Duration::from_millis(300));
+    sync(&mut send);
     assert!(!text().contains("%output"));
     // pause-after switches to %extended-output
     send("refresh-client -f '!no-output,pause-after=5'");
-    std::thread::sleep(Duration::from_millis(300));
+    sync(&mut send);
     ctx.ok(&["send-keys", "-t", "c", "echo ext-out", "Enter"]);
     wait_for("%extended-output", || text().lines().any(|l| l.starts_with(&format!("%extended-output {pane} ")) && l.contains(" : ")));
     // subscriptions report changes
