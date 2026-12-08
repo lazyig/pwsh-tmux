@@ -69,6 +69,11 @@ pub const GLOBAL_ENV: SessId = SessId::MAX - 1;
 /// The server log is kept below this size: a larger one becomes server.log.old.
 const LOG_LIMIT: u64 = 1 << 20;
 
+/// One line of the log: the local time to the millisecond, the server's pid, the message.
+fn log_line(msg: &str, now: &chrono::DateTime<chrono::Local>) -> String {
+    format!("{} [{}] {msg}\n", now.format("%Y-%m-%d %H:%M:%S%.3f"), std::process::id())
+}
+
 pub fn log(msg: &str) {
     if let Ok(dir) = ipc::runtime_dir() {
         let path = dir.join("server.log");
@@ -77,7 +82,7 @@ pub fn log(msg: &str) {
         }
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             // one write, so the lines of servers sharing the log do not interleave
-            let _ = f.write_all(format!("[{}] {msg}\n", std::process::id()).as_bytes());
+            let _ = f.write_all(log_line(msg, &chrono::Local::now()).as_bytes());
         }
     }
 }
@@ -4066,17 +4071,20 @@ impl Server {
         let prog = procinfo::program_name(&argv[0]);
         let existing_opts = self.panes.get(&id).map(|p| p.options.clone()).unwrap_or_default();
         let title = self.panes.get(&id).map(|p| p.title.clone()).unwrap_or_else(|| self.host.clone());
+        let mut parser = vt100::Parser::new_with_callbacks(nz(rows), nz(cols), history, {
+            // screen_reinit: a new screen starts in mode 1 with extended-keys always
+            let ext_option = ext_keys_option(self.opt_server_str("extended-keys"));
+            PaneCb { ext_option, ext_keys: (ext_option == 2) as u8, ..PaneCb::default() }
+        });
+        // ConPTY passes only the ESC k introducer, not the name's ST: no window renaming
+        parser.set_esc_k_strings(!cfg!(windows));
         let previous = self.panes.insert(
             id,
             Pane {
                 id,
                 generation,
                 output,
-                parser: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), history, {
-                    // screen_reinit: a new screen starts in mode 1 with extended-keys always
-                    let ext_option = ext_keys_option(self.opt_server_str("extended-keys"));
-                    PaneCb { ext_option, ext_keys: (ext_option == 2) as u8, ..PaneCb::default() }
-                }),
+                parser,
                 input: itx,
                 master: pair.master,
                 killer,
@@ -5897,3 +5905,13 @@ fn signal_number(_name: &str) -> Option<i32> {
     None
 }
 
+
+#[cfg(test)]
+mod log_tests {
+    #[test]
+    fn log_lines_start_with_the_time() {
+        use chrono::TimeZone;
+        let t = chrono::Local.with_ymd_and_hms(2026, 12, 8, 9, 5, 7).unwrap() + chrono::Duration::milliseconds(42);
+        assert_eq!(super::log_line("hello", &t), format!("2026-12-08 09:05:07.042 [{}] hello\n", std::process::id()));
+    }
+}
