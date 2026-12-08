@@ -531,7 +531,12 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
   stands in: every TERM but `dumb`, `linux` and `vt1xx` gets mouse and strikethrough, a
   Windows console (no TERM) gets a list of modern VT features, and a removal in `-T`
   (`-T mouse@`) turns these off for the client, where tmux's `-T` removes only from its
-  own list.
+  own list. The capabilities are those of the terminfo database `infocmp` reads (on
+  macOS Homebrew's ncurses first, else /usr/bin/infocmp), as tmux uses the database of
+  the ncurses it is built with. macOS's own database is older: its xterm-256color has no
+  `smxx` and its nsterm-256color no `kmous`, so without Homebrew's ncurses those get no
+  strikethrough and no mouse unless the terminal reports them (as iTerm2 does) or
+  `terminal-features` adds them.
   Attaching and detaching write the terminal's own `smcup`, `clear` and `rmcup` (after
   terminal-overrides, with terminfo's `$<..>` padding removed) where tmux writes them, so
   a terminal without `smcup` and `rmcup` (vt100, vt220, linux, ansi) stays on its one
