@@ -348,10 +348,13 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
   in between is the one named. A `send-keys 'sleep 5' Enter` from outside whose echo
   reaches the server before the shell has forked is checked while the shell is still the
   foreground program, so the window keeps the shell's name on both (on Linux 1 to 4 of 20
-  windows are renamed in tmux 3.4 and here alike, with bash or dash as the shell). One
-  measurement on macOS showed tmux renaming 62 of 64 and this server 3 of 64; that
-  difference could not be reproduced on Linux and the macOS timing is not understood (it
-  needs a run on a Mac).
+  windows are renamed in tmux 3.4 and here alike, with bash or dash as the shell). Where
+  the echo comes in several reads (as on macOS), tmux checks the name between them: the
+  first piece is checked with the shell still running, and the change the next piece
+  brings waits for the interval, by which time the command runs. This server handles the
+  events of up to 4 ms at once and checks the names between them in the same way; before
+  0.5.8 it checked only after the burst, and on macOS renamed 3 to 5 of 64 such windows
+  where tmux renamed 60 to 62 (49 of 64 with the check between reads, in the same run).
   Popup titles (`display-popup -T`) and floating-pane titles (`new-pane -T`, as
   `select-pane -T`) go through clean_name only where 3.8 has it: a popup title never, so it
   keeps backslashes on both; a floating pane's title as above. The other escapes (tab,

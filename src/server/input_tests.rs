@@ -1271,6 +1271,30 @@ fn automatic_names_are_compared_as_expanded_and_set_cleaned() {
 }
 
 #[test]
+fn names_are_checked_between_the_reads_of_a_burst() {
+    // the echo of `sleep 5` comes in pieces: tmux checks the name after the first (the
+    // shell still runs), and the change the second brings waits for NAME_INTERVAL's
+    // timer, when the command runs; a check only after the whole burst would clear it
+    let mut f = fixture();
+    let pane = f.pane;
+    let wid = f.window_of(pane).unwrap();
+    let g = f.panes[&pane].generation;
+    f.name_known.insert((pane, g));
+    run(&mut f, &["set-option", "-w", "automatic-rename-format", "n"]);
+    // nothing changed since the last check: nothing to do between two reads
+    f.name_changed.clear();
+    assert!(!f.rename_between_reads());
+    f.name_changed.insert(pane);
+    assert!(f.rename_between_reads());
+    assert_eq!(f.windows[&wid].name, "n");
+    // the next piece: within NAME_INTERVAL, so kept for the timer, not dropped
+    f.name_changed.insert(pane);
+    assert!(!f.rename_between_reads());
+    assert!(f.name_changed.contains(&pane));
+    assert!(f.name_state[&wid].timer.is_some());
+}
+
+#[test]
 fn automatic_names_have_no_session_or_winlink_and_may_be_empty() {
     // format_window_name expands with only the window and its active pane, so session
     // and winlink formats are empty; check_window_name sets any name that differs, an

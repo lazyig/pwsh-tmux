@@ -2051,6 +2051,8 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
     let mut last_detect = Instant::now();
     // the last turn left work for the next one at once (see where it is set)
     let mut again = false;
+    // a burst turn renamed a window before its last event (see the burst loop)
+    let mut burst_renamed = false;
     loop {
         // a status-interval (or clock mode) second that has begun since the last turn is
         // drawn in a turn now: next_timeout waits for the next one
@@ -2084,6 +2086,12 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
                         None => {}
                     }
                     let Some(ev) = next_in_burst(&rx, &srv.backlog, deadline) else { break };
+                    // tmux goes round its loop, and checks the window names, between two
+                    // reads: the first piece of an echo is checked while the shell still
+                    // runs, and the piece after it is left to NAME_INTERVAL's timer, by
+                    // which time the command has started (names.c:54-105). Checking only
+                    // once after the burst would see the shell and drop the change.
+                    burst_renamed |= srv.rename_between_reads();
                     output_only &= matches!(ev, Event::PaneData(..) | Event::Drained | Event::ClientMsg(_, C_ACK, _));
                     srv.handle(ev);
                     if Instant::now() > deadline {
@@ -2106,7 +2114,7 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
         // server_client_loop: check_window_name. A window it renames has its
         // window-renamed hook and notifications fired by the next turn's change
         // detection, at once (window_set_name fires them as it sets the name).
-        again = srv.automatic_rename();
+        again = srv.automatic_rename() | std::mem::take(&mut burst_renamed);
         srv.ev.activity.clear();
         srv.control_notify();
         srv.control_throttle();
@@ -3853,6 +3861,12 @@ impl Server {
         let st = self.name_state.entry(wid).or_default();
         st.timer = Some(st.timer.map_or(retry, |t| t.min(retry)));
         false
+    }
+
+    /// [`Server::automatic_rename`] between two events of a burst, when output since the
+    /// last check changed a pane (anything else waits for the end of the turn).
+    pub(crate) fn rename_between_reads(&mut self) -> bool {
+        !self.name_changed.is_empty() && self.automatic_rename()
     }
 
     /// check_window_name for every window, each time round the loop: a window whose
