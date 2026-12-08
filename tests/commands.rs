@@ -201,7 +201,7 @@ fn buffers_and_paste() {
     assert_eq!(ctx.ok(&["show-buffer", "-b", "one"]), "first+more");
     ctx.ok(&["set-buffer", "-b", "one", "-n", "renamed"]);
     assert_eq!(ctx.ok(&["show-buffer", "-b", "renamed"]), "first+more");
-    let file = std::env::temp_dir().join(format!("pt-buf-{}.txt", std::process::id()));
+    let file = test_temp(&format!("pt-buf-{}.txt", std::process::id()));
     let fpath = file.to_string_lossy().to_string();
     ctx.ok(&["save-buffer", "-b", "renamed", &fpath]);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "first+more");
@@ -232,7 +232,7 @@ fn binary_stdin_buffers_cannot_inject_commands() {
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert!(ctx.ok(&["show-options", "-gqv", "@injected"]).is_empty());
     assert_eq!(ctx.ok(&["show-options", "-gqv", "@after-load"]).trim(), "done");
-    let output = std::env::temp_dir().join(format!("{}-buffer.bin", ctx.socket));
+    let output = ctx.temp("-buffer.bin");
     ctx.ok(&["save-buffer", output.to_str().unwrap()]);
     let saved = std::fs::read(&output).unwrap();
     std::fs::remove_file(&output).unwrap();
@@ -282,7 +282,7 @@ fn attach_starts_the_server_like_tmux() {
     assert_eq!(ctx.fails(&["attach", "-t", "nothing"]).trim(), "no sessions");
     ctx.ok(&["kill-server"]);
     let ctx = Ctx::new("attach-start-config");
-    let config = std::env::temp_dir().join(format!("{}.conf", ctx.socket));
+    let config = ctx.temp(".conf");
     std::fs::write(&config, "new-session -d -s fromcfg\n").unwrap();
     let config_path = config.to_string_lossy().into_owned();
     // "a" is attach-session's unique prefix; stdin is not a terminal, so attach itself fails
@@ -297,7 +297,7 @@ fn attach_starts_the_server_like_tmux() {
 #[test]
 fn relative_startup_config_uses_the_client_directory() {
     let ctx = Ctx::new("relative-config");
-    let directory = std::env::temp_dir().join(format!("{} config directory", ctx.socket));
+    let directory = ctx.temp(" config directory");
     std::fs::create_dir(&directory).unwrap();
     let config = directory.join("project settings.conf");
     std::fs::write(&config, "set-option -g @review-config loaded\n").unwrap();
@@ -545,7 +545,7 @@ fn keys_config_and_capture() {
     assert!(!ctx.ok(&["list-keys", "-T", "prefix"]).contains("display-message hi"));
     assert!(ctx.ok(&["list-keys", "-N"]).contains("Split window horizontally"));
     // config file in tmux syntax
-    let conf = std::env::temp_dir().join(format!("pt-conf-{}.conf", std::process::id()));
+    let conf = test_temp(&format!("pt-conf-{}.conf", std::process::id()));
     std::fs::write(
         &conf,
         "# comment\nset -g @conf loaded\nbind -n F5 { set -g @f5 pressed ; display done }\nbind -T mytab z if -F 1 { display a } 'display b'\nbind -T mytab y display-menu -T x A a {send -X history-top} B b { new-window }\nset -g status-right '#[fg=yellow]%H:%M'\n%if #{==:#{host},#{host}}\nset -g @cond yes\n%endif\n",
@@ -565,7 +565,7 @@ fn keys_config_and_capture() {
     ctx.ok(&["source-file", "-q", "/no/such/file.conf"]);
     // #{current_file} and assignments used by the next lines, as theme plugins
     // (catppuccin) rely on: source -F "#{d:current_file}/${MOD}/x.conf"
-    let dir = std::env::temp_dir().join(format!("pt-cf-{}", std::process::id()));
+    let dir = test_temp(&format!("pt-cf-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     std::fs::write(
         dir.join("main.conf"),
@@ -694,7 +694,7 @@ fn review_regressions() {
     ctx.fails(&["has-session", "-t", "solo"]);
     assert_eq!(ctx.fmt("r", "#{window_panes}"), "2");
     // run-shell / if-shell inside a sourced file run (asynchronously) in order
-    let conf = std::env::temp_dir().join(format!("pt-rv-{}.conf", std::process::id()));
+    let conf = test_temp(&format!("pt-rv-{}.conf", std::process::id()));
     // (a file with an unknown command runs none of its commands: tmux 3.8 parses the
     // whole file first)
     std::fs::write(&conf, "if-shell 'exit 0' 'set -g @rv yes' 'set -g @rv no'\nset -g @after 1\nset -g @tail ok\n").unwrap();
@@ -1534,7 +1534,7 @@ fn hidden_environment_variables() {
     assert_eq!(ctx.fmt("e:", "#{P1FIX_HID2}"), "two");
     assert_eq!(ctx.fmt("e:", "#{V/g:#{?#{m:P1FIX_*,#{environ_name}},#{environ_name}=#{environ_hidden};,}}"), "P1FIX_HID=1;P1FIX_VIS=0;");
     // not passed to new processes
-    let out = std::env::temp_dir().join(format!("p1fix-env-{}", std::process::id()));
+    let out = test_temp(&format!("p1fix-env-{}", std::process::id()));
     let cmd = format!("env > '{}'; sleep 30", out.display());
     #[cfg(unix)]
     {
@@ -1565,7 +1565,7 @@ fn message_log_jobs_and_prompt_history_types() {
     assert!(lines[0].ends_with(" command: show-messages"), "{log}");
     assert!(lines[1].ends_with(" command: display-message \"hello msg\""), "{log}");
     // cmd_print: { } blocks are printed as blocks, not as strings
-    let conf = std::env::temp_dir().join(format!("pt-msg-blocks-{}.conf", std::process::id()));
+    let conf = test_temp(&format!("pt-msg-blocks-{}.conf", std::process::id()));
     std::fs::write(&conf, "if-shell -F 1 { set -g @a 1 } { set -g @a 2 }\n").unwrap();
     ctx.ok(&["source-file", &conf.to_string_lossy()]);
     let _ = std::fs::remove_file(&conf);
@@ -1760,7 +1760,7 @@ fn format_type_follows_the_target() {
 fn bind_key_splits_separate_arguments_like_cmd_parse_from_arguments() {
     let ctx = Ctx::new("p1fix-bindsplit");
     ctx.ok(&["new-session", "-d", "-s", "s1", "sleep 100"]);
-    let dir = std::env::temp_dir().join(format!("pt-bindsplit-{}", std::process::id()));
+    let dir = test_temp(&format!("pt-bindsplit-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let conf = dir.join("c.conf");
     std::fs::write(&conf, concat!(
@@ -1796,11 +1796,16 @@ fn bind_key_splits_separate_arguments_like_cmd_parse_from_arguments() {
 
 #[test]
 fn stale_test_files_are_told_from_other_files() {
-    for name in ["pwsh-tmux-test-home-123", "pwsh-tmux-ext-ai-start-77", "pt-spawncwd-4184", "pt-buf-9.txt", "p1fix-env-12",
-        "t-cfgwait-123-4-cwd", "t-spawncwd-55-0-d", "t-wq-9-12-conf", "t-wide-last-column-1-2.bin", "t-k-1-2", "t-x-1-2 config directory"] {
+    let ctx = Ctx::new("sweep");
+    for path in [ctx.temp("-conf"), ctx.temp(".conf"), ctx.temp(" config directory"), test_temp("pt-buf-12.txt")] {
+        assert!(is_test_temp_name(&path.file_name().unwrap().to_string_lossy()), "{path:?}");
+    }
+    for name in ["pwsh-tmux-test-home-123", "pwsh-tmux-ext-ai-start-77", "pwsh-tmux-out-t-x-1-2"] {
         assert!(is_test_temp_name(name), "{name}");
     }
-    for name in ["t-notes.txt", "t-1", "tmp123", "pt-", "pt-report.pdf", "pt-x-abc", "p1fix-", "~DF1234.TMP", "rust_mozprofile", "t-a-b-c", "pwsh-tmux-1000", "pwsh-tmux-S-1-5-21-1"] {
+    // the server's runtime directory, and anything else, even shaped like a test's name
+    for name in ["pwsh-tmux-1000", "pwsh-tmux-S-1-5-21-1", "pwsh-tmux", "t-cfgwait-123-4-cwd", "pt-buf-12.txt", "t-report-2026-12.txt",
+        "t-2026-12-01.log", "t-backup-2026-12-01.zip", "pt-report-2026.pdf", "~DF1234.TMP", "tmp123"] {
         assert!(!is_test_temp_name(name), "{name}");
     }
 }
@@ -1910,7 +1915,7 @@ fn whole_command_lists_are_checked_before_running() {
     ctx.fails(&["show-options", "-gv", "@x"]);
     ctx.fails(&["show-options", "-gv", "@y"]);
     // a file: the error has its file and line, and none of the file runs
-    let dir = std::env::temp_dir().join(format!("pt-precheck-{}", std::process::id()));
+    let dir = test_temp(&format!("pt-precheck-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let conf = dir.join("c.conf");
     std::fs::write(&conf, "set -g @a 1\n\nneww -Q\nset -g @b 1\n").unwrap();
@@ -2309,7 +2314,7 @@ fn copy_mode_tables_counts_and_formats_with_the_server() {
 #[cfg(unix)]
 fn copy_mode_automatic_refresh_waits_for_selection() {
     let ctx = Ctx::new("copyrefresh");
-    let marker = std::env::temp_dir().join(&ctx.socket);
+    let marker = ctx.temp("");
     let command = format!("printf 'ready\n'; for item in first second; do while [ ! -f '{}'.$item ]; do sleep 0.02; done; printf 'out:%s\n' \"$item\"; done; sleep 100", marker.display());
     ctx.ok(&["new", "-d", "-s", "c", "-x", "40", "-y", "8", &command]);
     wait_for("ready", || ctx.capture("c").contains("ready"));
@@ -2891,7 +2896,7 @@ fn tmux_38_selection_after_hooks() {
 #[test]
 fn tmux_38_hooks_in_sourced_files() {
     let ctx = Ctx::new("hooksrc");
-    let dir = std::env::temp_dir().join(format!("{}-files", ctx.socket));
+    let dir = ctx.temp("-files");
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("lines.conf");
     std::fs::write(&file, "set -g @a 1\nset -g @b 1\nset -g @c 1\nselectw -t :99\nset -g @z 1\n").unwrap();
@@ -3179,7 +3184,7 @@ fn tmux_38_source_errors_respawn_and_control_parse() {
     use std::sync::{Arc, Mutex};
     let ctx = Ctx::new("srcerr");
     ctx.ok(&["new-session", "-d", "-s", "s"]);
-    let file = std::env::temp_dir().join(format!("{}.conf", ctx.socket));
+    let file = ctx.temp(".conf");
     std::fs::write(&file, "selectw -t :91\nset -g @x 1\n").unwrap();
     let out = ctx.command().args(["source-file", file.to_str().unwrap()]).output().unwrap();
     std::fs::remove_file(&file).unwrap();
@@ -3280,7 +3285,7 @@ fn command_line_semicolons_split_like_cmd_parse_from_arguments() {
 fn parse_errors_are_yacc_syntax_errors() {
     let ctx = Ctx::new("wq-parse-err");
     ctx.ok(&["new-session", "-d", "-s", "s", "sleep 100"]);
-    let dir = std::env::temp_dir().join(format!("{}-conf", ctx.socket));
+    let dir = ctx.temp("-conf");
     std::fs::create_dir_all(&dir).unwrap();
     let file = |name: &str, text: &str| {
         let p = dir.join(name);
@@ -3342,7 +3347,7 @@ fn control_mode_argument_errors_are_parse_errors() {
 #[test]
 fn startup_config_source_file_resolves_against_the_client_directory() {
     let ctx = Ctx::new("wq-cfg-rel");
-    let dir = std::env::temp_dir().join(format!("{}-dir", ctx.socket));
+    let dir = ctx.temp("-dir");
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     std::fs::write(dir.join("a.conf"), "source-file sub/b.conf\n").unwrap();
     std::fs::write(dir.join("sub/b.conf"), "set -g @rel 1\n").unwrap();
@@ -3422,7 +3427,7 @@ fn show_messages_terminals_lists_every_capability() {
 
 /// A file in a per-test directory, for source-file.
 fn conf_file(ctx: &Ctx, name: &str, text: &str) -> String {
-    let dir = std::env::temp_dir().join(format!("{}-conf", ctx.socket));
+    let dir = ctx.temp("-conf");
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(name);
     std::fs::write(&p, text).unwrap();
@@ -3536,7 +3541,7 @@ fn source_file_goes_on_after_errors() {
 #[test]
 fn startup_config_runs_in_the_client_directory_and_keeps_its_errors() {
     let ctx = Ctx::new("wq-cfg-run");
-    let dir = std::env::temp_dir().join(format!("{}-dir", ctx.socket));
+    let dir = ctx.temp("-dir");
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     // relative paths after an asynchronous command still resolve against the client's
     // directory (cfg_finished is set when the whole queue is done), and so do run-shell's
@@ -3664,7 +3669,7 @@ fn spawn_without_c_uses_the_command_clients_directory() {
     // new-window, split-window, new-pane and run-shell; -c may be relative to it;
     // respawn-pane keeps the pane's directory
     let ctx = Ctx::new("spawncwd");
-    let base = std::env::temp_dir().join(format!("pt-spawncwd-{}", std::process::id()));
+    let base = test_temp(&format!("pt-spawncwd-{}", std::process::id()));
     let (a, b) = (base.join("a"), base.join("b"));
     std::fs::create_dir_all(a.join("sub")).unwrap();
     std::fs::create_dir_all(&b).unwrap();
@@ -3713,7 +3718,7 @@ fn startup_config_causes_go_to_the_first_attach() {
     // (display-message too, even with -p); a control client gets %config-error after
     // %session-changed, once
     let ctx = Ctx::new("cfgcause");
-    let conf = std::env::temp_dir().join(format!("{}.conf", ctx.socket));
+    let conf = ctx.temp(".conf");
     std::fs::write(&conf, "display \"from config\"\nset -g @cfg 1\nset -g nosuchopt 1\ndisplay -p printed\n").unwrap();
     let conf_s = conf.to_string_lossy().into_owned();
     ctx.ok(&["-f", &conf_s, "new-session", "-d", "-s", "s"]);
@@ -3737,7 +3742,7 @@ fn run_shell_c_parse_error_in_the_config_is_a_cause_and_the_file_goes_on() {
     // with the file and line both in the parse error and in the cause) and does not
     // fail run-shell, so the next line of the file still runs
     let ctx = Ctx::new("cfgrunc");
-    let conf = std::env::temp_dir().join(format!("{}.conf", ctx.socket));
+    let conf = ctx.temp(".conf");
     std::fs::write(&conf, "run-shell -C 'set -g @a {'\nset -g @b 1\n").unwrap();
     let conf_s = conf.to_string_lossy().into_owned();
     ctx.ok(&["-f", &conf_s, "new-session", "-d", "-s", "s"]);
@@ -3784,7 +3789,7 @@ fn first_control_client_gets_causes_and_its_own_session_notifications() {
     // command runs; a control client without a session is notified too (its
     // control_state starts when it identifies)
     let ctx = Ctx::new("cfgfirstctl");
-    let conf = std::env::temp_dir().join(format!("{}.conf", ctx.socket));
+    let conf = ctx.temp(".conf");
     std::fs::write(&conf, "set -g nosuch 1\n").unwrap();
     let f = conf.to_string_lossy().into_owned();
     assert_eq!(control_causes(&ctx, &["-f", &f, "-C", "new-session", "-s", "p"]), vec![
@@ -3804,7 +3809,7 @@ fn startup_config_waits_on_its_jobs_and_uses_the_starting_directory() {
     // causes after the wait are kept. While it loads, spawns and jobs start in the
     // directory of the client that started the server (server_client_get_cwd).
     let ctx = Ctx::new("cfgwait");
-    let dir = std::env::temp_dir().join(format!("{}-cwd", ctx.socket));
+    let dir = ctx.temp("-cwd");
     std::fs::create_dir_all(&dir).unwrap();
     // the real directory on Unix; on Windows the directory as given (canonicalize
     // would add \\?\)
@@ -3940,7 +3945,7 @@ fn spawn_directories_fall_back_to_home_and_resolve() {
     // directory as spawned)
     let ctx = Ctx::new("spawncwd");
     let tmp = std::env::temp_dir();
-    let dir = if cfg!(unix) { std::fs::canonicalize(tmp).unwrap() } else { tmp }.join(format!("{}-d", ctx.socket));
+    let dir = if cfg!(unix) { std::fs::canonicalize(tmp).unwrap() } else { tmp }.join(format!("pwsh-tmux-tmp-{}-d", ctx.socket));
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     let d = dir.to_string_lossy().into_owned();
     let home = common::home();
@@ -4137,7 +4142,7 @@ fn source_file_nesting_is_limited() {
     // CMD_SOURCE_FILE_DEPTH_LIMIT: a file sourcing itself stops after 50 levels
     let ctx = Ctx::new("srcdepth");
     ctx.ok(&["new-session", "-d", "-s", "d"]);
-    let conf = std::env::temp_dir().join(format!("{}-loop.conf", ctx.socket));
+    let conf = ctx.temp("-loop.conf");
     let path = conf.to_string_lossy().replace('\\', "/");
     std::fs::write(&conf, format!("set -ga @n x\nsource '{path}'\n")).unwrap();
     let err = ctx.fails(&["source-file", &path]);
@@ -4185,12 +4190,12 @@ fn hex_key_names_and_key_tables() {
 fn quiet_source_and_empty_load_buffer() {
     let ctx = Ctx::new("srcq");
     ctx.ok(&["new-session", "-d", "-s", "a"]);
-    let missing = std::env::temp_dir().join(format!("{}-missing.conf", ctx.socket));
+    let missing = ctx.temp("-missing.conf");
     let missing = missing.to_string_lossy().replace('\\', "/");
     ctx.ok(&["source-file", "-q", &missing]);
     assert!(ctx.fails(&["source-file", &missing]).contains("No such file or directory"));
     // an empty file sets no buffer and its name is not checked
-    let empty = std::env::temp_dir().join(format!("{}-empty.txt", ctx.socket));
+    let empty = ctx.temp("-empty.txt");
     std::fs::write(&empty, b"").unwrap();
     ctx.ok(&["load-buffer", "-b", "q\tz", &empty.to_string_lossy()]);
     assert_eq!(ctx.ok(&["list-buffers"]), "");
@@ -4429,8 +4434,7 @@ fn pane_output_that_widens_a_cell_in_the_last_column_leaves_the_server_running()
             // conhost sends a console title as OSC 0, whatever its screen and its own
             // parser hold. The pane waits for pipe-pane, and gives conhost time to send
             // the output before the title.
-            let tmp = std::env::temp_dir();
-            let (go, piped) = (tmp.join(format!("{}-go{i}", ctx.socket)), tmp.join(format!("{}-piped{i}.bin", ctx.socket)));
+            let (go, piped) = (ctx.temp(&format!("-go{i}")), ctx.temp(&format!("-piped{i}.bin")));
             let _ = std::fs::remove_file(&go);
             let _ = std::fs::remove_file(&piped);
             let title = format!("pwsh-tmux-consumed-{i}");
@@ -4617,7 +4621,7 @@ fn a_dead_pane_keeps_its_window_name_and_names_its_command() {
 #[test]
 fn respawn_keeps_the_panes_shell() {
     let ctx = Ctx::new("respawnshell");
-    let dir = std::env::temp_dir().join(format!("{}-shell", ctx.socket));
+    let dir = ctx.temp("-shell");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let other = dir.join("othersh");

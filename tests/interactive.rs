@@ -2199,7 +2199,7 @@ fn send_keys_k_binding_errors_show_at_once_and_log_their_key() {
     assert!(pos("key F6: select-pane -t nosuch") > pos("message: Can't find pane: nosuch"), "{log}");
     assert_eq!(ctx.fmt("w", "[#{@never}]"), "[]");
     // a source-file error from a pressed binding goes to the status line too
-    let dir = std::env::temp_dir().join(format!("{}-src", ctx.socket));
+    let dir = ctx.temp("-src");
     std::fs::create_dir_all(&dir).unwrap();
     let conf = dir.join("bad.conf");
     std::fs::write(&conf, "set -g @a A ; select-pane -t nosuch ; set -g @a never\nset -g @b B\n").unwrap();
@@ -2462,7 +2462,7 @@ fn prompt_answers_stay_in_the_quotes_of_the_shell_that_runs_them() {
     } else {
         "test 'A%%' = \\\"$PT_Q%2\\\""
     };
-    let dir = std::env::temp_dir().join(format!("{}-quotes", ctx.socket));
+    let dir = ctx.temp("-quotes");
     std::fs::create_dir_all(&dir).unwrap();
     let conf = dir.join("quotes.conf");
     // (\$ keeps the parser from expanding the variable itself)

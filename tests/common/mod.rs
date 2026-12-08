@@ -66,27 +66,22 @@ fn sweep_stale_test_files() {
     }
 }
 
-/// Whether a name in the temporary directory is one the tests make: a `pwsh-tmux-` name
-/// of theirs (not the server's runtime directory `pwsh-tmux-UID`, which a test must never
-/// remove), a
-/// `pt-NAME-PID` or `p1fix-NAME-PID` file (with an extension), or one named after a
-/// [`Ctx`] socket, `t-NAME-PID-SEQ` with a suffix (`-conf`, `.conf`, ` config directory`).
+/// A file or directory of a test in the temporary directory: named so that the tests'
+/// own sweep finds it ([`is_test_temp_name`]) and nothing else matches.
+#[allow(dead_code)]
+pub fn test_temp(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("{TEMP_PREFIX}{name}"))
+}
+const TEMP_PREFIX: &str = "pwsh-tmux-tmp-";
+
+/// Whether a name in the temporary directory is one the tests make: their `pwsh-tmux-`
+/// names, never the server's runtime directory `pwsh-tmux-UID` (or SID), which a test must
+/// not remove, nor any other file.
 #[allow(dead_code)]
 pub fn is_test_temp_name(name: &str) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    const OURS: [&str; 8] = ["pwsh-tmux-test-home-", "pwsh-tmux-ext-", "pwsh-tmux-it-started-", "pwsh-tmux-slow-", "pwsh-tmux-ctlthrottle-",
-        "pwsh-tmux-ctlpause-", "pwsh-tmux-out-", "pwsh-tmux-render-check-"];
-    if OURS.iter().any(|p| name.starts_with(p)) {
-        return true;
-    }
-    let base = name.split(['.', ' ']).next().unwrap_or_default();
-    if let Some(rest) = base.strip_prefix("pt-").or_else(|| base.strip_prefix("p1fix-")) {
-        return rest.rsplit_once('-').is_some_and(|(word, pid)| !word.is_empty() && digits(pid));
-    }
-    // t-NAME-PID-SEQ, then nothing or -SUFFIX
-    let Some(rest) = base.strip_prefix("t-") else { return false };
-    let parts: Vec<&str> = rest.split('-').collect();
-    (1..parts.len().saturating_sub(1)).any(|i| digits(parts[i]) && digits(parts[i + 1]))
+    const OURS: [&str; 9] = [TEMP_PREFIX, "pwsh-tmux-test-home-", "pwsh-tmux-ext-", "pwsh-tmux-it-started-", "pwsh-tmux-slow-",
+        "pwsh-tmux-ctlthrottle-", "pwsh-tmux-ctlpause-", "pwsh-tmux-out-", "pwsh-tmux-render-check-"];
+    OURS.iter().any(|p| name.starts_with(p))
 }
 
 /// The environment every launch of the binary gets: the empty home, no XDG config or
@@ -224,6 +219,12 @@ impl Ctx {
         self.ok(&["send-keys", "-t", target, "-l", sh("echo pt-$((6*7))", "echo pt-$(6*7)")]);
         self.ok(&["send-keys", "-t", target, "Enter"]);
         wait_for(&format!("a shell reading keys in {target}"), || self.capture(target).lines().any(|l| l.trim_end() == "pt-42"));
+    }
+
+    /// [`test_temp`] named after this context's socket and `suffix`.
+    #[allow(dead_code)]
+    pub fn temp(&self, suffix: &str) -> std::path::PathBuf {
+        test_temp(&format!("{}{suffix}", self.socket))
     }
 
     pub fn capture(&self, target: &str) -> String {
