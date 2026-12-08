@@ -5827,6 +5827,14 @@ impl Server {
                     self.apply_layout(w);
                 }
             }
+            // tty_start_tty and tty_stop_tty read it when they run: a client that detaches
+            // after the change clears and leaves the screen by the new value
+            "clear-on-attach" => {
+                let clear = options::is_on(self.opt_server_str("clear-on-attach"));
+                for c in self.clients.values().filter(|c| c.attached && c.control == 0 && c.ident.as_ref().is_some_and(|i| i.attach_clear)) {
+                    c.send(S_SCREEN, &c.screen_payload(clear));
+                }
+            }
             // session_update_history: every pane of every session takes the new limit
             "history-limit" => {
                 let mut sids: Vec<SessId> = self.sessions.keys().copied().collect();

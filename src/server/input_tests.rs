@@ -2603,3 +2603,24 @@ fn the_title_needs_tsl_and_fsl_not_the_title_feature() {
         assert_eq!(out.contains("\x1b]7;file://h/p\x07"), want, "{feats} {caps:?}: {out:?}");
     }
 }
+
+#[test]
+fn clear_on_attach_change_reaches_the_attached_client_for_its_detach() {
+    // tmux reads clear-on-attach when the tty starts and stops (tty.c:357, 487, 512), so a
+    // client attached before the option changed has to learn the new value
+    let mut f = fixture(); let sid = f.sid;
+    let c = f.clients.get_mut(&1).unwrap();
+    c.ident = Some(Identity { cols: 80, rows: 24, tty: true, cwd: String::new(), term: "screen-256color".into(), pid: 0, ctx_pane: None, utf8: true, env: Vec::new(), exit_status: true, attach_clear: true });
+    c.term_caps = features::Caps::from_infocmp("screen-256color|x,\n\tclear=\\E[H\\E[J,\n\tE3=\\E[3J,\n\trmcup=\\E[?1049l,\n\tsmcup=\\E[?1049h,\n");
+    let screens = |f: &Fixture| f.output.try_iter().filter(|fr| fr[0] == S_SCREEN).map(|fr| fr[5..].to_vec()).collect::<Vec<_>>();
+    f.clients.get_mut(&1).unwrap().attached = false;
+    f.output.try_iter().for_each(drop);
+    f.attach_client(1, sid);
+    assert_eq!(screens(&f), [b"on\0\x1b[?1049h\0\x1b[?1049l\0\x1b[H\x1b[J\0\x1b[3J".to_vec()]);
+    run(&mut f, &["set", "-g", "clear-on-attach", "off"]);
+    assert_eq!(screens(&f), [b"off\0\x1b[?1049h\0\x1b[?1049l\0\x1b[H\x1b[J\0\x1b[3J".to_vec()]);
+    // a client of an older release is told nothing it would not know
+    f.clients.get_mut(&1).unwrap().ident.as_mut().unwrap().attach_clear = false;
+    run(&mut f, &["set", "-g", "clear-on-attach", "on"]);
+    assert!(screens(&f).is_empty());
+}

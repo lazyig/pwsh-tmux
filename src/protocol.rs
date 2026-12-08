@@ -92,6 +92,14 @@ pub const S_SHUTDOWN: u8 = 18;
 /// yet written (it counts as written for C_ACK). Sent before "%exit too far behind",
 /// as tmux discards the output it holds for such a client (control_discard).
 pub const S_DISCARD: u8 = 19;
+/// The terminal client's screen sequences as of now, to a client that sent CAP_ATTACH_CLEAR
+/// (one of an older release ignores it): "on" or "off" (clear-on-attach, which tmux reads
+/// whenever it starts or stops the tty, not when the client attaches), then NUL-separated the
+/// terminal's smcup, rmcup, clear and E3, written as they are (an empty one is none). Sent
+/// after S_ATTACHED when it cannot say it all (clear-on-attach off), and when the option
+/// changes. The client also writes smcup, clear and E3 after stopping the tty for a lock
+/// (server_lock_client) from it.
+pub const S_SCREEN: u8 = 20;
 
 const MAX_FRAME: usize = 64 << 20;
 pub const MAX_CLIENT_FRAME: usize = 1 << 20;
