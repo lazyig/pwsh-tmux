@@ -1833,15 +1833,17 @@ mod tests {
         n.set_size(1, Some(29), None, r(80, 24));
         assert!(n.resize_pane(1, Dir::Right, 50, r(80, 24), true));
         assert_eq!(widths(&n, r(80, 24)), [(1, 24), (76, 24), (1, 24)]);
-        // layout_spread_out: only panes count, so a column of panes is left alone
+        // layout_spread_out: a column of panes counts as one of the root's cells (tmux
+        // 3.8a, issue 5776; 3.8 counted panes only and left this alone)
         let mut n = Node::Leaf(0);
         n.split(0, 1, true);
         n.split(1, 2, false);
         n.set_size(0, Some(78), None, r(80, 24));
-        assert!(!n.spread(0, r(80, 24)));
-        // the column is even already and the root has one pane: nothing changes
+        assert!(n.spread(0, r(80, 24)));
+        assert_eq!(widths(&n, r(80, 24)), [(40, 24), (39, 12), (39, 11)]);
+        // the column and the root are even already: nothing changes
         assert!(!n.spread(1, r(80, 24)));
-        assert_eq!(widths(&n, r(80, 24)), [(78, 24), (1, 12), (1, 11)]);
+        assert_eq!(widths(&n, r(80, 24)), [(40, 24), (39, 12), (39, 11)]);
     }
 
     #[test]
@@ -2224,9 +2226,11 @@ mod tests {
         assert_eq!(rect_of(&t, a, 1), first, "unrelated group must stay unchanged");
         let col: Vec<u16> = r[3..].iter().map(|(_, r)| r.h).collect();
         assert_eq!(col, vec![16, 15, 15]);
-        // already even siblings: the parent's panes are spread (tmux counts only panes)
+        // already even siblings: the parent's cells are spread, the column one of them
+        // (layout_cell_has_tiled_child)
         assert!(t.spread(5, a), "already even siblings: spread the parent group");
-        assert_eq!(rect_of(&t, a, 1).w, 46);
+        let widths: Vec<u16> = [1, 2, 3, 4].iter().map(|&p| rect_of(&t, a, p).w).collect();
+        assert_eq!(widths, [39, 39, 39, 39]);
         assert_eq!(t.panes(), vec![1, 2, 3, 4, 5, 6]);
         assert_cover(&t, a);
         let mut l = Node::Leaf(1);
@@ -2548,18 +2552,16 @@ impl TCell {
     }
 
     /// layout_spread_cell: each child the same size, the remainder to the first ones.
-    /// As in tmux only panes count (layout_cell_is_tiled is false for a cell of cells), so
-    /// a cell with fewer than two panes is left alone. tmux then shares out the whole
-    /// size among the panes, over what the cells of cells already take; here the panes
-    /// share what those leave.
+    /// The children are the panes and the cells of cells with a tiled pane
+    /// (layout_cell_has_tiled_child, tmux 3.8a, issue 5776; cells of floating panes
+    /// only are not in the tree), so nested splits take their share of the size.
     fn spread_cell(&mut self) -> bool {
-        let number = self.kids.iter().filter(|k| k.pane.is_some()).count() as i32;
+        let number = self.kids.len() as i32;
         if self.pane.is_some() || number <= 1 {
             return false;
         }
         let horizontal = self.horizontal;
-        let others: i32 = self.kids.iter().filter(|k| k.pane.is_none()).map(|k| 1 + if horizontal { k.sx } else { k.sy }).sum();
-        let size = if horizontal { self.sx } else { self.sy } - others;
+        let size = if horizontal { self.sx } else { self.sy };
         if size < number - 1 {
             return false;
         }
@@ -2569,7 +2571,7 @@ impl TCell {
         }
         let mut remainder = size - number * (each + 1) + 1;
         let mut changed = false;
-        for k in self.kids.iter_mut().filter(|k| k.pane.is_some()) {
+        for k in self.kids.iter_mut() {
             let mut change = each - if horizontal { k.sx } else { k.sy };
             if remainder > 0 {
                 change += 1;

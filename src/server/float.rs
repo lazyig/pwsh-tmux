@@ -1443,6 +1443,53 @@ mod tests {
     }
 
     #[test]
+    fn spreading_counts_split_cells_with_tiled_panes_and_not_floating_ones() {
+        // regress/layout-spread.sh (tmux 3.8a, issue 5776): select-layout -E counts a
+        // cell of cells with a tiled pane, not a floating pane or a cell of only
+        // floating panes, and leaves the floating panes where they are
+        let (mut srv, _ev) = server();
+        let id = |out: String| out.trim().to_string();
+        for (axis, cross) in [("-h", "-v"), ("-v", "-h")] {
+            let format = if axis == "-h" { "#{pane_width} #{pane_left} #{pane_height} #{pane_top}" } else { "#{pane_height} #{pane_top} #{pane_width} #{pane_left}" };
+            for number in [2, 3] {
+                for floating in [false, true] {
+                    let session = format!("spread{axis}-{number}-{floating}");
+                    let p0 = id(ok(&mut srv, &["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", &session, "-x", "200", "-y", "200"]));
+                    let p1 = id(ok(&mut srv, &["split-window", "-d", "-P", "-F", "#{pane_id}", axis, "-t", &p0]));
+                    let (mut target, mut first, mut last) = (p1.clone(), 100, 99);
+                    if number == 3 {
+                        target = id(ok(&mut srv, &["split-window", "-d", "-P", "-F", "#{pane_id}", axis, "-t", &p1]));
+                        (first, last) = (66, 66);
+                    }
+                    let p2 = id(ok(&mut srv, &["split-window", "-d", "-P", "-F", "#{pane_id}", cross, "-t", &p0]));
+                    if floating {
+                        for pane in [&target, &p0] {
+                            ok(&mut srv, &["new-pane", "-d", "-t", pane, "-x", "20", "-y", "8", "-X", "10", "-Y", "5"]);
+                        }
+                        let f0 = id(ok(&mut srv, &["split-window", "-d", "-P", "-F", "#{pane_id}", axis, "-t", &target]));
+                        let f1 = id(ok(&mut srv, &["split-window", "-d", "-P", "-F", "#{pane_id}", cross, "-t", &f0]));
+                        for pane in [&f0, &f1] {
+                            ok(&mut srv, &["break-pane", "-d", "-W", "-s", pane, "-x", "20", "-y", "8", "-X", "30", "-Y", "15"]);
+                        }
+                    }
+                    let floats = |srv: &mut Server| ok(srv, &["list-panes", "-t", &session, "-f", "#{pane_floating_flag}", "-F", "#{pane_id} #{pane_width} #{pane_height} #{pane_left} #{pane_top}"]);
+                    let before = floats(&mut srv);
+                    ok(&mut srv, &["select-layout", "-E", "-t", &target]);
+                    let what = &session;
+                    assert_eq!(fmt(&srv, &p0, format), format!("{first} 0 100 0"), "{what} p0");
+                    assert_eq!(fmt(&srv, &p2, format), format!("{first} 0 99 101"), "{what} p2");
+                    assert_eq!(fmt(&srv, &p1, format), format!("{last} {} 200 0", first + 1), "{what} p1");
+                    if number == 3 {
+                        assert_eq!(fmt(&srv, &target, format), "66 134 200 0", "{what} target");
+                    }
+                    assert_eq!(floats(&mut srv), before, "{what} floating panes");
+                }
+            }
+        }
+        srv.shutdown();
+    }
+
+    #[test]
     fn float_tile_swap_and_move() {
         let (mut srv, _ev) = server();
         ok(&mut srv, &["new-session", "-d", "-s", "b", "-x", "80", "-y", "24"]);
