@@ -808,14 +808,21 @@ fn overlay_style(cell: &mut Style, over: Style) {
     }
 }
 
-/// A blank that EL (erase to end of line, default background) reproduces exactly.
 /// A link= of a style as a hyperlink: one for each URI, apart from the panes' links.
-fn style_link(uri: &str) -> std::sync::Arc<vt100::Hyperlink> {
+/// As hyperlinks_put, the URI is stored vis-encoded (utf8_stravis with
+/// VIS_OCTAL|VIS_CSTYLE) and one over MAX_HYPERLINK_URI bytes once encoded is no link:
+/// it is written to the client's terminal inside an OSC 8.
+fn style_link(uri: &str) -> Option<std::sync::Arc<vt100::Hyperlink>> {
     use std::hash::{Hash, Hasher};
+    use super::cmds::vis;
+    let uri = String::from_utf8_lossy(&vis::strvis(uri.as_bytes(), vis::OCTAL | vis::CSTYLE)).into_owned();
+    if uri.len() > 1024 {
+        return None;
+    }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     uri.hash(&mut h);
     let inner = h.finish() | (1 << 63);
-    std::sync::Arc::new(vt100::Hyperlink { inner, id: String::new(), external_id: format!("tmux{:X}", inner & 0xffff_ffff), uri: uri.to_string() })
+    Some(std::sync::Arc::new(vt100::Hyperlink { inner, id: String::new(), external_id: format!("tmux{:X}", inner & 0xffff_ffff), uri }))
 }
 
 /// tty-features.c's Hls (the hyperlinks feature).
@@ -900,6 +907,7 @@ fn title_capability(caps: &std::collections::BTreeMap<String, String>, feats: &f
     }
 }
 
+/// A blank that EL (erase to end of line, default background) reproduces exactly.
 fn erasable(c: &Cell) -> bool {
     c.text == " " && c.style.bg == Color::Default && c.style.attrs & (UNDERLINE | INVERSE | STRIKE) == 0
 }
@@ -1672,7 +1680,7 @@ impl Server {
                     // style link= (the status screen's own hyperlinks)
                     for (x, uri) in links.iter().enumerate() {
                         if let Some(uri) = uri {
-                            f.set_link(x as u16, y, Some(&style_link(uri)));
+                            f.set_link(x as u16, y, style_link(uri).as_ref());
                         }
                     }
                     status_ranges.push(tags);
@@ -2609,6 +2617,16 @@ mod display_tests {
         message_cells(&mut f, 1, "#[align=right,fill=blue]bye", Style::default());
         assert_eq!(f.cells[12..].iter().map(|c| c.text.as_str()).collect::<String>(), "         bye");
         assert_eq!(f.cells[12].style.bg, Color::Idx(4));
+    }
+    #[test]
+    fn style_links_are_vis_encoded_and_limited() {
+        let uri = |u: &str| style_link(u).map(|l| l.uri.clone());
+        assert_eq!(uri("https://example.com/a?b=c#d").as_deref(), Some("https://example.com/a?b=c#d"));
+        assert_eq!(uri("file:///한/a\x07\x1b\\\x1bP1\r").as_deref(), Some("file:///한/a\\a\\033\\\\\\033P1\\r"));
+        assert!(uri(&"a".repeat(1024)).is_some());
+        assert!(uri(&"a".repeat(1025)).is_none());
+        // the limit is on the encoded URI
+        assert!(uri(&"\x1b".repeat(257)).is_none());
     }
     #[test]
     fn menu_and_popup_border_lines() {

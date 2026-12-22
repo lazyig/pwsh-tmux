@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 
 pub(crate) mod json;
 pub(crate) mod sort;
-mod vis;
+pub(crate) mod vis;
 
 /// The names of all commands, for prompt completion.
 pub fn command_names() -> impl Iterator<Item = &'static str> {
