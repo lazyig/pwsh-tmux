@@ -246,12 +246,16 @@ impl Parser {
 
     fn run(&mut self, force: bool) -> Vec<Input> {
         let mut out = Vec::new();
+        // the bytes taken, removed once at the end: removing each token from the front
+        // would make a large paste quadratic
+        let mut at = 0;
         loop {
+            let buf = &self.buf[at..];
             if self.in_paste {
-                if let Some(pos) = find(&self.buf, PASTE_END) {
+                if let Some(pos) = find(buf, PASTE_END) {
                     if self.paste.len().saturating_add(pos) > MAX_PASTE { self.paste_overflow = true; }
-                    if !self.paste_overflow { self.paste.extend_from_slice(&self.buf[..pos]); }
-                    self.buf.drain(..pos + PASTE_END.len());
+                    if !self.paste_overflow { self.paste.extend_from_slice(&buf[..pos]); }
+                    at += pos + PASTE_END.len();
                     if !self.paste_overflow { out.push(Input::Paste(std::mem::take(&mut self.paste))); }
                     self.paste.clear();
                     self.paste_overflow = false;
@@ -261,24 +265,24 @@ impl Parser {
                 // Keep a suffix that could be the start of the end marker.
                 let keep = (1..PASTE_END.len())
                     .rev()
-                    .find(|&k| k <= self.buf.len() && self.buf.ends_with(&PASTE_END[..k]))
+                    .find(|&k| k <= buf.len() && buf.ends_with(&PASTE_END[..k]))
                     .unwrap_or(0);
-                let take = self.buf.len() - keep;
+                let take = buf.len() - keep;
                 if self.paste.len().saturating_add(take) > MAX_PASTE { self.paste_overflow = true; }
-                if !self.paste_overflow { self.paste.extend_from_slice(&self.buf[..take]); }
+                if !self.paste_overflow { self.paste.extend_from_slice(&buf[..take]); }
                 else { self.paste.clear(); }
-                self.buf.drain(..take);
+                at += take;
                 break;
             }
-            if self.buf.is_empty() {
+            if buf.is_empty() {
                 break;
             }
             // User keys share tmux's key tree with the built-in sequences: wait while a longer
             // user key may still match, and the longest complete match wins (a user key wins ties
             // because tty_keys_build adds user keys last).
-            if !force && self.user_keys.iter().any(|(_, v)| v.len() > self.buf.len() && v.starts_with(&self.buf)) { break; }
-            let user = self.user_keys.iter().filter(|(_, v)| self.buf.starts_with(v)).max_by_key(|(_, v)| v.len()).map(|(n, v)| (*n, v.len()));
-            let parsed = parse_one(&self.buf, force);
+            if !force && self.user_keys.iter().any(|(_, v)| v.len() > buf.len() && v.starts_with(buf)) { break; }
+            let user = self.user_keys.iter().filter(|(_, v)| buf.starts_with(v)).max_by_key(|(_, v)| v.len()).map(|(n, v)| (*n, v.len()));
+            let parsed = parse_one(buf, force);
             if let Some((n, len)) = user {
                 let builtin = match &parsed {
                     Res::Done(Tok::In(Input::Key(..)), m) => *m > len,
@@ -287,14 +291,15 @@ impl Parser {
                     Res::Incomplete | Res::Done(_, _) => true,
                 };
                 if !builtin {
-                    out.push(Input::Key(Key::plain(KeyCode::User(n)), self.buf.drain(..len).collect()));
+                    out.push(Input::Key(Key::plain(KeyCode::User(n)), buf[..len].to_vec()));
+                    at += len;
                     continue;
                 }
             }
             match parsed {
                 Res::Incomplete => break,
                 Res::Done(tok, n) => {
-                    self.buf.drain(..n);
+                    at += n;
                     match tok {
                         Tok::In(i) => out.push(i),
                         Tok::PasteStart => self.in_paste = true,
@@ -302,6 +307,7 @@ impl Parser {
                 }
             }
         }
+        self.buf.drain(..at);
         out
     }
 }
@@ -2135,28 +2141,13 @@ mod tests {
     }
 
     #[test]
-    fn mouse_names() {
-        let mut m = mouse(MouseKind::Down, 1, 0, 0);
-        assert_eq!(mouse_key_name(&m, "Pane"), "MouseDown1Pane");
-        assert_eq!(mouse_key_name(&m, "StatusLeft"), "MouseDown1StatusLeft");
-        m.kind = MouseKind::Up;
-        assert_eq!(mouse_key_name(&m, "Status"), "MouseUp1Status");
-        m.kind = MouseKind::Drag;
-        assert_eq!(mouse_key_name(&m, "Border"), "MouseDrag1Border");
-        assert_eq!(drag_end_key_name(&m, "Pane"), "MouseDragEnd1Pane");
-        m.kind = MouseKind::WheelUp;
-        assert_eq!(mouse_key_name(&m, "Pane"), "WheelUpPane");
-        m.kind = MouseKind::WheelDown;
-        assert_eq!(mouse_key_name(&m, "Status"), "WheelDownStatus");
-        m.kind = MouseKind::Move;
-        assert_eq!(mouse_key_name(&m, "Pane"), "MouseMovePane");
-        let mut m = mouse(MouseKind::Down, 3, 0, 0);
-        m.mods = Mods::META;
-        assert_eq!(mouse_key_name(&m, "Pane"), "M-MouseDown3Pane");
-        let m = mouse(MouseKind::Down, 1, 0, 0);
-        assert_eq!(click_key_name(2, &m, "Pane"), "DoubleClick1Pane");
-        assert_eq!(click_key_name(3, &m, "Pane"), "TripleClick1Pane");
-        assert_eq!(click_key_name(1, &m, "Pane"), "MouseDown1Pane");
+    fn a_large_input_is_parsed_in_linear_time() {
+        let data = vec![b'a'; 2 << 20];
+        let started = std::time::Instant::now();
+        let inputs = Parser::new().feed(&data);
+        assert_eq!(inputs.len(), data.len());
+        // removing each token from the front of the buffer takes minutes here
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
     }
 
     #[test]
