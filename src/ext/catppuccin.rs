@@ -7,7 +7,8 @@
 //! every OS.
 
 use crate::options::{self, Options};
-use crate::server::{PaneId, Server};
+use crate::server::{Pane, PaneId, Server};
+use std::collections::HashMap;
 
 /// catppuccin's directory under the builtin root.
 const DIR: &str = "pwsh-tmux-builtin:/catppuccin";
@@ -64,36 +65,90 @@ const OPTION_DEFAULTS: &[(&str, &str)] = &[
     ("@catppuccin_window_current_text", WINDOW_TEXT),
 ];
 
+/// What the theme keeps of each pane: the title it had when its shell was last seen at
+/// its prompt, which a program run after that did not set.
+#[derive(Default)]
+pub struct State {
+    seen: HashMap<PaneId, Seen>,
+}
+
+#[derive(Default)]
+struct Seen {
+    /// The title when the shell was last at its prompt.
+    prompt_title: Option<String>,
+    /// The pane's last OSC 133 prompt time (`#{pane_last_prompt_time}`).
+    prompt_time: u64,
+}
+
+/// Whether the pane's shell (a pane started with no command) is at its prompt: it is
+/// the pty's foreground process group (Unix), or the last lookup found no program under
+/// it (Windows, about once a second).
+fn at_prompt(p: &Pane) -> bool {
+    let shell = p.track.argv.is_empty() && p.dead.is_none();
+    #[cfg(unix)]
+    {
+        shell && p.pid.is_some_and(|pid| p.fg_pgrp() == Some(pid as i32))
+    }
+    #[cfg(not(unix))]
+    {
+        shell && !p.runs_child
+    }
+}
+
 /// `#{pane_program_title}`: the pane's title while a program other than its shell runs
-/// and has set one ([`program_title`]), else empty.
+/// and has set one ([`program_title`]), else empty. A title the pane already had when
+/// its shell was last at its prompt is left from before (a program that ended without
+/// setting its title back): it is not the running program's.
 pub fn format_var(srv: &Server, name: &str, pane: Option<PaneId>) -> Option<String> {
     if name != "pane_program_title" {
         return None;
     }
-    let title = pane.and_then(|id| srv.panes.get(&id)).and_then(|p| {
-        // the shell a pane started with no command is at its prompt: it is the pty's
-        // foreground process group (Unix), or has no program under it (Windows)
-        let shell = p.track.argv.is_empty() && p.dead.is_none();
-        #[cfg(unix)]
-        let at_prompt = shell && p.pid.is_some_and(|pid| p.fg_pgrp() == Some(pid as i32));
-        #[cfg(not(unix))]
-        let at_prompt = shell && p.current_cmd.eq_ignore_ascii_case(&crate::server::procinfo::program_name(&p.track.shell));
-        program_title(&p.title, &srv.host, &p.track.shell, at_prompt).map(str::to_string)
+    let title = pane.and_then(|id| Some((id, srv.panes.get(&id)?))).and_then(|(id, p)| {
+        let left = srv.ext.catppuccin.seen.get(&id).and_then(|s| s.prompt_title.as_deref()) == Some(p.title.as_str());
+        program_title(&p.title, &srv.host, &p.track.shell, at_prompt(p) || left).map(str::to_string)
     });
     Some(title.unwrap_or_default())
 }
 
+/// After a read: the title, if the shell is at its prompt now (Unix), or has just drawn
+/// it (an OSC 133 A prompt mark in this read: Windows PowerShell's with ext-defaults,
+/// or any shell's that sends them).
+pub fn pane_read(srv: &mut Server, id: PaneId) {
+    let Some(p) = srv.panes.get(&id) else { return };
+    if !p.track.argv.is_empty() {
+        return;
+    }
+    let prompt_time = p.parser.callbacks().osc.prompt_time;
+    let seen = srv.ext.catppuccin.seen.get(&id);
+    let marked = prompt_time != seen.map_or(0, |s| s.prompt_time);
+    let prompt = (marked || (cfg!(unix) && at_prompt(p))).then(|| p.title.clone());
+    if !marked && (prompt.is_none() || seen.and_then(|s| s.prompt_title.as_ref()) == prompt.as_ref()) {
+        return;
+    }
+    let state = &mut srv.ext.catppuccin.seen;
+    let s = state.entry(id).or_default();
+    s.prompt_time = prompt_time;
+    if prompt.is_some() {
+        s.prompt_title = prompt;
+    }
+    // (panes that have gone)
+    if state.len() > srv.panes.len() {
+        state.retain(|id, _| srv.panes.contains_key(id));
+    }
+}
+
 /// The title a program set, for a window's tab: none while the shell is at its prompt
-/// (what it sets, such as `user@host:~/dir`, says less than the window's name), none
-/// while the title is still a pane's first one, the host name, or the console's own,
-/// the shell's path (Windows: `C:\...\powershell.exe`, also after `Administrator: `).
-fn program_title<'a>(title: &'a str, host: &str, shell: &str, at_prompt: bool) -> Option<&'a str> {
+/// or the title is left from before (`hide`; what a shell sets, such as `user@host:~/dir`,
+/// says less than the window's name), none while the title is still a pane's first one,
+/// the host name, or the console's own, the shell's path (Windows:
+/// `C:\...\powershell.exe`, also after `Administrator: `).
+fn program_title<'a>(title: &'a str, host: &str, shell: &str, hide: bool) -> Option<&'a str> {
     let stem = |s: &str| {
         let file = s.rsplit(['\\', '/']).next().unwrap_or(s).to_ascii_lowercase();
         file.strip_suffix(".exe").map(str::to_string).unwrap_or(file)
     };
     let console = title.contains('\\') && !shell.is_empty() && stem(title) == stem(shell);
-    (!at_prompt && !title.is_empty() && title != host && !console).then_some(title)
+    (!hide && !title.is_empty() && title != host && !console).then_some(title)
 }
 
 /// Status line options set after the theme, each only while it still has tmux's

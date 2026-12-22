@@ -97,6 +97,32 @@ fn a_tab_shows_a_given_name_else_a_programs_title_else_the_automatic_name() {
     assert_eq!(plain.fmt("a", "[#{pane_program_title}]"), "[]");
 }
 
+/// A title a program set and left when it ended is not the next program's (Unix: the
+/// shell is seen at its prompt as the pty's foreground process group; on Windows the
+/// PowerShell prompt marks of ext-defaults tell it).
+#[cfg(unix)]
+#[test]
+fn a_title_left_by_a_program_that_ended_is_not_the_next_ones() {
+    let ctx = Ctx::with_ext("ctp-left");
+    ctx.ok(&["new-session", "-d", "-s", "a"]);
+    ctx.wait_shell_ready("a");
+    ctx.ok(&["send-keys", "-t", "a", "-l", "printf '\\033]2;Old task\\033\\\\'"]);
+    ctx.ok(&["send-keys", "-t", "a", "Enter"]);
+    wait_for("the title", || ctx.fmt("a", "#T") == "Old task");
+    // the shell reads keys again: it is at its prompt with that title
+    ctx.wait_shell_ready("a");
+    ctx.ok(&["send-keys", "-t", "a", "-l", "sleep 600"]);
+    ctx.ok(&["send-keys", "-t", "a", "Enter"]);
+    wait_for("sleep to run", || ctx.fmt("a", "#{pane_current_command}") == "sleep");
+    assert_eq!(ctx.fmt("a", "#T"), "Old task");
+    assert_eq!(ctx.fmt("a", "[#{pane_program_title}]"), "[]");
+    assert_ne!(ctx.fmt("a", "#{E:@catppuccin_window_text}"), " Old task");
+    // a title set while it runs is its own
+    ctx.ok(&["select-pane", "-t", "a", "-T", "New task"]);
+    assert_eq!(ctx.fmt("a", "[#{pane_program_title}]"), "[New task]");
+    assert_eq!(ctx.fmt("a", "#{E:@catppuccin_window_text}"), " New task");
+}
+
 #[test]
 fn theme_is_the_same_as_sourcing_the_files() {
     // the built-in files against the same release sourced from disk with the extensions off

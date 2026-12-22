@@ -146,6 +146,8 @@ pub struct PaneInfo {
     pub cwd_seq: u64,
     pub cmd: Option<String>,
     pub path: Option<String>,
+    /// A program runs under the pane's own process (Windows).
+    pub child: bool,
 }
 
 /// screen_reinit as terminal input: any sequence in progress is cancelled, the alternate
@@ -686,6 +688,10 @@ pub struct Pane {
     pub last_output: Instant,
     pub created: u64,
     pub current_cmd: String,
+    /// Windows: the last lookup found a program running under the pane's own process
+    /// (the shell runs a command), whatever its name.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub runs_child: bool,
     /// The directory last found (on Unix where the pane's program was last read, so a
     /// read that fails gives the last one found), reported (OSC 7) or started in.
     pub current_path: std::cell::RefCell<String>,
@@ -3130,6 +3136,9 @@ impl Server {
                 }
             }
         }
+        if !data.is_empty() {
+            crate::ext::pane_read(self, id);
+        }
         // screen_write_alternateon/off: each switch redraws (server_redraw_window_borders,
         // or popup_redraw_cb), so a 1049h and 1049l in one read still do
         let screen = self.panes[&id].screen();
@@ -3780,7 +3789,7 @@ impl Server {
         let mut req = Vec::new();
         for p in self.panes.values().filter(|p| p.dead.is_none()) {
             keys.push((p.pid, p.fg_pgrp()));
-            req.push(PaneInfo { id: p.id, generation: p.generation, pid: p.pid, cwd_seq: p.cwd_seq, cmd: None, path: None });
+            req.push(PaneInfo { id: p.id, generation: p.generation, pid: p.pid, cwd_seq: p.cwd_seq, cmd: None, path: None, child: false });
         }
         if req.is_empty() {
             return;
@@ -3788,10 +3797,11 @@ impl Server {
         let tx = self.tx.clone();
         let spawned = thread::Builder::new().name("pane-info".into()).spawn(move || {
             // always answer, so a failed lookup does not stop later ones
-            let found = std::panic::catch_unwind(|| procinfo::pane_programs(&keys)).unwrap_or_default();
-            for (r, (cmd, path)) in req.iter_mut().zip(found) {
+            let found = std::panic::catch_unwind(|| procinfo::pane_programs_and_children(&keys)).unwrap_or_default();
+            for (r, (cmd, path, child)) in req.iter_mut().zip(found) {
                 r.cmd = cmd;
                 r.path = path;
+                r.child = child;
             }
             let _ = tx.send(Event::PaneInfo(req));
         });
@@ -3808,6 +3818,9 @@ impl Server {
             // (tmux reads these as it checks the name: a change found here is checked
             // like output)
             let mut changed = self.name_known.insert((r.id, r.generation));
+            if r.cmd.is_some() {
+                p.runs_child = r.child;
+            }
             if let Some(c) = r.cmd.filter(|c| *c != p.current_cmd) {
                 p.current_cmd = c;
                 // (on Unix the name check reads the program itself, as tmux does)
@@ -4153,6 +4166,7 @@ impl Server {
                 last_output: Instant::now(),
                 created: now,
                 current_cmd: prog,
+                runs_child: false,
                 // the process's directory (osdep_get_cwd): "sub/.." or "/." resolved
                 current_path: std::cell::RefCell::new(if cfg!(unix) { std::fs::canonicalize(&dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or(dir) } else { dir }),
                 cwd_seq: 0,

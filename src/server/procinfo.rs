@@ -402,19 +402,40 @@ pub fn program_name(argv0: &str) -> String {
 /// Windows it is the deepest descendant of the pane's shell, found in one process
 /// snapshot shared by all panes. This can be slow on a busy system, so the server calls
 /// it off its main thread.
+#[cfg(all(test, unix))]
 pub fn pane_programs(panes: &[(Option<u32>, Option<i32>)]) -> Vec<(Option<String>, Option<String>)> {
+    pane_programs_and_children(panes).into_iter().map(|(name, cwd, _)| (name, cwd)).collect()
+}
+
+/// [`pane_programs`], and whether a program runs under the pane's own process (Windows:
+/// it has a descendant other than a console host; on Unix always false, where the pty's
+/// foreground process group says it).
+pub fn pane_programs_and_children(panes: &[(Option<u32>, Option<i32>)]) -> Vec<(Option<String>, Option<String>, bool)> {
     #[cfg(unix)]
     {
-        panes.iter().map(|&(pid, fg_pgrp)| fg_pgrp.map(|p| p as u32).or(pid).map_or((None, None), |p| unix_program(p, true))).collect()
+        panes
+            .iter()
+            .map(|&(pid, fg_pgrp)| {
+                let (name, cwd) = fg_pgrp.map(|p| p as u32).or(pid).map_or((None, None), |p| unix_program(p, true));
+                (name, cwd, false)
+            })
+            .collect()
     }
     #[cfg(windows)]
     {
         if panes.iter().all(|(pid, _)| pid.is_none()) {
-            return vec![(None, None); panes.len()];
+            return vec![(None, None, false); panes.len()];
         }
         let table = win::snapshot();
         // the working directory comes from the shell's OSC 7 reports instead
-        panes.iter().map(|&(pid, _)| (pid.and_then(|p| table.deepest_descendant(p)).map(|n| program_name(&n)), None)).collect()
+        panes
+            .iter()
+            .map(|&(pid, _)| {
+                let deepest = pid.and_then(|p| table.deepest(p));
+                let child = deepest.as_ref().is_some_and(|(d, _)| Some(*d) != pid);
+                (deepest.map(|(_, n)| program_name(&n)), None, child)
+            })
+            .collect()
     }
 }
 
@@ -670,7 +691,13 @@ impl ProcessTable {
 
     /// Executable name of the deepest descendant of `root` (the latest found among
     /// equally deep ones), ignoring console hosts; `root` itself when it has none.
+    #[cfg(test)]
     pub fn deepest_descendant(&self, root: u32) -> Option<String> {
+        self.deepest(root).map(|(_, name)| name)
+    }
+
+    /// [`deepest_descendant`](Self::deepest_descendant) with its PID.
+    pub fn deepest(&self, root: u32) -> Option<(u32, String)> {
         let mut best = (0usize, root);
         let hosts = |_: u32, n: &str| n.eq_ignore_ascii_case("conhost.exe") || n.eq_ignore_ascii_case("openconsole.exe");
         for (pid, depth) in self.descendants(root, None, &hosts) {
@@ -678,7 +705,7 @@ impl ProcessTable {
                 best = (depth, pid);
             }
         }
-        self.names.get(&best.1).cloned()
+        self.names.get(&best.1).map(|n| (best.1, n.clone()))
     }
 
     /// Whether `pid` owns a console of its own: a console host (conhost.exe or
@@ -775,6 +802,11 @@ mod table_tests {
         assert_eq!(t.deepest_descendant(10).as_deref(), Some("vim.exe"));
         assert_eq!(t.deepest_descendant(20).as_deref(), Some("esbuild.exe"));
         assert_eq!(t.deepest_descendant(30).as_deref(), Some("pwsh.exe"));
+        // a shell with nothing under it is its own deepest: told from one running a shell
+        // of the same name by its PID
+        assert_eq!(t.deepest(30), Some((30, "pwsh.exe".to_string())));
+        let nested = table(&[(30, 1, "pwsh.exe"), (31, 30, "OpenConsole.exe"), (32, 30, "pwsh.exe")], &[]);
+        assert_eq!(nested.deepest(30), Some((32, "pwsh.exe".to_string())));
     }
 
     #[test]

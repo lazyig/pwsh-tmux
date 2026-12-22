@@ -115,12 +115,22 @@ A window's tab shows, on every platform:
 set -g @catppuccin_window_text " #{?automatic-rename,#{?pane_program_title,#{pane_program_title},#W},#W}"
 ```
 
-`#{pane_program_title}` is the pane's title, and empty while the pane's shell is at its
-prompt (it runs nothing; what a shell sets, such as `user@host:~/dir`, says less than the
-window's name), while the title is still the host name (a pane's first title), or while
-it is the console's own on Windows (the shell's path, `C:\...\powershell.exe`). A pane
-started with a command (`new-window claude`) has no shell: its title counts while it
-runs. This is pwsh-tmux's, not tmux's: tmux has no such variable.
+`#{pane_program_title}` is the pane's title, and empty:
+
+- while the pane's shell is at its prompt (it runs nothing; what a shell sets, such as
+  `user@host:~/dir`, says less than the window's name). On Linux and macOS that is when
+  the shell is the terminal's foreground process group; on Windows when no program runs
+  under it (looked up about once a second, so also a `powershell` run from PowerShell
+  counts as a program);
+- while the title is the one the pane had when its shell was last at its prompt: a
+  program that ended left it, and the program running now has not set one. On Linux and
+  macOS this is seen at each read of the pane's output; on Windows at each prompt mark
+  (OSC 133 A, which ext-defaults has PowerShell send), or any shell's that sends them;
+- while the title is still the host name (a pane's first title), or the console's own on
+  Windows (the shell's path, `C:\...\powershell.exe`).
+
+A pane started with a command (`new-window claude`) has no shell: its title counts while
+it runs. This is pwsh-tmux's, not tmux's: tmux has no such variable.
 
 catppuccin's own default is `#T`, the pane title, also with the plugin in tmux: a window
 renamed by `automatic-rename`, `rename-window` or `new-window -n` looks the same, the tab

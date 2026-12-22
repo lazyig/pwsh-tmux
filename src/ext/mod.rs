@@ -19,6 +19,7 @@
 //! | [`tick`], [`deadline`] | `Server::timers`, `Server::next_timeout` | periodic work, when it is due |
 //! | [`park_queue`] | `Server::run_queue_inner`, an `ext-wait` error | a command that waits (`ai-wait`, `ai-run -w`) |
 //! | [`pane_output`] | `Server::pane_data`, after the output is parsed | wakes waits on that pane |
+//! | [`pane_read`] | `Server::pane_data`, after the read's title and name are applied | ext-catppuccin: the title left from before a program |
 //! | [`pane_exited`] | `Server::pane_exited`, before the pane is handled | wakes waits on that pane (continued after it is handled) |
 //! | [`holds_queue`] | `Server::client_blocked` | a client's queue waits in `ai-wait`, `ai-run -w` |
 //! | [`client_lost`] | `Server::client_gone`, after wait-for's | drops the client's waits |
@@ -363,6 +364,15 @@ pub fn pane_output(_srv: &mut Server, _pane: PaneId) {
     }
 }
 
+/// Output was read into a pane and its title and name applied (not called for an empty
+/// read). Must be cheap.
+pub fn pane_read(_srv: &mut Server, _pane: PaneId) {
+    #[cfg(feature = "ext-catppuccin")]
+    if enabled() {
+        catppuccin::pane_read(_srv, _pane);
+    }
+}
+
 /// A pane's command exited (`status` as `Pane::dead` has it), before remain-on-exit's
 /// message is written or the pane is closed. The queues of the waits this ends: the
 /// core continues them once the pane is handled (after its pane-died or pane-exited
@@ -442,6 +452,9 @@ pub fn handle_event(_srv: &mut Server, ev: Event) {
 /// The extensions' part of the server state (`Server::ext`).
 #[derive(Default)]
 pub struct State {
+    /// ext-catppuccin: the titles left from before the programs the panes run.
+    #[cfg(feature = "ext-catppuccin")]
+    pub(crate) catppuccin: catppuccin::State,
     /// ext-ai-sessions: the agents found and the snapshot written.
     #[cfg(feature = "ext-ai-sessions")]
     pub(crate) ai: ai_sessions::State,
