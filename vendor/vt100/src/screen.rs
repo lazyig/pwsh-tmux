@@ -2034,8 +2034,10 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 self.screen.grid_mut().unwrap_above(0);
             }
             3 => {
-                let on_row = Self::on_row(&self.screen, &mut self.callbacks);
-                self.screen.grid_mut().erase_all_scrollback(on_row);
+                // screen_write_clearhistory: s->grid keeps the history while the
+                // alternate screen is on, so it goes then too
+                let callbacks = &mut self.callbacks;
+                self.screen.grid.erase_all_scrollback(|row| callbacks.on_scroll(crate::capture::RowContents(row), false));
             }
             _ => unhandled(self),
         }

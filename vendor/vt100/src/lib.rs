@@ -780,6 +780,16 @@ mod tmux_screen_tests {
     }
 
     #[test]
+    fn ed_3_clears_the_history_from_the_alternate_screen_too() {
+        let mut p = run(2, 8, "a\r\nb\r\nc\r\nd\x1b[?1049h");
+        assert_eq!(p.screen().scrollback_len(), 2);
+        p.process(b"\x1b[3J");
+        assert_eq!(p.screen().scrollback_len(), 0);
+        p.process(b"\x1b[?1049l");
+        assert_eq!((p.screen().scrollback_len(), rows(&p)), (0, alloc::vec!["c".into(), "d".into()]));
+    }
+
+    #[test]
     fn reverse_index_scrolls_only_at_the_top_of_the_region() {
         // screen_write_reverseindex: above the region on the first row nothing moves
         let p = run(6, 8, "a\r\nb\r\nc\x1b[2;5r\x1b[H\x1bM");

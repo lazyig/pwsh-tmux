@@ -201,3 +201,6 @@ Tests: lib.rs::tmux_screen_tests.
 
 Local fix: VPA (CSI d) is screen_write_cursormove: in origin mode the row counts from the
 scroll region's top and stops at its bottom. Tests: lib.rs::tmux_screen_tests.
+
+Local fix: CSI 3 J clears the normal screen's history also while the alternate screen is on
+(screen_write_clearhistory clears s->grid). Tests: lib.rs::tmux_screen_tests.
