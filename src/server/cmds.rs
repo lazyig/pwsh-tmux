@@ -5164,8 +5164,8 @@ impl Server {
                         }
                         continue;
                     }
-                    let path = self.resolve_path(ctx, &pat);
-                    let files = glob_files(&path);
+                    let (dir, rest) = self.glob_parts(ctx, &pat);
+                    let files = glob_files(&dir, &rest);
                     // cmdq_error(item, "%s: %s", strerror(ENOENT), path): the path as given
                     if files.is_empty() && !o.has('q') {
                         errors.push(format!("No such file or directory: {pat}"));
@@ -5612,6 +5612,20 @@ impl Server {
         }
         let base = self.client_cwd(ctx, None);
         std::path::Path::new(&base).join(p).to_string_lossy().into_owned()
+    }
+
+    /// [`Server::resolve_path`] for a pattern: the directory it is below, which is taken
+    /// literally, and the pattern itself.
+    fn glob_parts(&self, ctx: &Ctx, p: &str) -> (String, String) {
+        if let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+            (procinfo::home_dir().unwrap_or_default(), rest.to_string())
+        } else if p == "~" {
+            (procinfo::home_dir().unwrap_or_default(), String::new())
+        } else if std::path::Path::new(p).is_absolute() {
+            (String::new(), p.to_string())
+        } else {
+            (self.client_cwd(ctx, None), p.to_string())
+        }
     }
 
     /// server_client_get_cwd: while the configuration loads, the starting client's
@@ -6608,17 +6622,84 @@ pub fn strerror(e: &std::io::Error) -> String {
     s.split(" (os error").next().unwrap_or(&s).to_string()
 }
 
-fn glob_files(path: &str) -> Vec<String> {
-    if !path.contains(['*', '?']) {
-        return if std::path::Path::new(path).exists() { vec![path.to_string()] } else { vec![] };
+/// source-file's glob(pattern, 0): `pat` below `dir`, whose characters are literal
+/// (cmd_source_file_quote_for_glob); an empty `dir` leaves `pat` as it is.
+#[cfg(unix)]
+fn glob_files(dir: &str, pat: &str) -> Vec<String> {
+    let mut pattern = String::new();
+    for c in dir.chars() {
+        if c.is_ascii() && !c.is_ascii_alphanumeric() && c != '/' {
+            pattern.push('\\');
+        }
+        pattern.push(c);
     }
-    let p = std::path::Path::new(path);
-    let (dir, pat) = (p.parent().map(|d| d.to_path_buf()).unwrap_or_default(), p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default());
-    let mut v: Vec<String> = std::fs::read_dir(&dir)
-        .map(|rd| rd.flatten().filter(|e| fnmatch(&pat, &e.file_name().to_string_lossy())).map(|e| e.path().to_string_lossy().into_owned()).collect())
-        .unwrap_or_default();
-    v.sort();
-    v
+    if !dir.is_empty() && !pat.is_empty() {
+        if !pattern.ends_with('/') {
+            pattern.push('/');
+        }
+    }
+    pattern.push_str(pat);
+    let Ok(pattern) = std::ffi::CString::new(pattern) else { return Vec::new() };
+    let mut out = Vec::new();
+    // SAFETY: a zeroed glob_t is what glob fills; its paths are read before globfree.
+    unsafe {
+        let mut g: libc::glob_t = std::mem::zeroed();
+        if libc::glob(pattern.as_ptr(), 0, None, &mut g) == 0 {
+            for i in 0..g.gl_pathc as usize {
+                out.push(std::ffi::CStr::from_ptr(*g.gl_pathv.add(i)).to_string_lossy().into_owned());
+            }
+        }
+        libc::globfree(&mut g);
+    }
+    out
+}
+
+#[cfg(windows)]
+fn glob_files(dir: &str, pat: &str) -> Vec<String> {
+    glob_walk(dir, pat)
+}
+
+/// glob(3) where there is none (Windows, where `\` separates and escapes nothing): `*`,
+/// `?` and `[...]` in any component, a leading dot only matched by one in the pattern.
+#[cfg(any(windows, test))]
+fn glob_walk(dir: &str, pat: &str) -> Vec<String> {
+    use std::path::Path;
+    let join = |a: &str, b: &str| if a.is_empty() { b.to_string() } else { Path::new(a).join(b).to_string_lossy().into_owned() };
+    let magic = |s: &str| s.contains(['*', '?', '[']);
+    // what is before the first component with a wildcard stays as written (drive, UNC)
+    let split = pat.find(['*', '?', '[']).map(|m| pat[..m].rfind(['/', '\\']).map_or(0, |i| i + 1));
+    let Some(split) = split else {
+        let path = if pat.is_empty() { dir.to_string() } else { join(dir, pat) };
+        return if Path::new(&path).exists() { vec![path] } else { Vec::new() };
+    };
+    let prefix = if split == 0 { dir.to_string() } else { join(dir, &pat[..split]) };
+    let mut found = vec![prefix];
+    for comp in pat[split..].split(['/', '\\']) {
+        let mut next = Vec::new();
+        for base in found {
+            if comp.is_empty() {
+                // a trailing or doubled separator: directories only
+                if Path::new(&base).is_dir() {
+                    next.push(base);
+                }
+            } else if magic(comp) {
+                let Ok(rd) = std::fs::read_dir(if base.is_empty() { "." } else { &base }) else { continue };
+                next.extend(rd.flatten().filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let hit = (!name.starts_with('.') || comp.starts_with('.')) && crate::format::glob_match(comp, &name, false);
+                    hit.then(|| join(&base, &name))
+                }));
+            } else {
+                let path = join(&base, comp);
+                if Path::new(&path).exists() {
+                    next.push(path);
+                }
+            }
+        }
+        found = next;
+    }
+    found.sort();
+    found
 }
 
 /// A history row as cells (see cells::line_at).
@@ -6757,6 +6838,32 @@ pub const VAR_NAMES: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glob_matches_like_glob3() {
+        let dir = std::env::temp_dir().join(format!("pt-glob[{}]", std::process::id()));
+        for f in ["a/init.conf", "b/init.conf", "1.conf", "x.conf", ".hidden.conf", ".d/init.conf"] {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        }
+        // the directory's own [ ] are literal
+        let d = dir.to_str().unwrap();
+        #[cfg(unix)]
+        let impls: [fn(&str, &str) -> Vec<String>; 2] = [glob_files, glob_walk];
+        #[cfg(windows)]
+        let impls: [fn(&str, &str) -> Vec<String>; 1] = [glob_walk];
+        for glob in impls {
+            let names = |pat: &str| glob(d, pat).iter().map(|p| p[d.len() + 1..].replace('\\', "/")).collect::<Vec<_>>();
+            assert_eq!(names("*/init.conf"), ["a/init.conf", "b/init.conf"]);
+            assert_eq!(names("[0-9]*.conf"), ["1.conf"]);
+            assert_eq!(names("*.conf"), ["1.conf", "x.conf"]);
+            assert_eq!(names(".*.conf"), [".hidden.conf"]);
+            assert_eq!(names("x.conf"), ["x.conf"]);
+            assert!(names("no*.conf").is_empty() && names("no.conf").is_empty());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn capture_n_keeps_the_cells_the_line_was_given() {
