@@ -36,9 +36,6 @@ pub fn getopt(args: &[String], bools: &str, vals: &str) -> Result<Opts, String> 
     getopt_optional(args, bools, vals, "")
 }
 
-/// [`getopt`] where the flags in `optional` (also listed in `bools`) take an optional value
-/// (tmux `D::`): attached (`-D5`), or the next argument unless it looks like a flag.
-/// Without one their value is empty.
 /// The flag tmux names in "invalid flag -%c": the first byte of the character (given
 /// back to the client as that byte).
 pub fn flag_byte(c: char) -> char {
@@ -52,6 +49,9 @@ pub fn flag_byte(c: char) -> char {
 /// The error of [`getopt_optional`] for -?: the caller prints the command's usage.
 pub const USAGE_ERROR: &str = "\0usage";
 
+/// [`getopt`] where the flags in `optional` (also listed in `bools`) take an optional value
+/// (tmux `D::`): attached (`-D5`), or the next argument unless it looks like a flag.
+/// Without one their value is empty.
 pub fn getopt_optional(args: &[String], bools: &str, vals: &str, optional: &str) -> Result<Opts, String> {
     let mut flags = HashMap::new();
     let mut i = 0;

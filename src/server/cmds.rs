@@ -717,7 +717,6 @@ fn err<T>(s: impl Into<String>) -> Result<T, String> {
     Err(s.into())
 }
 
-/// Extracts every `-e VAR=value` (repeatable) before getopt sees them.
 /// The -e VAR=value arguments of an environment command, taken out of its arguments as
 /// getopt reads them (after flags with values too: `new -d -s x -e A=1`).
 fn take_env(full: &str, args: &mut Vec<String>) -> Vec<(String, String)> {

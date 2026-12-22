@@ -1483,7 +1483,6 @@ impl Server {
 
     // ---- change detection --------------------------------------------------------------
 
-    /// session-window-changed for sessions whose current window changed.
     /// session-window-changed when a session's current winlink changed. After
     /// swap-window the winlink is the same with another window in it: no event.
     pub(super) fn detect_current_window(&mut self, sid: SessId, swapped: bool) {
