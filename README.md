@@ -57,6 +57,21 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.5.11 follows tmux 3.8a (`#{version}` is `3.8a`): option, hook and layout names
+are completed after a prompt's first word, keys that arrive with the key that opens a
+prompt or menu go to it, `new-pane -Z` zooms a new floating pane, `select-layout -E`
+spreads nested cells, the terminal's `ncv` is kept, and padding after wide characters and
+tabs takes no columns when lines are rewrapped (see COMPATIBILITY.md). A review of the
+whole code fixed, toward tmux: read-only clients may run only tmux's read-only commands
+(`attach-session`, `copy-mode`, `detach-client`, `list-clients`, `send-keys`,
+`switch-client`); deeply nested commands or layouts are refused instead of crashing the
+server; control mode `%output` and `save-buffer -` keep bytes as they are; `source-file`
+patterns follow glob(3); `capture-pane -S`/`-E` take formats; and REP, VPA, `CSI 3 J`,
+mouse positions in floating panes and `focus-follows-mouse` behave as in tmux. The
+`tmux-ext-*` builds also restore panes running Claude Code Remote Control (`claude rc`)
+and answer the yes/no question the restored command asks (`@ai-restore-claude-rc`,
+`@ai-claude-rc-answer`, see EXTENSIONS.md).
+
 Version 0.5.10 changes the window tabs of the `tmux-ext-*` builds' catppuccin theme, on
 every platform: a tab shows the name a window was given (`rename-window`, `new-window
 -n`), else the title the program running in it set (such as what Claude Code is doing,
