@@ -461,14 +461,26 @@ pub fn draw_box_lines(f: &mut Frame, x: u16, y: u16, w: u16, h: u16, style: Styl
     }
 }
 
-/// The fill= colour and align= of a style (tmux keeps both in struct style).
-fn style_fill_align(style: &str) -> (Option<Color>, String) {
-    let (mut fill, mut align) = (None, "left".to_string());
-    for word in style.split(',').map(str::trim) {
-        if let Some(v) = word.strip_prefix("fill=") { fill = format::parse_fill(v, None); }
-        if let Some(v) = word.strip_prefix("align=") { align = v.to_string(); }
+/// The value of a style word `key`=value, the key in any case (style_parse's strncasecmp).
+fn style_value<'a>(word: &'a str, key: &str) -> Option<&'a str> {
+    word.get(..key.len()).filter(|k| k.eq_ignore_ascii_case(key)).map(|_| &word[key.len()..])
+}
+
+/// The align= of a style, "left" without one; noalign takes it back (style_parse).
+fn style_align(style: &str) -> &'static str {
+    let mut align = "left";
+    for word in format::style_words(style) {
+        if word.eq_ignore_ascii_case("noalign") { align = "left"; }
+        let Some(value) = style_value(word, "align=") else { continue };
+        if let Some(a) = ["left", "centre", "right", "absolute-centre"].into_iter().find(|a| value.eq_ignore_ascii_case(a)) { align = a; }
     }
-    (fill, align)
+    align
+}
+
+/// The fill= colour and align= of a style (tmux keeps both in struct style).
+fn style_fill_align(style: &str) -> (Option<Color>, &'static str) {
+    let fill = format::style_words(style).filter_map(|w| style_value(w, "fill=")).fold(None, |_, v| format::parse_fill(v, None));
+    (fill, style_align(style))
 }
 
 /// A prompt input character as drawn (prompt_redraw_character) and its width.
@@ -507,16 +519,15 @@ pub(crate) struct PromptLayout {
 
 pub(crate) fn message_area(width: u16, style: &str) -> (u16, u16) {
     let mut w = width;
-    let mut align = "left";
-    for word in style.split(',') {
-        if let Some(value) = word.strip_prefix("width=") {
+    for word in format::style_words(style) {
+        if let Some(value) = style_value(word, "width=") {
             let n = if let Some(pct) = value.strip_suffix('%') {
                 pct.parse::<u32>().ok().map(|p| (width as u32 * p / 100) as u16)
             } else { value.parse().ok() };
             w = n.filter(|n| *n > 0 && *n <= width).unwrap_or(width);
-        } else if let Some(value) = word.strip_prefix("align=") { align = value; }
+        }
     }
-    (match align { "right" => width - w, "centre" | "absolute-centre" => (width - w) / 2, _ => 0 }, w)
+    (match style_align(style) { "right" => width - w, "centre" | "absolute-centre" => (width - w) / 2, _ => 0 }, w)
 }
 
 // Preserve the existing status cells unless the format explicitly requests fill.
@@ -530,8 +541,8 @@ fn message_cells(f: &mut Frame, y: u16, text: &str, base: Style) {
         if rest.starts_with("##") { rest = &rest[2..]; continue; }
         if rest.starts_with("#[") {
             if let Some(end) = rest.find(']') {
-                for word in rest[2..end].split(',') {
-                    if let Some(bg) = word.strip_prefix("fill=").and_then(|v| format::parse_fill(v, None)) { fill = Some(Style { bg, ..base }); }
+                for word in format::style_words(&rest[2..end]) {
+                    if let Some(bg) = style_value(word, "fill=").and_then(|v| format::parse_fill(v, None)) { fill = Some(Style { bg, ..base }); }
                 }
                 rest = &rest[end + 1..];
                 continue;
@@ -2208,7 +2219,7 @@ impl Server {
             l.content_width = l.content_width.max(cursor_x + width);
         }
         l.content_width = l.content_width.min(aw);
-        l.content_x = ax as usize + match align.as_str() {
+        l.content_x = ax as usize + match align {
             "centre" | "absolute-centre" => (aw - l.content_width) / 2,
             "right" => aw - l.content_width,
             _ => 0,
@@ -2610,6 +2621,14 @@ mod display_tests {
         assert_eq!(message_area(80, "width=25%,align=right"), (60, 20));
         assert_eq!(message_area(80, "width=20,align=centre"), (30, 20));
         assert_eq!(message_area(80, "width=0"), (0, 80));
+        // style_parse's delimiters, in any case
+        assert_eq!(message_area(80, "fg=black bg=yellow align=centre width=40"), (20, 40));
+        assert_eq!(message_area(80, "Width=40\nALIGN=Right"), (40, 40));
+        assert_eq!(message_area(80, "align=right noalign,width=40"), (0, 40));
+        assert_eq!(style_fill_align("fg=red Fill=blue\nAlign=Centre"), (Some(Color::Idx(4)), "centre"));
+        let mut filled = Frame::new(4, 1);
+        message_cells(&mut filled, 0, "#[fg=red FILL=blue]x", Style::default());
+        assert_eq!(filled.cells[3].style.bg, Color::Idx(4));
         let mut f = Frame::new(12, 2);
         f.text(0, 1, "status stays", Style::default(), 12);
         message_cells(&mut f, 1, "#[fg=red]Hi", Style::default());

@@ -2193,7 +2193,7 @@ fn parse_dim(val: &str) -> Result<u8, String> {
 }
 
 /// The words of a style, split at style_parse's delimiters (space, comma and newline).
-fn style_words(s: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn style_words(s: &str) -> impl Iterator<Item = &str> {
     s.split([',', ' ', '\n']).filter(|w| !w.is_empty())
 }
 
