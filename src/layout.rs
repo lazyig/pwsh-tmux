@@ -2253,9 +2253,13 @@ mod tests {
             let body = "1x1,0,0{".repeat(depth) + "1x1,0,0" + &"}".repeat(depth);
             apply_layout_string(&format!("{},{body}", tmux_csum(&body)), &[1], &[])
         };
-        assert!(nested(1000).is_ok());
-        assert_eq!(nested(1001).unwrap_err(), "invalid layout");
-        assert_eq!(nested(200_000).unwrap_err(), "invalid layout");
+        // on a thread with the stack the server's main thread has (8 MiB; build.rs gives
+        // Windows programs as much), not the 2 MiB test threads get
+        std::thread::Builder::new().stack_size(8 << 20).spawn(move || {
+            assert!(nested(1000).is_ok());
+            assert_eq!(nested(1001).unwrap_err(), "invalid layout");
+            assert_eq!(nested(200_000).unwrap_err(), "invalid layout");
+        }).unwrap().join().unwrap();
     }
 
     #[test]
