@@ -2952,8 +2952,6 @@ mod tests {
     }
 }
 
-/// The byte tmux writes for an unmodified BSpace: the backspace key's code truncated to a byte
-/// when it has no modifiers, or its C0 control code when it has only Ctrl.
 /// The backspace option's key. Its default (tmux's '\177', shown as C-?) is the
 /// backspace key itself, which this server cannot tell apart from C-? set by name.
 fn backspace_key(option: &str) -> Option<Key> {
@@ -2963,6 +2961,8 @@ fn backspace_key(option: &str) -> Option<Key> {
     keys::parse_key_name(option)
 }
 
+/// The byte tmux writes for an unmodified BSpace: the backspace key's code truncated to a byte
+/// when it has no modifiers, or its C0 control code when it has only Ctrl.
 fn backspace_byte(option: &str) -> Option<u8> {
     let key = backspace_key(option)?;
     // tmux function key codes start at KEYC_NONE; their low byte is the enum position
