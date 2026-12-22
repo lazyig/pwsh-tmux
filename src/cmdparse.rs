@@ -57,6 +57,7 @@ pub fn parse_tree(input: &str, cond: &dyn Fn(&str) -> bool, env: &dyn Fn(&str) -
         scope: None,
         stack: Vec::new(),
         env: Vec::new(),
+        depth: 0,
     };
     match p.lines() {
         Ok(cmds) => Ok(Parsed { cmds, env: p.env }),
@@ -768,6 +769,11 @@ impl Lexer<'_> {
     }
 }
 
+/// { } blocks and %if may nest this deep. yacc's stack is bounded and returns an error;
+/// here each level recurses (as do building, printing and dropping what was parsed), and
+/// Windows gives the main thread 1 MiB.
+const MAX_DEPTH: u32 = 200;
+
 /// The grammar of cmd-parse.y, by recursive descent. Each function stops at the token
 /// yacc would stop at, so a "syntax error" is reported at the same line.
 struct Parser<'a> {
@@ -778,6 +784,8 @@ struct Parser<'a> {
     scope: Option<bool>,
     stack: Vec<bool>,
     env: Vec<(String, String, bool)>,
+    /// The blocks and %ifs being parsed.
+    depth: u32,
 }
 
 type R<T> = Result<T, ()>;
@@ -798,6 +806,17 @@ impl Parser<'_> {
     fn syntax<T>(&mut self) -> R<T> {
         self.lx.yyerror("syntax error");
         Err(())
+    }
+
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        if self.depth >= MAX_DEPTH {
+            self.lx.yyerror("too many nested blocks");
+            return Err(());
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
     }
 
     fn expect(&mut self, t: Tok) -> R<()> {
@@ -908,6 +927,10 @@ impl Parser<'_> {
 
     /// condition: %if over several lines, after if_open.
     fn condition(&mut self, c1: bool) -> R<Vec<Cmd>> {
+        self.nested(|p| p.condition_body(c1))
+    }
+
+    fn condition_body(&mut self, c1: bool) -> R<Vec<Cmd>> {
         self.expect(Tok::Nl)?;
         let body = self.statements()?;
         let mut chosen = c1.then_some(body);
@@ -940,6 +963,10 @@ impl Parser<'_> {
 
     /// condition1: %if ... %endif inside one line, after if_open.
     fn condition1(&mut self, c1: bool) -> R<Vec<Cmd>> {
+        self.nested(|p| p.condition1_body(c1))
+    }
+
+    fn condition1_body(&mut self, c1: bool) -> R<Vec<Cmd>> {
         let body = self.commands()?;
         let mut chosen = c1.then_some(body);
         loop {
@@ -1041,6 +1068,10 @@ impl Parser<'_> {
 
     /// argument_statements: statement '\n' ... statement '}', after the '{'.
     fn block(&mut self) -> R<Vec<Cmd>> {
+        self.nested(Self::block_body)
+    }
+
+    fn block_body(&mut self) -> R<Vec<Cmd>> {
         let mut out = Vec::new();
         loop {
             let s = self.statement()?;
@@ -1064,6 +1095,21 @@ mod tests {
 
     fn p(s: &str) -> Vec<Vec<String>> {
         parse(s).unwrap_or_else(|e| panic!("parse failed for {s:?}: {e}"))
+    }
+
+    #[test]
+    fn nesting_is_limited() {
+        // on the smallest main thread stack there is (Windows), in a debug build too
+        let small = std::thread::Builder::new().stack_size(1 << 20).spawn(|| {
+            for deep in ["a { ".repeat(100_000), "%if 1\n".repeat(100_000), "%if 1 ".repeat(100_000), "a { %if 1 ".repeat(100_000)] {
+                assert!(parse(&deep).unwrap_err().contains("too many nested blocks"));
+            }
+            let most = format!("{}b{}", "a { ".repeat(MAX_DEPTH as usize), " }".repeat(MAX_DEPTH as usize));
+            assert_eq!(parse_blocks(&most).unwrap().len(), 1);
+            let ifs = format!("{}b\n{}", "%if 1\n".repeat(MAX_DEPTH as usize), "%endif\n".repeat(MAX_DEPTH as usize));
+            assert_eq!(parse(&ifs).unwrap().len(), 1);
+        });
+        small.unwrap().join().unwrap();
     }
 
     #[test]

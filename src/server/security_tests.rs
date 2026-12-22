@@ -469,3 +469,15 @@ fn osc7_unc_paths_keep_their_server() {
     // a remote shell's directory is not turned into a share
     assert_eq!(super::decode_file_url("file://remote/home/me"), Some("/home/me".into()));
 }
+
+#[test]
+fn deepest_allowed_blocks_build_on_a_small_stack() {
+    // the parser allows 200 levels; building their commands recurses too
+    let small = std::thread::Builder::new().stack_size(1 << 20).spawn(|| {
+        let (mut srv, _) = fixture();
+        let deep = format!("{}kill-server{}", "if-shell -F 1 { ".repeat(200), " }".repeat(200));
+        assert_eq!(srv.parse_string(&deep).unwrap().len(), 1);
+        srv.shutdown();
+    });
+    small.unwrap().join().unwrap();
+}
