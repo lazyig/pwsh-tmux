@@ -123,16 +123,16 @@ impl Features {
         self.screen_term = name == "screen" || name.starts_with("screen-");
     }
 
-    /// The attributes tty_attributes can write to this terminal (tty.c:2694-2760): bold, dim,
-    /// blink, hidden and underline need their capabilities; italics are sitm (unless
-    /// default-terminal is screen), else smso, which a terminal with the usual standout shows
-    /// as reverse video; reverse is rev, else smso. An attribute without any is not written.
     /// tty_check_ncv (tmux 3.8a): the attributes a terminal does not show together with
     /// colours (terminfo ncv) left out of a cell with a colour.
     pub fn no_colour_attrs(&self, attrs: u16) -> u16 {
         self.attrs.map_or(attrs, |c| attrs & !c.ncv)
     }
 
+    /// The attributes tty_attributes can write to this terminal (tty.c:2694-2760): bold, dim,
+    /// blink, hidden and underline need their capabilities; italics are sitm (unless
+    /// default-terminal is screen), else smso, which a terminal with the usual standout shows
+    /// as reverse video; reverse is rev, else smso. An attribute without any is not written.
     pub fn fit_attrs(&self, attrs: u16) -> u16 {
         use crate::cells::{BLINK, BOLD, DIM, HIDDEN, INVERSE, ITALIC, UNDERLINE};
         let Some(c) = self.attrs else { return attrs };
