@@ -51,7 +51,7 @@ pub const CODES: &[(&str, Kind)] = &[
     ("kNXT7", S), ("kpp", S), ("kPRV", S), ("kPRV3", S), ("kPRV4", S), ("kPRV5", S), ("kPRV6", S),
     ("kPRV7", S), ("kri", S), ("kRIT", S), ("kRIT3", S), ("kRIT4", S), ("kRIT5", S), ("kRIT6", S),
     ("kRIT7", S), ("kUP", S), ("kUP3", S), ("kUP4", S), ("kUP5", S), ("kUP6", S), ("kUP7", S),
-    ("Ms", S), ("Nobr", S), ("ol", S), ("op", S), ("Rect", S), ("rev", S), ("RGB", F), ("ri", S),
+    ("Ms", S), ("ncv", N), ("Nobr", S), ("ol", S), ("op", S), ("Rect", S), ("rev", S), ("RGB", F), ("ri", S),
     ("rin", S), ("rmacs", S), ("rmcup", S), ("rmkx", S), ("Se", S), ("setab", S), ("setaf", S),
     ("setal", S), ("setrgbb", S), ("setrgbf", S), ("Setulc", S), ("Setulc1", S), ("sgr0", S),
     ("sitm", S), ("smacs", S), ("smcup", S), ("smkx", S), ("Smol", S), ("smso", S), ("smul", S),
@@ -460,8 +460,8 @@ mod tests {
 
     #[test]
     fn capabilities_like_tty_term_create() {
-        assert_eq!(CODES.len(), 236);
-        assert_eq!((CODES[5].0, CODES[13].0, CODES[235].0), ("Bidi", "colors", "XT"));
+        assert_eq!(CODES.len(), 237);
+        assert_eq!((CODES[5].0, CODES[13].0, CODES[236].0), ("Bidi", "colors", "XT"));
         let info = "#\tReconstructed\nxterm-x|test,\n\tam,\n\tbce@,\n\tcolors#0x100,\n\tcols#80,\n\tSe=\\E[2 q,\n\tclear=\\E[H\\E[2J$<50>,\n\tacsc=``aa,\n\tkbs=^H,\n";
         let caps = parse_infocmp(info);
         assert!(caps.contains(&("am".into(), Value::Flag(true))) && !caps.iter().any(|c| c.0 == "bce"));

@@ -99,6 +99,15 @@ struct AttrCaps {
     rev: u8,
     invis: u8,
     smul: u8,
+    /// ncv (no_color_video): the attributes not shown with colours, as attribute bits.
+    ncv: u16,
+}
+
+/// tty_check_ncv (tmux 3.8a): the attributes the bits of a terminal's ncv leave out.
+fn ncv_attrs(n: i64) -> u16 {
+    use crate::cells::{ACS, ALL_UNDERLINE, BLINK, BOLD, DIM, HIDDEN, INVERSE, ITALIC};
+    [(2, ALL_UNDERLINE), (4, INVERSE), (8, BLINK), (16, DIM), (32, BOLD), (64, HIDDEN), (256, ACS), (32768, ITALIC)]
+        .iter().filter(|(bit, _)| n & bit != 0).fold(0, |a, (_, attr)| a | attr)
 }
 
 /// The SGR number a capability sets, `usual` when it is some other sequence, 0 when missing.
@@ -118,6 +127,12 @@ impl Features {
     /// blink, hidden and underline need their capabilities; italics are sitm (unless
     /// default-terminal is screen), else smso, which a terminal with the usual standout shows
     /// as reverse video; reverse is rev, else smso. An attribute without any is not written.
+    /// tty_check_ncv (tmux 3.8a): the attributes a terminal does not show together with
+    /// colours (terminfo ncv) left out of a cell with a colour.
+    pub fn no_colour_attrs(&self, attrs: u16) -> u16 {
+        self.attrs.map_or(attrs, |c| attrs & !c.ncv)
+    }
+
     pub fn fit_attrs(&self, attrs: u16) -> u16 {
         use crate::cells::{BLINK, BOLD, DIM, HIDDEN, INVERSE, ITALIC, UNDERLINE};
         let Some(c) = self.attrs else { return attrs };
@@ -240,7 +255,11 @@ impl Features {
         }
         self.attrs = (!no_terminfo).then(|| {
             let at = |name: &str, usual: u8| code(name).map_or(0, |i| sgr_number(&codes[i], usual));
-            AttrCaps { bold: at("bold", 1), dim: at("dim", 2), sitm: at("sitm", 3), smso: at("smso", 7), blink: at("blink", 5), rev: at("rev", 7), invis: at("invis", 8), smul: at("smul", 4) }
+            let ncv = match code("ncv").map(|i| &codes[i]) {
+                Some(super::terminfo::Value::Num(n)) => ncv_attrs(*n),
+                _ => 0,
+            };
+            AttrCaps { bold: at("bold", 1), dim: at("dim", 2), sitm: at("sitm", 3), smso: at("smso", 7), blink: at("blink", 5), rev: at("rev", 7), invis: at("invis", 8), smul: at("smul", 4), ncv }
         });
         self.on = on;
     }

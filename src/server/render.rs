@@ -609,6 +609,11 @@ fn fit_style(mut st: Style, f: &super::features::Features) -> Style {
     if !f.has("overline") {
         st.attrs &= !crate::cells::OVERLINE;
     }
+    // tty_check_ncv, after the colours are fitted (the bold of a bright colour too) and
+    // before italics become standout
+    if st.fg != Color::Default || st.bg != Color::Default {
+        st.attrs = f.no_colour_attrs(st.attrs);
+    }
     st.attrs = f.fit_attrs(st.attrs);
     st
 }
@@ -2539,6 +2544,38 @@ mod theme_tests {
         let f = super::super::features::compute("xterm-16color", "", &[], "");
         let style = fit_style(Style { fg: Color::Idx(196), bg: Color::Idx(231), ..Style::default() }, &f);
         assert_eq!((style.fg, style.bg), (Color::Idx(9), Color::Idx(15)));
+    }
+
+    #[test]
+    fn attributes_a_terminal_cannot_show_with_colours_are_left_out() {
+        // tty_check_ncv (tmux 3.8a; regress/ncv.sh): linux's ncv#18 is underline and dim
+        use crate::cells::{CURLY_UNDERLINE, DIM, UNDERLINE};
+        let _t = super::super::terminfo::TestEntries::new(&[
+            ("ncv-test", &["bold=\\E[1m", "dim=\\E[2m", "smul=\\E[4m", "rev=\\E[7m", "colors#8", "setaf=\\E[3%p1%dm", "setab=\\E[4%p1%dm", "ncv#18"]),
+            ("no-ncv-test", &["bold=\\E[1m", "dim=\\E[2m", "smul=\\E[4m", "rev=\\E[7m", "colors#8", "setaf=\\E[3%p1%dm", "setab=\\E[4%p1%dm"]),
+        ]);
+        let settled = |term: &str| {
+            let mut f = super::super::features::compute(term, "", &[], "");
+            super::super::features::overrides(term, &[], &mut f);
+            f
+        };
+        let f = settled("ncv-test");
+        let all = BOLD | DIM | UNDERLINE | INVERSE;
+        // with a colour, fg or bg, underline and dim are not written
+        let style = fit_style(Style { fg: Color::Idx(1), attrs: all, ..Style::default() }, &f);
+        assert_eq!(style.attrs, BOLD | INVERSE);
+        let style = fit_style(Style { bg: Color::Idx(4), attrs: all, ..Style::default() }, &f);
+        assert_eq!(style.attrs, BOLD | INVERSE);
+        // nor any underline style (GRID_ATTR_ALL_UNDERSCORE)
+        let style = fit_style(Style { fg: Color::Idx(1), attrs: CURLY_UNDERLINE, ..Style::default() }, &f);
+        assert_eq!(style.attrs, 0);
+        // without a colour they are
+        let style = fit_style(Style { attrs: all, ..Style::default() }, &f);
+        assert_eq!(style.attrs, all);
+        // a terminal without ncv keeps them
+        let f = settled("no-ncv-test");
+        let style = fit_style(Style { fg: Color::Idx(1), attrs: all, ..Style::default() }, &f);
+        assert_eq!(style.attrs, all);
     }
 }
 
