@@ -823,9 +823,11 @@ impl Server {
         } else if (!o.has('d') || w.panes().len() == 1) && w.modal.is_none() {
             w.set_active(new);
         }
+        // window_pop_zoom (tmux 3.8a also for a floating pane): -Z zooms the active
+        // pane, the new one or with -d the old one, unless the pane is over the zoom
         if restore_zoom {
             self.rezoom_window(wid, was_zoomed);
-        } else if !floating && o.has('Z') {
+        } else if o.has('Z') && !over_zoom {
             let w = self.windows.get_mut(&wid).unwrap();
             w.zoomed = true;
             w.zoom_pane = None;
@@ -1420,6 +1422,23 @@ mod tests {
         // killing it keeps the zoom
         ok(&mut srv, &["kill-pane", "-t", &a]);
         assert!(srv.windows[&wid].zoomed);
+        // -Z zooms a new floating pane (tmux 3.8a, issue 5747), with -d the active one
+        ok(&mut srv, &["resize-pane", "-Z"]);
+        assert!(!srv.windows[&wid].zoomed);
+        let z = ok(&mut srv, &["new-pane", "-Z", "-P", "-F", "#{pane_id}"]).trim().to_string();
+        assert_eq!(fmt(&srv, &z, "#{pane_active} #{window_zoomed_flag} #{pane_width}"), "1 1 80");
+        ok(&mut srv, &["kill-pane", "-t", &z]);
+        ok(&mut srv, &["resize-pane", "-Z"]);
+        let active = ok(&mut srv, &["display", "-p", "#{pane_id}"]).trim().to_string();
+        let d = ok(&mut srv, &["new-pane", "-d", "-Z", "-P", "-F", "#{pane_id}"]).trim().to_string();
+        assert_eq!(fmt(&srv, &active, "#{pane_active} #{window_zoomed_flag} #{pane_width}"), "1 1 80");
+        assert_eq!(fmt(&srv, &d, "#{pane_active}"), "0");
+        // (server_kill_pane unzooms for a pane not over the zoom)
+        ok(&mut srv, &["kill-pane", "-t", &d]);
+        // but not one over the zoom (-A), which needs no zoom
+        assert!(!srv.windows[&wid].zoomed);
+        ok(&mut srv, &["new-pane", "-A", "-Z"]);
+        assert!(!srv.windows[&wid].zoomed);
         srv.shutdown();
     }
 
