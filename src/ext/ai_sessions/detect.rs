@@ -16,9 +16,15 @@
 //!   `~/.gemini/antigravity-cli/cache/last_conversations.json`; it is taken when that
 //!   conversation's file changed since the process started.
 //!
+//! - Claude Code Remote Control (`claude rc`, `claude remote-control`) is recognised by
+//!   its command line ([`super::claude_rc`]); the sessions it starts below itself have
+//!   records of their own, which do not count. Its session id is in the
+//!   `<config dir>/projects/*/bridge-pointer.json` that names its pid.
+//!
 //! When an id is not found it is None, and the agent is resumed with its "continue"
 //! command.
 
+use super::claude_rc::{self, Pointers};
 use super::json::{self, Json};
 use super::procs;
 use super::snapshot::{valid_id, Agent};
@@ -80,6 +86,8 @@ struct Rollout {
 /// Looks for agents; keeps what it read that does not change.
 pub struct Detector {
     pub dirs: Dirs,
+    /// Claude Code's bridge-pointer.json files read.
+    pointers: Pointers,
     /// Rollout files read: their session (None: not an interactive session).
     rollouts: HashMap<PathBuf, Option<Rollout>>,
     /// Antigravity's last conversation per directory, and when its file was changed.
@@ -115,7 +123,7 @@ const SLACK: u64 = 2;
 
 /// Seconds a Claude Code record's `startedAt` may be before its process's start (the
 /// clocks are read differently); an older record is another process's that had the pid.
-const CLAUDE_SLACK: u64 = 5;
+pub(super) const CLAUDE_SLACK: u64 = 5;
 
 /// How far back codex rollouts are looked for (a codex running longer than this gets no
 /// id, and is resumed with `codex resume --last`).
@@ -123,7 +131,7 @@ const CODEX_LOOK_BACK: u64 = 14 * 86_400;
 
 impl Detector {
     pub fn new(dirs: Dirs) -> Detector {
-        Detector { dirs, rollouts: HashMap::new(), agy_last: None }
+        Detector { dirs, pointers: Pointers::default(), rollouts: HashMap::new(), agy_last: None }
     }
 
     /// The agent each pane runs (panes with none are left out).
@@ -145,6 +153,12 @@ impl Detector {
             if best.get(&i).is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
                 best.insert(i, cand);
             }
+        }
+        // (a Remote Control server is nearer the pane than the sessions it runs, whose
+        // records are below)
+        for (pid, session_id, cwd) in claude_rc::servers(&mut self.pointers, self.dirs.claude.as_deref(), &table, &under) {
+            let (i, depth) = under[&pid];
+            offer(&mut best, i, (depth, Agent::ClaudeRc, pid, session_id, cwd));
         }
         for (pid, session_id, cwd) in self.claude_sessions(&under) {
             let (i, depth) = under[&pid];
@@ -175,7 +189,7 @@ impl Detector {
             match agent {
                 Agent::Codex => codex.push((found.len(), cwd.clone(), procs::start_time(pid))),
                 Agent::Agy => agy.push((found.len(), cwd.clone(), procs::start_time(pid))),
-                Agent::Claude => {}
+                Agent::Claude | Agent::ClaudeRc => {}
             }
             found.push(Found { pane: pane.id, generation: pane.generation, agent, session_id, cwd });
         }
@@ -291,18 +305,8 @@ fn claude_record(v: &Json, pid: u32) -> Option<(Option<String>, Option<String>)>
     if v.get("kind").and_then(Json::as_str).is_some_and(|k| k != "interactive") {
         return None;
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let (Some(theirs), Some(ours)) = (v.get("pidDomain").and_then(Json::as_str), procs::pid_domain()) {
-            if theirs.starts_with("linux::") && theirs != ours {
-                return None;
-            }
-        }
-        if let Some(recorded) = v.get("procStart").and_then(Json::as_u64) {
-            if procs::start_ticks(pid) != Some(recorded) {
-                return None;
-            }
-        }
+    if !same_process(v, pid) {
+        return None;
     }
     // on every system: a record written before its process started is a dead process's
     // whose pid was reused (records of ended sessions stay behind)
@@ -316,6 +320,27 @@ fn claude_record(v: &Json, pid: u32) -> Option<(Option<String>, Option<String>)>
     let id = v.get("sessionId").and_then(Json::as_str).filter(|id| valid_id(id)).map(str::to_string);
     let cwd = v.get("cwd").and_then(Json::as_str).filter(|c| !c.is_empty()).map(str::to_string);
     Some((id, cwd))
+}
+
+/// On Linux, whether the `procStart` and `pidDomain` a Claude Code file records (a
+/// session record, a bridge pointer), when it has them, are those of the live process
+/// `pid` (the pid was not reused, and is not one of another container's). Elsewhere
+/// they are not checked.
+pub(super) fn same_process(_v: &Json, _pid: u32) -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let (Some(theirs), Some(ours)) = (_v.get("pidDomain").and_then(Json::as_str), procs::pid_domain()) {
+            if theirs.starts_with("linux::") && theirs != ours {
+                return false;
+            }
+        }
+        if let Some(recorded) = _v.get("procStart").and_then(Json::as_u64) {
+            if procs::start_ticks(_pid) != Some(recorded) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Whether an agent process with these arguments (None: not known) is an interactive
@@ -340,13 +365,13 @@ fn interactive(agent: Agent, args: Option<&[String]>) -> bool {
             });
             !print && !first.is_some_and(|w| AGY_SUBCOMMANDS.contains(&w))
         }
-        Agent::Claude => true,
+        Agent::Claude | Agent::ClaudeRc => true,
     }
 }
 
 /// The options before the first word that is not one (`takes_value` says which options
 /// have their value in the next word), and that word. `--` ends the options.
-fn split_options<'a>(args: &'a [String], takes_value: impl Fn(&str) -> bool) -> (Vec<&'a str>, Option<&'a str>) {
+pub(super) fn split_options<'a>(args: &'a [String], takes_value: impl Fn(&str) -> bool) -> (Vec<&'a str>, Option<&'a str>) {
     let mut options = Vec::new();
     let mut i = 0;
     while let Some(a) = args.get(i) {

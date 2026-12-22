@@ -11,6 +11,10 @@ pub const VERSION: u64 = 1;
 /// The AI agent CLIs that are recognised.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Agent {
+    /// Claude Code Remote Control (`claude rc`, `claude remote-control`): the server
+    /// process, not the sessions it starts below itself. (Before Claude: at the same
+    /// place in a pane it wins.)
+    ClaudeRc,
     /// Claude Code (`claude`).
     Claude,
     /// OpenAI Codex CLI (`codex`).
@@ -20,11 +24,12 @@ pub enum Agent {
 }
 
 impl Agent {
-    pub const ALL: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Agy];
+    pub const ALL: [Agent; 4] = [Agent::ClaudeRc, Agent::Claude, Agent::Codex, Agent::Agy];
 
     /// Its name in the snapshot, the option names and `#{pane_ai_agent}`.
     pub fn name(self) -> &'static str {
         match self {
+            Agent::ClaudeRc => "claude-rc",
             Agent::Claude => "claude",
             Agent::Codex => "codex",
             Agent::Agy => "agy",
@@ -39,6 +44,7 @@ impl Agent {
     /// (`#{ai_session_id}` in it is replaced), and its default.
     pub fn resume_option(self) -> (String, &'static str) {
         let default = match self {
+            Agent::ClaudeRc => "claude remote-control --session-id #{ai_session_id}",
             Agent::Claude => "claude --resume #{ai_session_id}",
             Agent::Codex => "codex resume #{ai_session_id}",
             Agent::Agy => "agy --conversation #{ai_session_id}",
@@ -50,6 +56,7 @@ impl Agent {
     /// directory, used when the session's id is not known, and its default.
     pub fn continue_option(self) -> (String, &'static str) {
         let default = match self {
+            Agent::ClaudeRc => "claude remote-control --continue",
             Agent::Claude => "claude --continue",
             Agent::Codex => "codex resume --last",
             Agent::Agy => "agy --continue",
@@ -443,6 +450,12 @@ mod tests {
         let mine = |n: &str| (n == "@ai-resume-claude").then(|| "my-claude -r #{ai_session_id} # #{ai_session_id}".to_string());
         assert_eq!(resume_command(Agent::Claude, Some(id), mine).as_deref(), Some("my-claude -r 0123-abcd # 0123-abcd"));
         assert_eq!(resume_command(Agent::Claude, Some("a;b"), none), None);
+        assert_eq!(resume_command(Agent::ClaudeRc, Some("session_0aB"), none).as_deref(), Some("claude remote-control --session-id session_0aB"));
+        assert_eq!(resume_command(Agent::ClaudeRc, None, none).as_deref(), Some("claude remote-control --continue"));
+        assert_eq!(Agent::ClaudeRc.resume_option().0, "@ai-resume-claude-rc");
+        assert_eq!(Agent::ClaudeRc.continue_option().0, "@ai-continue-claude-rc");
+        assert_eq!(Agent::from_name("claude-rc"), Some(Agent::ClaudeRc));
+        assert_eq!(Agent::from_name("claude"), Some(Agent::Claude));
         assert_eq!(Agent::Claude.resume_option().0, "@ai-resume-claude");
         assert_eq!(Agent::Agy.continue_option().0, "@ai-continue-agy");
     }

@@ -16,9 +16,14 @@
 //!   started while the machine shuts down) does not use the snapshot up. Each window gets back its session, index
 //!   and name; its agent panes start the default shell and have the agent's resume
 //!   command typed into them (`@ai-resume-<agent>`, `@ai-continue-<agent>`).
+//! - A pane running Claude Code Remote Control is an agent of its own (`claude-rc`,
+//!   [`claude_rc`]): `@ai-restore-claude-rc off` leaves such panes out of a restore, and
+//!   a yes/no question the restored command asks is answered ([`answer`]).
 //! - `ai-list`, `ai-save` and `ai-restore` show, write and restore by hand;
 //!   `#{pane_ai_agent}` and `#{pane_ai_session_id}` name a pane's agent.
 
+mod answer;
+mod claude_rc;
 mod detect;
 mod json;
 mod procs;
@@ -96,6 +101,12 @@ pub struct State {
     /// The entries restored and not yet found running, kept in the snapshot until then
     /// or until the time with each.
     awaited: Vec<(Entry, Instant)>,
+    /// claude-rc entries a restore left out (`@ai-restore-claude-rc off`): they stay in
+    /// the snapshot, to be restored once it is on again, until a Remote Control server
+    /// is found in their directory.
+    held: Vec<Entry>,
+    /// The restored claude-rc panes whose yes/no questions are still answered.
+    answers: HashMap<PaneId, answer::Watch>,
     /// The server is going: nothing more is written.
     exiting: bool,
     /// The server owns its socket ([`server_listening`]).
@@ -135,8 +146,12 @@ fn pane_requests(srv: &Server) -> Vec<detect::PaneReq> {
 /// the server loop starts; the next at least SCAN_EVERY - 1 seconds after a slow look
 /// ended).
 pub fn tick(srv: &mut Server) {
+    if srv.ext.ai.exiting {
+        return;
+    }
+    answer::tick(srv);
     let st = &mut srv.ext.ai;
-    if st.exiting || st.busy {
+    if st.busy {
         return;
     }
     let now = Instant::now();
@@ -155,10 +170,22 @@ pub fn tick(srv: &mut Server) {
     srv.ext.ai.busy = spawned.is_ok();
 }
 
-/// When [`tick`] next looks (None while a look runs or the server is going).
+/// When [`tick`] next has work: a look (not while one runs) or a restored pane's screen
+/// to read. None while the server is going.
 pub fn deadline(srv: &Server) -> Option<Instant> {
     let st = &srv.ext.ai;
-    if st.exiting || st.busy { None } else { st.next_scan }
+    if st.exiting {
+        return None;
+    }
+    let scan = if st.busy { None } else { st.next_scan };
+    scan.into_iter().chain(st.answers.values().filter_map(answer::Watch::due)).min()
+}
+
+/// Output was parsed into `pane`.
+pub fn pane_output(srv: &mut Server, pane: PaneId) {
+    if let Some(w) = srv.ext.ai.answers.get_mut(&pane) {
+        w.output(Instant::now());
+    }
 }
 
 pub fn handle(srv: &mut Server, ev: Event) {
@@ -183,7 +210,13 @@ pub fn handle(srv: &mut Server, ev: Event) {
 /// Keeps what was found in panes that are still the ones looked at.
 fn set_found(srv: &mut Server, found: Vec<detect::Found>) {
     let live = |f: &detect::Found| srv.panes.get(&f.pane).is_some_and(|p| p.generation == f.generation && p.dead.is_none());
-    let found = found.into_iter().filter(live).map(|f| (f.pane, f)).collect();
+    let found: HashMap<PaneId, detect::Found> = found.into_iter().filter(live).map(|f| (f.pane, f)).collect();
+    // a Remote Control server running with its session is past its questions (one on
+    // the screen now is still answered)
+    let running: Vec<PaneId> = found.values().filter(|f| f.agent == snapshot::Agent::ClaudeRc && f.session_id.is_some()).map(|f| f.pane).collect();
+    for pane in running {
+        answer::finish(srv, pane);
+    }
     srv.ext.ai.found = found;
 }
 
@@ -231,6 +264,7 @@ fn save(srv: &mut Server, force: bool) -> Result<Option<PathBuf>, String> {
     let no_sessions = srv.sessions.is_empty();
     let st = &mut srv.ext.ai;
     let entries = with_awaited(entries, &mut st.awaited, Instant::now());
+    let entries = with_held(entries, &mut st.held);
     if !force {
         if no_sessions || st.written.as_ref() == Some(&entries) {
             st.pending = None;
@@ -265,6 +299,19 @@ fn with_awaited(mut entries: Vec<Entry>, awaited: &mut Vec<(Entry, Instant)>, no
         return entries;
     }
     entries.extend(awaited.iter().map(|(e, _)| e.clone()));
+    entries.sort_by(|a, b| (&a.session, a.window_index, a.pane_index).cmp(&(&b.session, b.window_index, b.pane_index)));
+    entries
+}
+
+/// `entries` (sorted as [`entries`] sorts them) with the held ones; `held` loses those
+/// whose session, or directory, a Remote Control server in `entries` has.
+fn with_held(mut entries: Vec<Entry>, held: &mut Vec<Entry>) -> Vec<Entry> {
+    let rc = |e: &Entry, h: &Entry| e.agent == h.agent && (e.cwd == h.cwd || e.key() == h.key());
+    held.retain(|h| !entries.iter().any(|e| rc(e, h)));
+    if held.is_empty() {
+        return entries;
+    }
+    entries.extend(held.iter().cloned());
     entries.sort_by(|a, b| (&a.session, a.window_index, a.pane_index).cmp(&(&b.session, b.window_index, b.pane_index)));
     entries
 }
@@ -309,6 +356,11 @@ fn off(v: Option<&str>) -> bool {
     super::is_off(v)
 }
 
+/// Whether `@ai-restore-claude-rc` leaves claude-rc entries out of a restore.
+fn rc_restore_off(srv: &Server) -> bool {
+    off(srv.opts_session.get("@ai-restore-claude-rc")) || off(srv.opts_server.get("@ai-restore-claude-rc"))
+}
+
 /// The automatic restore at server start: the snapshot is renamed to `.restored` first
 /// (a server that dies while restoring does not restore it again), then restored, then
 /// written again with what was restored.
@@ -347,8 +399,11 @@ fn auto_restore(srv: &mut Server) {
             for e in errors {
                 srv.add_message(&format!("ai-sessions: {e}"));
             }
-            if !done.is_empty() {
-                if let Err(e) = save(srv, false) {
+            // (held entries are written also when nothing was restored, and no session
+            // is there yet)
+            let held = !srv.ext.ai.held.is_empty();
+            if !done.is_empty() || held {
+                if let Err(e) = save(srv, held) {
                     srv.add_message(&format!("ai-sessions: {e}"));
                 }
             }
@@ -372,6 +427,23 @@ fn restore(srv: &mut Server, entries: &[Entry], dry_run: bool) -> (Vec<String>, 
         if running.contains(&key) || srv.ext.ai.restored.contains(&key) || !seen.insert(key) {
             continue;
         }
+        if e.agent == snapshot::Agent::ClaudeRc && rc_restore_off(srv) {
+            if !dry_run {
+                srv.add_message(&format!(
+                    "ai-sessions: not restored, @ai-restore-claude-rc is off: {}:{}.{} {} {} {}",
+                    e.session,
+                    e.window_index,
+                    e.pane_index,
+                    e.agent.name(),
+                    e.session_id.as_deref().unwrap_or("-"),
+                    e.cwd
+                ));
+                if !srv.ext.ai.held.iter().any(|h| h.key() == e.key()) {
+                    srv.ext.ai.held.push(e.clone());
+                }
+            }
+            continue;
+        }
         windows.entry((e.session.clone(), e.window_index)).or_default().push(e);
     }
     let (mut done, mut errors) = (Vec::new(), Vec::new());
@@ -388,9 +460,14 @@ fn restore(srv: &mut Server, entries: &[Entry], dry_run: bool) -> (Vec<String>, 
             continue;
         }
         match restore_window(srv, &commands) {
-            Ok(()) => {
-                let until = Instant::now() + RESTORED_GRACE;
-                for (e, c) in &commands {
+            Ok(panes) => {
+                let now = Instant::now();
+                let until = now + RESTORED_GRACE;
+                for ((e, c), pane) in commands.iter().zip(panes) {
+                    if e.agent == snapshot::Agent::ClaudeRc {
+                        answer::watch(srv, pane, now);
+                    }
+                    srv.ext.ai.held.retain(|h| h.key() != e.key());
                     srv.ext.ai.restored.insert(e.key());
                     srv.ext.ai.awaited.push(((*e).clone(), until));
                     done.push(line(e, c));
@@ -426,7 +503,7 @@ fn session_named(srv: &Server, name: &str) -> Option<SessId> {
 /// default shell in its directory), the layout, and each agent's command typed in.
 /// Names and directories are passed as arguments (`#` doubled: -s, -n and -c are
 /// formats), never through a shell.
-fn restore_window(srv: &mut Server, commands: &[(&Entry, String)]) -> Result<(), String> {
+fn restore_window(srv: &mut Server, commands: &[(&Entry, String)]) -> Result<Vec<PaneId>, String> {
     let first = commands[0].0;
     let esc = |s: &str| s.replace('#', "##");
     let window_of = |srv: &Server, sid: SessId, pane: PaneId| {
@@ -485,7 +562,7 @@ fn restore_window(srv: &mut Server, commands: &[(&Entry, String)]) -> Result<(),
         run(srv, &["send-keys", "-t", &target, "-l", cmd])?;
         run(srv, &["send-keys", "-t", &target, "Enter"])?;
     }
-    Ok(())
+    Ok(panes)
 }
 
 // ---- commands and formats ------------------------------------------------------------------
@@ -548,7 +625,7 @@ pub fn command(srv: &mut Server, name: &str, o: &Opts, ctx: &mut Ctx) -> Option<
     })
 }
 
-/// The agent last found in a pane (claude, codex or agy), for ext-ai-agents.
+/// The agent last found in a pane (claude, claude-rc, codex or agy), for ext-ai-agents.
 #[cfg_attr(not(feature = "ext-ai-agents"), allow(dead_code))]
 pub(crate) fn pane_agent(srv: &Server, pane: PaneId) -> Option<&'static str> {
     srv.ext.ai.found.get(&pane).filter(|f| srv.panes.get(&f.pane).is_some_and(|p| p.generation == f.generation)).map(|f| f.agent.name())
@@ -560,7 +637,7 @@ pub(crate) fn json_string(s: &str) -> String {
     json::string(s)
 }
 
-/// `#{pane_ai_agent}` (claude, codex, agy or empty) and `#{pane_ai_session_id}`.
+/// `#{pane_ai_agent}` (claude, claude-rc, codex, agy or empty) and `#{pane_ai_session_id}`.
 pub fn format_var(srv: &Server, name: &str, pane: Option<PaneId>) -> Option<String> {
     let found = || pane.and_then(|p| srv.ext.ai.found.get(&p)).filter(|f| srv.panes.get(&f.pane).is_some_and(|p| p.generation == f.generation));
     match name {
@@ -607,6 +684,29 @@ mod tests {
         // a never started: once its time is up it is left out
         assert_eq!(with_awaited(vec![e(5, "b")], &mut awaited, later), vec![e(5, "b")]);
         assert!(awaited.is_empty());
+    }
+
+    #[test]
+    fn held_entries_stay_until_a_server_runs_in_their_directory() {
+        let e = |agent, cwd: &str, id: &str| Entry {
+            session: "work".into(),
+            window_index: 1,
+            window_name: "w".into(),
+            automatic_rename: false,
+            pane_index: 0,
+            window_layout: String::new(),
+            window_panes: 1,
+            cwd: cwd.into(),
+            agent,
+            session_id: Some(id.into()),
+        };
+        use snapshot::Agent::{Claude, ClaudeRc};
+        let mut held = vec![e(ClaudeRc, "/p", "session_1")];
+        assert_eq!(with_held(Vec::new(), &mut held), vec![e(ClaudeRc, "/p", "session_1")]);
+        // another agent in the directory, or a server elsewhere, does not replace it
+        assert_eq!(with_held(vec![e(Claude, "/p", "x"), e(ClaudeRc, "/q", "session_2")], &mut held).len(), 3);
+        assert_eq!(with_held(vec![e(ClaudeRc, "/p", "session_3")], &mut held), vec![e(ClaudeRc, "/p", "session_3")]);
+        assert!(held.is_empty());
     }
 
     #[test]

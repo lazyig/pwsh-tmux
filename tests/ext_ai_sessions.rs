@@ -257,7 +257,6 @@ fn fake_claude(ai: &Ai) {
 }
 
 /// Waits (longer than wait_for: the panes are looked at every 5 seconds) until `f`.
-#[cfg(target_os = "linux")]
 fn wait_long(what: &str, mut f: impl FnMut() -> bool) {
     use std::time::{Duration, Instant};
     let start = Instant::now();
@@ -405,4 +404,239 @@ fn a_server_gone_before_its_agents_start_leaves_them_to_the_next() {
     std::fs::write(ai.restored(), saved).unwrap();
     ai.ok(&["ai-restore"]);
     assert_eq!(ai.windows("work"), "2 agents 1\n");
+}
+
+/// A fake Claude Code as a native program named `claude` (claude.exe), so that it runs
+/// as `claude rc` on every system (a script would be its interpreter). It notes each of
+/// its command lines in `<dir>/calls`. As a Remote Control server (`rc`,
+/// `remote-control`): with FAKE_ID set it writes its bridge pointer and starts a
+/// session process below itself, which writes its own session record; with a file
+/// `<dir>/ask` it then asks a yes/no question and notes the key it reads.
+const FAKE_RC: &str = r##"
+use std::io::{Read, Write};
+
+#[cfg(windows)]
+extern "system" {
+    fn GetStdHandle(n: u32) -> *mut core::ffi::c_void;
+    fn SetConsoleMode(h: *mut core::ffi::c_void, mode: u32) -> i32;
+}
+
+fn raw() {
+    #[cfg(windows)]
+    unsafe {
+        SetConsoleMode(GetStdHandle(-10i32 as u32), 0);
+    }
+    #[cfg(unix)]
+    let _ = std::process::Command::new("stty").args(["-icanon", "min", "1", "time", "0"]).status();
+}
+
+fn json(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
+    let note = |line: String| {
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("calls")).unwrap();
+        writeln!(f, "{}", line).unwrap();
+    };
+    let claude = dir.join("home").join(".claude");
+    let cwd = json(&std::env::current_dir().unwrap().to_string_lossy());
+    let pid = std::process::id();
+    let id = std::env::var("FAKE_ID").ok();
+    if args.first().map(String::as_str) == Some("--print") {
+        std::fs::create_dir_all(claude.join("sessions")).unwrap();
+        let record = format!(
+            "{{\"pid\":{},\"sessionId\":\"11111111-2222-4333-8444-555555555555\",\"cwd\":\"{}\",\"kind\":\"interactive\",\"entrypoint\":\"sdk-cli\",\"bridgeSessionId\":\"{}\"}}",
+            pid, cwd, id.unwrap_or_default()
+        );
+        std::fs::write(claude.join("sessions").join(format!("{}.json", pid)), record).unwrap();
+    } else {
+        note(args.join(" "));
+        if let Some(id) = &id {
+            let project = claude.join("projects").join("fake");
+            std::fs::create_dir_all(&project).unwrap();
+            let mut start = String::new();
+            if let Ok(stat) = std::fs::read_to_string("/proc/self/stat") {
+                if let Some(t) = stat.rsplit(')').next().and_then(|f| f.split_whitespace().nth(19)) {
+                    start = format!("\"procStart\":\"{}\",", t);
+                }
+            }
+            let pointer = format!("{{\"sessionId\":\"{}\",\"environmentId\":\"env_1\",\"source\":\"standalone\",\"pid\":{},{}\"dir\":\"{}\"}}", id, pid, start, cwd);
+            std::fs::write(project.join("bridge-pointer.json"), pointer).unwrap();
+            std::process::Command::new(&exe).args(["--print", "--sdk-url", "wss://example.invalid"]).spawn().unwrap();
+        }
+        if dir.join("ask").exists() {
+            raw();
+            print!("Continue? (y/n) ");
+            std::io::stdout().flush().unwrap();
+            let mut key = [0u8; 1];
+            if std::io::stdin().read(&mut key).unwrap_or(0) == 1 {
+                note(format!("got {}", key[0] as char));
+            }
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_secs(120));
+}
+"##;
+
+/// Builds [`FAKE_RC`] (once) and puts it in `ai`'s bin: its path, with forward slashes.
+fn fake_rc(ai: &Ai) -> String {
+    static BUILT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let name = if cfg!(windows) { "claude.exe" } else { "claude" };
+    let exe = BUILT.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("pwsh-tmux-ext-ai-fake-rc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("fake.rs"), FAKE_RC).unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = Command::new(rustc).args(["--edition", "2021", "-o", name, "fake.rs"]).current_dir(&dir).output().expect("run rustc");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let exe = std::fs::read(dir.join(name)).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        exe
+    });
+    let path = ai.dir.join("bin").join(name);
+    // (written by another process, so that no test forking meanwhile holds it open for
+    // writing when it is run)
+    let tmp = ai.dir.join("claude.bin");
+    std::fs::write(&tmp, exe).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Command::new("cp").arg("-p").arg(&tmp).arg(&path).status().unwrap().success());
+    }
+    #[cfg(windows)]
+    std::fs::copy(&tmp, &path).unwrap();
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Templates that run the fake claude by its path (a login shell's PATH may put a real
+/// claude first).
+fn rc_templates(fake: &str) -> String {
+    let run = if cfg!(windows) { format!("& '{fake}'") } else { format!("'{fake}'") };
+    format!("set -g @ai-resume-claude-rc \"{run} remote-control --session-id #{{ai_session_id}}\"\nset -g @ai-continue-claude-rc \"{run} remote-control --continue\"\n{TEMPLATES}")
+}
+
+/// The fake claude's command lines and keys read so far.
+fn calls(ai: &Ai) -> String {
+    std::fs::read_to_string(ai.dir.join("calls")).unwrap_or_default()
+}
+
+#[test]
+fn a_claude_rc_pane_is_recorded_and_comes_back() {
+    let ai = Ai::new("ext-ai-rc");
+    let fake = fake_rc(&ai);
+    let proj = ai.dir.join("proj");
+    let proj_s = proj.to_string_lossy().into_owned();
+    let id = "session_0123456789abcdefghijklmn";
+    let cfg = ai.config(&rc_templates(&fake));
+    ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "work", "-n", "rc", "-c", &proj_s, "-e", &format!("FAKE_ID={id}"), &fake, "rc"]);
+    wait_long("the snapshot", || std::fs::read_to_string(ai.snapshot()).is_ok_and(|t| t.contains(id)));
+    // the server, not the session it runs below itself
+    wait_for("the session's record", || std::fs::read_dir(ai.home().join(".claude/sessions")).is_ok_and(|d| d.count() == 1));
+    ai.ok(&["ai-save"]);
+    assert_eq!(ai.ok(&["display-message", "-p", "-t", "work:", "#{pane_ai_agent} #{pane_ai_session_id}"]), format!("claude-rc {id}\n"));
+    assert!(ai.ok(&["ai-list"]).contains(&format!(" claude-rc {id} ")));
+    let text = std::fs::read_to_string(ai.snapshot()).unwrap();
+    assert!(text.contains("\"agent\": \"claude-rc\"") && !text.contains("\"agent\": \"claude\"") && !text.contains("11111111-"), "{text}");
+    ai.ok(&["kill-server"]);
+    wait_for("the server to go", || !ai.cmd(&["list-sessions"]).0);
+    ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "other"]);
+    wait_long("the resume command", || calls(&ai).contains(&format!("remote-control --session-id {id}\n")));
+}
+
+#[test]
+fn a_claude_rc_without_an_id_is_continued() {
+    let ai = Ai::new("ext-ai-rc-noid");
+    let fake = fake_rc(&ai);
+    let proj = ai.dir.join("proj");
+    let cfg = ai.config(&rc_templates(&fake));
+    // on Unix the command line says it is a server; where it cannot be read, the bridge
+    // pointer does, which this one does not write
+    #[cfg(unix)]
+    {
+        ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "live", "-c", &proj.to_string_lossy(), &fake, "remote-control", "--name", "x"]);
+        wait_long("the snapshot", || std::fs::read_to_string(ai.snapshot()).is_ok_and(|t| t.contains("\"agent\": \"claude-rc\", \"session_id\": null")));
+        ai.ok(&["kill-server"]);
+        wait_for("the server to go", || !ai.cmd(&["list-sessions"]).0);
+    }
+    #[cfg(windows)]
+    write_snapshot(&ai, &[entry("live", 0, "rc", 0, 1, &proj, "claude-rc", None)]);
+    std::fs::remove_file(ai.dir.join("calls")).ok();
+    ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "other"]);
+    wait_long("the continue command", || calls(&ai).contains("remote-control --continue\n"));
+}
+
+/// `@ai-restore-claude-rc off` leaves claude-rc entries out, keeps them in the snapshot,
+/// and restores them once it is on again.
+#[test]
+fn claude_rc_restore_off_keeps_the_entry() {
+    let ai = Ai::new("ext-ai-rc-off");
+    let proj = ai.dir.join("proj");
+    let entries = [entry("work", 2, "rc", 0, 1, &proj, "claude-rc", Some("session_off1")), entry("work", 4, "c", 0, 1, &proj, "claude", Some("aaaa-1"))];
+    write_snapshot(&ai, &entries);
+    // the default commands, shown only
+    let cfg = ai.config(&format!("{TEMPLATES}set -g @ai-restore off\n"));
+    ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "other"]);
+    let plan = ai.ok(&["ai-restore", "-n"]);
+    assert!(plan.contains(": claude remote-control --session-id session_off1\n"), "{plan}");
+    ai.ok(&["set", "-g", "@ai-restore-claude-rc", "off"]);
+    let plan = ai.ok(&["ai-restore", "-n"]);
+    assert!(!plan.contains("claude-rc") && plan.contains("RESUMED-aaaa-1"), "{plan}");
+    ai.ok(&["kill-server"]);
+    wait_for("the server to go", || !ai.cmd(&["list-sessions"]).0);
+
+    // the automatic restore leaves it out, also when it is all there is
+    for entries in [&entries[..], &entries[..1]] {
+        write_snapshot(&ai, entries);
+        let cfg = ai.config(&format!("{TEMPLATES}set -g @ai-restore-claude-rc off\n"));
+        ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "other"]);
+        if entries.len() > 1 {
+            assert_eq!(ai.windows("work"), "4 c 1\n");
+        } else {
+            assert!(!ai.cmd(&["list-windows", "-t", "work"]).0);
+        }
+        let messages = ai.ok(&["show-messages"]);
+        assert!(messages.contains("not restored, @ai-restore-claude-rc is off: work:2.0 claude-rc session_off1"), "{messages}");
+        assert!(std::fs::read_to_string(ai.snapshot()).unwrap().contains("session_off1"));
+        ai.ok(&["kill-server"]);
+        wait_for("the server to go", || !ai.cmd(&["list-sessions"]).0);
+    }
+
+    // on again (the snapshot the last server wrote still has it)
+    let fake = fake_rc(&ai);
+    let cfg = ai.config(&rc_templates(&fake));
+    ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "other"]);
+    wait_long("the resume command", || calls(&ai).contains("remote-control --session-id session_off1\n"));
+}
+
+#[test]
+fn a_question_after_a_claude_rc_restore_is_answered() {
+    let ai = Ai::new("ext-ai-rc-ask");
+    let fake = fake_rc(&ai);
+    let proj = ai.dir.join("proj");
+    std::fs::write(ai.dir.join("ask"), "").unwrap();
+    write_snapshot(&ai, &[entry("work", 2, "rc", 0, 1, &proj, "claude-rc", Some("session_ask1"))]);
+    let cfg = ai.config(&rc_templates(&fake));
+    ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "other"]);
+    wait_long("the answer", || calls(&ai).contains("got y\n"));
+    let messages = ai.ok(&["show-messages"]);
+    assert!(messages.contains("ai-sessions: answered \"continue? (y/n)\" in %"), "{messages}");
+}
+
+#[test]
+fn claude_rc_answer_off_leaves_the_question() {
+    let ai = Ai::new("ext-ai-rc-noask");
+    let fake = fake_rc(&ai);
+    let proj = ai.dir.join("proj");
+    std::fs::write(ai.dir.join("ask"), "").unwrap();
+    write_snapshot(&ai, &[entry("work", 2, "rc", 0, 1, &proj, "claude-rc", Some("session_ask2"))]);
+    let cfg = ai.config(&format!("{}set -g @ai-claude-rc-answer off\n", rc_templates(&fake)));
+    ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "other"]);
+    ai.wait_text("work:2.0", "Continue? (y/n)");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(!calls(&ai).contains("got"), "{}", calls(&ai));
 }

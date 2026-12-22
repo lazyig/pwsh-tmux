@@ -262,8 +262,9 @@ PowerShell prompt hook described below.
 
 Builds made with `cargo build --release --features ext` add features tmux does not have:
 windows numbered from 1 with the mouse on, the [catppuccin](https://github.com/catppuccin/tmux)
-theme built in and applied after your configuration, AI agent sessions (Claude Code,
-Codex, Antigravity) that come back after a reboot or `kill-server`, and `ai-*` commands
+theme built in and applied after your configuration, AI agent sessions (Claude Code and
+its Remote Control, Codex, Antigravity) that come back after a reboot or `kill-server`,
+and `ai-*` commands
 for an agent working in a pane (run a server or build in a pane of its own, wait for its
 output, read only what is new, `#{ai_state}` and a bell when an agent waits for you,
 prefix `a` to go to it, and the agents on the status line), and marks for PowerShell's

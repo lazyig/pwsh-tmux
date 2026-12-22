@@ -938,7 +938,7 @@ ai-read -t pane [-s] [-S lines]
 
 ai-ls [-j]
     Every pane: id, session:window.pane, alive or dead (and how it ended), owner
-    (@ai_owner, +allow with @ai_allow on), agent (claude, codex, agy), #{ai_state},
+    (@ai_owner, +allow with @ai_allow on), agent (claude, claude-rc, codex, agy), #{ai_state},
     command and directory, tab separated. -j: a JSON array with the keys pane,
     target, session, window, index, command, cwd, title, alive, exit_status,
     exit_signal, owner, allow, agent, state.
@@ -962,7 +962,7 @@ ai-help
 #{ai_state}: the pane's @ai_state if set (an agent's hooks set it: working, waiting,
 idle, ...), else done (the pane is dead), working (an agent found in the pane had
 output in the last 3 seconds) or idle. When a pane's @ai_state becomes \"waiting\" its
-window rings the bell once. #{ai_agent}: claude, codex, agy or empty. #{ai_agents},
+window rings the bell once. #{ai_agent}: claude, claude-rc, codex, agy or empty. #{ai_agents},
 #{ai_working}, #{ai_waiting}, #{ai_idle}: how many agents there are, and in each state.
 
 The owner rule only stops an agent from typing into the user's panes by mistake; it is

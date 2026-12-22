@@ -216,6 +216,7 @@ looks at what runs under each pane (the pane's process and all its descendants):
 
 | Agent | How its pane is found | How its session id is found |
 |---|---|---|
+| Claude Code Remote Control (`claude-rc`) | Claude Code (a process named `claude`, or whose command line starts with `claude` or `.../claude/versions/<version>`) whose first word that is not an option is `rc` or `remote-control`. The session processes it starts below itself are part of it, not `claude` agents. | `sessionId` (`session_...`) of the `<config dir>/projects/*/bridge-pointer.json` that names the process's `pid` (on Linux also its `procStart`; on every system written since the process started) |
 | Claude Code (`claude`) | `<config dir>/sessions/<pid>.json`, which Claude Code writes for each interactive session (`CLAUDE_CONFIG_DIR`, else `~/.claude`; `%USERPROFILE%\.claude` on Windows): that pid is the pane's process or a descendant of it. On Linux the record's `procStart` and `pidDomain` must also be the live process's (not a reused pid, not another container's). Records whose `kind` is not `interactive` are ignored. | `sessionId` of that record |
 | Codex (`codex`) | a process named `codex` (the native program, under the npm wrapper or not), except `codex exec`, `codex app-server` and other non-interactive subcommands | the interactive rollout (`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl`, `CODEX_HOME` defaults to `~/.codex`; not `codex exec`'s or a subagent's) of the process's directory written since it started; with several codex processes in one directory, each takes the first one made after it started |
 | Antigravity (`agy`) | a process named `agy` (not its background updater or `-p` print mode) | its last conversation in that directory (`~/.gemini/antigravity-cli/cache/last_conversations.json`), when that conversation's file changed since the process started |
@@ -243,7 +244,10 @@ count. If one pane has several agents (Claude Code running
 `codex exec`, say) the one nearest the pane counts.
 
 On Windows the directory of a Codex or Antigravity process is not read; the pane's
-directory is used instead.
+directory is used instead. Nor are command lines read there: a `claude.exe` is taken for
+a Remote Control server when a `standalone` bridge pointer names its pid, so one that has
+written no pointer yet is not found (and a session it runs may be taken for a `claude`
+agent meanwhile).
 
 ### The snapshot
 
@@ -317,7 +321,8 @@ named sessions at login should use `new-session -A -s NAME` or
    starts the default shell in the agent's directory; the saved layout is applied when
    every pane of the window was an agent, `tiled` otherwise;
 4. the agent's resume command is typed into the shell, followed by Enter, so the pane
-   stays when the agent exits and the command is in the shell's history.
+   stays when the agent exits and the command is in the shell's history;
+5. in a `claude-rc` pane, a yes/no question the command asks is answered (below).
 
 Agent sessions already running in this server, or restored by it before, are skipped, so
 running `ai-restore` again adds nothing. Show what happened with `show-messages`
@@ -337,6 +342,11 @@ created new without following links.
 | Option | Default |
 |---|---|
 | `@ai-restore` | on; `off` (or `no`, `false`, `0`, `none`) turns off the automatic restore (the snapshot is kept for `ai-restore`) |
+| `@ai-restore-claude-rc` | on; `off` (or `no`, `false`, `0`, `none`) leaves `claude-rc` entries out of the automatic restore and `ai-restore` |
+| `@ai-claude-rc-answer` | on; `off` (or `no`, `false`, `0`, `none`) answers no question |
+| `@ai-claude-rc-answer-keys` | `y` (`send-keys` key names separated by spaces, for example `y Enter`) |
+| `@ai-resume-claude-rc` | `claude remote-control --session-id #{ai_session_id}` |
+| `@ai-continue-claude-rc` | `claude remote-control --continue` (when the id is not known) |
 | `@ai-resume-claude` | `claude --resume #{ai_session_id}` |
 | `@ai-resume-codex` | `codex resume #{ai_session_id}` |
 | `@ai-resume-agy` | `agy --conversation #{ai_session_id}` |
@@ -348,6 +358,25 @@ created new without following links.
 rest of the text is typed as it is). Set them in your configuration, for example
 `set -g @ai-resume-claude "claude --resume #{ai_session_id} --model opus"`.
 
+### Claude Code Remote Control
+
+A `claude-rc` entry left out because `@ai-restore-claude-rc` is off is named in the
+message log and stays in the snapshot (also across restarts), so turning the option on
+and running `ai-restore`, or the next start, brings it back; it is dropped once a Remote
+Control server runs in its directory.
+
+The command a restore types may ask a yes/no question before it starts. For 60 seconds
+after typing it (less if the server is found running with its session id), the server
+reads the lines around that pane's cursor when the pane has output, and sends
+`@ai-claude-rc-answer-keys` for a question it has not answered: at most 3 answers a pane,
+each in the message log. A question is recognised only by its text, in any case:
+`(y/n)`, `[y/n]`, `y/n?`, `(yes/no)` or `[yes/no]` (so also `(Y/n)`, `[y/N]`). A menu to
+choose from with the arrow keys is not one. Any such text near the cursor in that time is
+answered, also a question from the shell's start-up files; `set -g @ai-claude-rc-answer
+off` turns answering off, or change the keys if `y` is not what your question takes.
+Panes not restored by ai-sessions as `claude-rc` are never typed into, and neither is a
+pane in a mode or a window with `synchronize-panes` on.
+
 ### Commands and formats
 
 | Command | |
@@ -356,7 +385,7 @@ rest of the text is typed as it is). Set them in your configuration, for example
 | `ai-save` | looks at the panes now (or, if the helper thread is looking at that moment, takes what it found last) and writes the snapshot (even an empty one) |
 | `ai-restore [-n]` | restores the snapshot (or its `.restored` backup) by hand; `-n` prints what would be restored |
 
-`#{pane_ai_agent}` is `claude`, `codex`, `agy` or empty, and `#{pane_ai_session_id}` the
+`#{pane_ai_agent}` is `claude`, `claude-rc`, `codex`, `agy` or empty, and `#{pane_ai_session_id}` the
 session id, for example `list-panes -a -F "#{session_name}:#{window_index} #{pane_ai_agent}"`.
 
 ## ext-ai-agents
@@ -453,7 +482,7 @@ by mistake, it is **not a security boundary**.
 
 ### `#{ai_state}` and the bell
 
-`#{ai_agent}` is the agent found in the pane (`claude`, `codex`, `agy`, as
+`#{ai_agent}` is the agent found in the pane (`claude`, `claude-rc`, `codex`, `agy`, as
 `#{pane_ai_agent}`; found by ext-ai-sessions every 5 seconds). `#{ai_state}` is
 
 1. the pane option `@ai_state` when it is set and not empty: the agent's own hooks say
