@@ -5,6 +5,14 @@
 mod common;
 use common::*;
 
+/// The status-right the theme sets: with ext-ai-agents its AI agents' module comes first
+/// while the server has agents.
+const STATUS_RIGHT: &str = if cfg!(feature = "ext-ai-agents") {
+    "#{?ai_agents,#{E:@catppuccin_status_ai},}#{E:@catppuccin_status_application}#{E:@catppuccin_status_session}"
+} else {
+    "#{E:@catppuccin_status_application}#{E:@catppuccin_status_session}"
+};
+
 /// catppuccin mocha's base and latte's.
 const MOCHA_BASE: &str = "#1e1e2e";
 const LATTE_BASE: &str = "#eff1f5";
@@ -38,7 +46,7 @@ fn theme_applies_without_a_configuration() {
     assert_eq!(show(&ctx, "@catppuccin_flavor"), "mocha");
     assert_eq!(show(&ctx, "@catppuccin_window_status_style"), "rounded");
     assert_eq!(show(&ctx, "status-left"), "");
-    assert_eq!(show(&ctx, "status-right"), "#{E:@catppuccin_status_application}#{E:@catppuccin_status_session}");
+    assert_eq!(show(&ctx, "status-right"), STATUS_RIGHT);
     assert_eq!(show(&ctx, "status-right-length"), "100");
     assert_eq!(show(&ctx, "status-left-length"), "100");
     // rounded window tabs
@@ -57,10 +65,21 @@ fn theme_is_the_same_as_sourcing_the_files() {
     let builtin = Ctx::with_ext("ctp-builtin");
     builtin.ok(&["new-session", "-d", "-s", "a"]);
     let dir = vendored();
+    // pwsh-tmux's AI agents' module, next to a copy of catppuccin's utils as it is built in
+    let ai = test_temp("ctp-ai-module");
+    let ai_module = if cfg!(feature = "ext-ai-agents") {
+        std::fs::create_dir_all(ai.join("status")).unwrap();
+        std::fs::create_dir_all(ai.join("utils")).unwrap();
+        std::fs::copy(format!("{}/ext/ai-agents/catppuccin_ai.conf", env!("CARGO_MANIFEST_DIR")), ai.join("status/ai.conf")).unwrap();
+        std::fs::copy(format!("{dir}/utils/status_module.conf"), ai.join("utils/status_module.conf")).unwrap();
+        format!("source {}/status/ai.conf\n", ai.to_string_lossy().replace('\\', "/"))
+    } else {
+        String::new()
+    };
     let f = config(
         "disk",
         &format!(
-            "set -g mouse on\nset -g base-index 1\nset -ogq @catppuccin_flavor mocha\nset -ogq @catppuccin_window_status_style rounded\n{}source {dir}/catppuccin_options_tmux.conf\nsource {dir}/catppuccin_tmux.conf\nset -g status-left \"\"\nset -g status-right \"#{{E:@catppuccin_status_application}}#{{E:@catppuccin_status_session}}\"\nset -g status-left-length 100\nset -g status-right-length 100\n",
+            "set -g mouse on\nset -g base-index 1\nset -ogq @catppuccin_flavor mocha\nset -ogq @catppuccin_window_status_style rounded\n{}source {dir}/catppuccin_options_tmux.conf\nsource {dir}/catppuccin_tmux.conf\n{ai_module}set -g status-left \"\"\nset -g status-right \"{STATUS_RIGHT}\"\nset -g status-left-length 100\nset -g status-right-length 100\n",
             if cfg!(windows) { "set -ogq @catppuccin_window_text \" #W\"\nset -ogq @catppuccin_window_current_text \" #W\"\n" } else { "" }
         ),
     );
@@ -85,6 +104,32 @@ fn theme_renders_on_the_status_line() {
     });
 }
 
+/// The AI agents' module: shown while the server has agents, with how many are in each
+/// state, peach while one waits.
+#[cfg(feature = "ext-ai-agents")]
+#[test]
+fn the_ai_module_counts_the_agents() {
+    let ctx = Ctx::with_ext("ctp-ai");
+    let t = Term::attach(&ctx, &["new-session", "-s", "a"], 120, 20);
+    t.wait_screen("themed status line", |_| t.row(19).trim_end().ends_with(" a"));
+    assert!(!t.row(19).contains("idle") && !t.row(19).contains("waiting"), "{}", t.row(19));
+    ctx.ok(&["new-window", "-d", "-t", "a:5"]);
+    ctx.ok(&["set", "-p", "-t", "a:5", "@ai_state", "waiting"]);
+    t.wait_screen("an agent that waits", |_| t.row(19).contains(" 1 waiting"));
+    assert_eq!(ctx.fmt("a", "#{ai_agents} #{ai_working} #{ai_waiting} #{ai_idle}"), "1 0 1 0");
+    // peach (mocha's #fab387) while it waits
+    assert!(ctx.fmt("a", "#{E:@catppuccin_status_ai}").contains("#fab387"), "{}", ctx.fmt("a", "#{E:@catppuccin_status_ai}"));
+    ctx.ok(&["set", "-p", "-t", "a", "@ai_state", "working"]);
+    ctx.ok(&["set", "-p", "-t", "a:5", "@ai_state", "idle"]);
+    t.wait_screen("one working, one idle", |_| t.row(19).contains(" 1 working 1 idle"));
+    assert!(!ctx.fmt("a", "#{E:@catppuccin_status_ai}").contains("#fab387"));
+    // no agents: no module
+    ctx.ok(&["set", "-pu", "-t", "a", "@ai_state"]);
+    ctx.ok(&["set", "-pu", "-t", "a:5", "@ai_state"]);
+    t.wait_screen("no module", |_| !t.row(19).contains("idle"));
+    assert!(!t.row(19).contains('\u{f06a9}'), "{}", t.row(19));
+}
+
 #[test]
 fn configuration_choices_are_kept() {
     let ctx = Ctx::with_ext("ctp-choices");
@@ -94,7 +139,7 @@ fn configuration_choices_are_kept() {
     assert_eq!(show(&ctx, "status-left"), "mine");
     // the rest of the status line is still the theme's
     assert_eq!(show(&ctx, "status-left-length"), "100");
-    assert!(show(&ctx, "status-right").starts_with("#{E:@catppuccin_status_application}"));
+    assert_eq!(show(&ctx, "status-right"), STATUS_RIGHT);
     assert!(!show(&ctx, "window-status-format").contains('\u{e0b6}'));
     let _ = std::fs::remove_file(f);
 }

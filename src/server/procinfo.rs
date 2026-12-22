@@ -106,12 +106,25 @@ $l = $executionContext.SessionState.Path.CurrentLocation; \
 if ($l.Provider.Name -eq 'FileSystem') { [Console]::Write([char]27 + ']7;file://localhost/' + ($l.ProviderPath -replace '%','%25' -replace ';','%3B' -replace '\\\\','/') + [char]7) }; \
 $p }";
 
+/// [`PWSH_HOOK`], with `marks` also writing OSC 133 A where each prompt starts (the
+/// extensions' choice, see `ext::prompt_marks`), after the user's prompt has run (so it
+/// still sees `$?`) and before its text is written: copy mode's next-prompt and
+/// previous-prompt and the pane-shell-prompt hook then work for PowerShell. A prompt that
+/// writes its own marks (oh-my-posh's shell integration) marks the same line again.
+fn pwsh_hook(marks: bool) -> String {
+    const CALL: &str = "$p = & $global:__pwsh_tmux_prompt; ";
+    if !marks {
+        return PWSH_HOOK.into();
+    }
+    PWSH_HOOK.replacen(CALL, &format!("{CALL}[Console]::Write([char]27 + ']133;A' + [char]7); "), 1)
+}
+
 /// argv for an interactive shell.
 pub fn interactive(shell: &str) -> Vec<String> {
     if is_powershell(shell) {
         let mut v = vec![shell.to_string(), "-NoLogo".into()];
         if cfg!(windows) && std::env::var_os("PWSH_TMUX_NO_HOOK").is_none() {
-            v.extend(["-NoExit".into(), "-Command".into(), PWSH_HOOK.into()]);
+            v.extend(["-NoExit".into(), "-Command".into(), pwsh_hook(crate::ext::prompt_marks())]);
         }
         return v;
     }
@@ -1535,7 +1548,7 @@ mod unix_tests {
 
 #[cfg(test)]
 mod hook_tests {
-    use super::PWSH_HOOK;
+    use super::{PWSH_HOOK, pwsh_hook};
 
     /// The prompt wrapper runs the user's prompt before anything else, so that prompt
     /// sees `$?` of the command line; any statement before it would set `$?` to True.
@@ -1546,5 +1559,19 @@ mod hook_tests {
         // and it gives back what that prompt gave, after writing the location
         assert!(body.trim_end().ends_with("; $p }"), "{body}");
         assert!(body.find("]7;file://").unwrap() > body.find("& $global:__pwsh_tmux_prompt").unwrap());
+    }
+
+    /// With the marks, the user's prompt still runs first; the mark is written after it
+    /// and before the prompt's text is given back. Without them the hook is unchanged.
+    #[test]
+    fn prompt_marks_come_after_the_users_prompt() {
+        assert_eq!(pwsh_hook(false), PWSH_HOOK);
+        let hook = pwsh_hook(true);
+        let body = hook.split_once("function global:prompt {").unwrap().1;
+        assert!(body.trim_start().starts_with("$p = & $global:__pwsh_tmux_prompt;"), "{body}");
+        assert!(body.trim_end().ends_with("; $p }"), "{body}");
+        let mark = body.find("[Console]::Write([char]27 + ']133;A' + [char]7);").unwrap();
+        assert!(mark > body.find("& $global:__pwsh_tmux_prompt").unwrap());
+        assert_eq!(body.matches("]133;").count(), 1);
     }
 }

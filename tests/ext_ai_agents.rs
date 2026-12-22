@@ -527,11 +527,50 @@ fn a_hook_on_output_that_sets_waiting_rings() {
     }
 }
 
+/// ai-next (prefix a): to an agent that waits, the next after the current pane, else to
+/// an idle one; working agents and panes with no agent are passed over.
+#[test]
+fn ai_next_goes_to_an_agent_that_waits_then_to_an_idle_one() {
+    let ag = Ag::new("agents-next");
+    for w in ["2", "3", "4", "5"] {
+        ag.ctx.ok(&["new-window", "-d", "-t", &format!("w:{w}")]);
+    }
+    let id = |w: &str| ag.fmt(&format!("w:{w}"), "#{pane_id}");
+    // no agents yet (the first pane is a shell): nothing to go to
+    let o = ag.fails(&["ai-next", "-p"]);
+    assert!(o.stderr.contains("no agent"), "{}", o.stderr);
+    ag.ctx.ok(&["set", "-p", "-t", "w:2", "@ai_state", "idle"]);
+    ag.ctx.ok(&["set", "-p", "-t", "w:3", "@ai_state", "working"]);
+    ag.ctx.ok(&["set", "-p", "-t", "w:4", "@ai_state", "waiting"]);
+    ag.ctx.ok(&["set", "-p", "-t", "w:5", "@ai_state", "waiting"]);
+    assert_eq!(ag.fmt("w", "#{ai_agents} #{ai_working} #{ai_waiting} #{ai_idle}"), "4 1 2 1");
+    assert_eq!(ag.ok(&["ai-next", "-p"]).trim(), id("4"));
+    // the key, from an attached client
+    let t = Term::attach(&ag.ctx, &["attach", "-t", "w"], 120, 30);
+    wait_for("the client", || ag.ctx.ok(&["list-clients"]).lines().count() == 1);
+    let current = || ag.ctx.ok(&["display", "-p", "-t", "w", "#{window_index}"]).trim().to_string();
+    t.prefix(b"a");
+    wait_for("window 4", || current() == "4");
+    t.prefix(b"a");
+    wait_for("window 5", || current() == "5");
+    t.prefix(b"a");
+    wait_for("back to window 4", || current() == "4");
+    // none waits: the idle one
+    ag.ctx.ok(&["set", "-p", "-t", "w:4", "@ai_state", "idle"]);
+    ag.ctx.ok(&["set", "-p", "-t", "w:5", "@ai_state", "working"]);
+    t.prefix(b"a");
+    wait_for("window 2", || current() == "2");
+    // a pane whose hooks cleared @ai_state (and no agent found in it) is no agent's
+    ag.ctx.ok(&["set", "-pu", "-t", "w:4", "@ai_state"]);
+    assert_eq!(ag.ok(&["ai-next", "-p"]).trim(), id("2"));
+    assert!(ag.ctx.ok(&["list-keys", "-T", "prefix", "a"]).contains("ai-next"));
+}
+
 #[test]
 fn ai_help_documents_the_commands() {
     let ag = Ag::new("agents-help");
     let help = ag.ok(&["ai-help"]);
-    for c in ["ai-run", "ai-wait", "ai-read", "ai-ls", "ai-send", "ai-kill", "#{ai_state}", "not a security boundary"] {
+    for c in ["ai-run", "ai-wait", "ai-read", "ai-ls", "ai-next", "ai-send", "ai-kill", "#{ai_state}", "#{ai_waiting}", "not a security boundary"] {
         assert!(help.contains(c), "{c} in {help}");
     }
 }

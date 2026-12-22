@@ -10,10 +10,10 @@ and Linux; `python tools/build_release.py --ext`) have every extension.
 
 | Feature | What it does |
 |---|---|
-| `ext-defaults` | Option defaults that differ from tmux's: `mouse on`, `base-index 1` |
-| `ext-catppuccin` | The [catppuccin/tmux](https://github.com/catppuccin/tmux) v2.3.2 theme (mocha, rounded windows), built in and applied after your configuration |
+| `ext-defaults` | Option defaults that differ from tmux's: `mouse on`, `base-index 1`; on Windows PowerShell's prompts are marked (OSC 133), so copy mode can jump between them |
+| `ext-catppuccin` | The [catppuccin/tmux](https://github.com/catppuccin/tmux) v2.3.2 theme (mocha, rounded windows), built in and applied after your configuration; with `ext-ai-agents` the status line also shows the AI agents |
 | `ext-ai-sessions` | Remembers which AI agent sessions (Claude Code, Codex, Antigravity) run in which window and brings only those back after the server has gone (reboot, crash, `kill-server`) |
-| `ext-ai-agents` | Commands for an AI agent working in a pane: run a process in a pane of its own and wait for its output or exit, read only what is new, list the panes; `#{ai_state}` and a bell when an agent waits for you (needs `ext-ai-sessions`, which it turns on) |
+| `ext-ai-agents` | Commands for an AI agent working in a pane: run a process in a pane of its own and wait for its output or exit, read only what is new, list the panes; `#{ai_state}`, a bell when an agent waits for you, and `ai-next` (prefix `a`) to go to it (needs `ext-ai-sessions`, which it turns on) |
 | `ext` | All of the above |
 
 ## Building
@@ -44,7 +44,8 @@ CARGO_TARGET_DIR=target-ext cargo test --features ext
 
 With `PWSH_TMUX_NO_EXT=1` in the environment of the command that starts the server, the
 server does none of the extensions' work: no extra defaults, no theme, no `pwsh-tmux-builtin:/`
-files, no AI session snapshot or restore, no `#{ai_state}` or bell for waiting agents. The `ai-*` commands are compiled into the
+files, no AI session snapshot or restore, no `#{ai_state}` or bell for waiting agents, no
+`ai-next` key, no prompt marks. The `ai-*` commands are compiled into the
 command table, so they are still listed by `list-commands`, but they fail when run. (They
 never take a prefix of a tmux command: `a` is still `attach-session`, as in tmux.) It is read once, when the server starts. The integration tests set it, so the
 whole tmux test suite runs unchanged against an extension build; the `tests/ext_*.rs`
@@ -63,6 +64,24 @@ defaults:
 `pane-base-index` is unchanged (panes count from 0). Anything your configuration sets wins
 (`set -g base-index 0` gives tmux's numbering back). `set -gu base-index` goes back to
 tmux's default, 0. The list is `DEFAULTS` in `src/ext/defaults.rs`.
+
+### PowerShell's prompts (Windows)
+
+On Windows pwsh-tmux wraps PowerShell's `prompt` function to report the directory (OSC 7,
+see the README; `PWSH_TMUX_NO_HOOK=1` turns it off). With ext-defaults the wrapper also
+writes OSC 133 A, which marks the line where each prompt starts, as shells with shell
+integration do. Then, as in tmux:
+
+- copy mode's `previous-prompt` and `next-prompt` (`C-M-Up` and `C-M-Down`) go to the
+  prompts before and after, so to the start of each command's output;
+- `#{pane_last_prompt_time}` is set and the `pane-shell-prompt` hook runs.
+
+The mark is written after your own prompt function has run, so it still sees `$?`, and
+before its text. Only the prompt is marked: PowerShell has no hook before a command runs
+(OSC 133 C) and the wrapper does not read the command's status (D), so `next-prompt -o`,
+`#{pane_command_status}` and the pane-command-started and -finished hooks still need a
+prompt that writes those marks itself (oh-my-posh's `shell_integration`, for one; the
+line is then marked twice, which changes nothing).
 
 ## ext-catppuccin
 
@@ -95,6 +114,17 @@ is catppuccin's own default, also with the plugin in tmux. For names in the tabs
 set -g @catppuccin_window_text " #W"
 set -g @catppuccin_window_current_text " #W"
 ```
+
+With ext-ai-agents the theme also has a status module of pwsh-tmux's own, `ai`, built from
+catppuccin's module template (`pwsh-tmux-builtin:/catppuccin/status/ai.conf`): an icon and
+how many AI agents work, wait for you and are idle (` 2 working 1 waiting`), in peach while
+one waits (`@catppuccin_ai_color`), and lavender otherwise. `status-right` (while it is
+tmux's default, as above) begins with it while the server has agents:
+`#{?ai_agents,#{E:@catppuccin_status_ai},}`. The counts are the formats `#{ai_agents}`,
+`#{ai_working}`, `#{ai_waiting}` and `#{ai_idle}` (see ext-ai-agents). They are looked at
+when the status line is drawn: when a hook sets `@ai_state` at once, else at the next
+`status-interval`. A configuration that loads catppuccin itself can add the module after
+it with `source-file pwsh-tmux-builtin:/catppuccin/status/ai.conf`.
 
 The theme is **not** applied when
 
@@ -316,6 +346,7 @@ program as `tmux`; the examples say `pwsh-tmux`, use the name it has on your PAT
 | `ai-ls [-j]` | every pane in a window: id, `session:window.pane`, alive or dead (and how it ended), owner, agent, `#{ai_state}`, command and directory, tab separated with a header line. `-j`: a JSON array of objects with always the same keys: `pane`, `target`, `session`, `window`, `index`, `command`, `cwd`, `title`, `alive`, `exit_status`, `exit_signal`, `owner`, `allow`, `agent`, `state` |
 | `ai-send -t pane [-l] key ...` | `send-keys` to the pane, only if the caller may control it (below) |
 | `ai-kill -t pane` | closes the pane, with the same rule |
+| `ai-next [-p]` | goes to an agent that waits for you (`#{ai_state}` is `waiting`), the next one after the current pane in session, window and pane order, round to the first; when none waits, to the next idle one. `-p` prints the pane's id instead. Bound to prefix `a` (set before your configuration, which can bind the key to something else) |
 | `ai-help` | the command reference |
 
 Without `-t` a command takes the caller's pane. Times are seconds and may have decimals.
@@ -396,6 +427,10 @@ by mistake, it is **not a security boundary**.
    (an agent's spinner);
 4. `idle` otherwise.
 
+`#{ai_agents}` is how many live panes have an agent (found, or with `@ai_state` set), and
+`#{ai_working}`, `#{ai_waiting}`, `#{ai_idle}` how many of them have that `#{ai_state}`;
+ext-catppuccin shows them on the status line.
+
 `waiting` comes only from `@ai_state`. When a pane's `@ai_state` becomes `waiting`
 (seen right after the command that sets it) its window gets a bell, once, through
 tmux's alerts: `monitor-bell`, `bell-action`, `visual-bell`, the `alert-bell` hook and
@@ -424,6 +459,7 @@ and macOS, and with Git Bash on Windows when it is installed:
   "hooks": {
     "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state working", "timeout": 5}]}],
     "PostToolUse": [{"hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state working", "timeout": 5}]}],
+    "PreToolUse": [{"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state waiting", "timeout": 5}]}],
     "Notification": [{"matcher": "permission_prompt|idle_prompt|elicitation_dialog", "hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state waiting", "timeout": 5}]}],
     "Stop": [{"hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state idle", "timeout": 5}]}],
     "SessionEnd": [{"hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state ''", "timeout": 5}]}]
@@ -447,7 +483,16 @@ seconds after a reply, and in a terminal only when you seem to be away from it, 
 `working` stays until the next prompt or `Stop`. Nothing reports that a permission prompt
 was answered: `PostToolUse` (after each tool call) sets `working` again once the approved
 tool has run; without it `waiting` stays until `Stop`. `SessionEnd` clears the option, so
-`#{ai_state}` falls back to what it can see (`idle`, `working`).
+`#{ai_state}` falls back to what it can see (`idle`, `working`). `PreToolUse` for
+`AskUserQuestion` (Claude's own question with choices) sets `waiting` at once; the
+`PostToolUse` after your answer sets `working`.
+
+A reply that ends with a question in plain text ("Shall I go on?") is a turn that ended
+like any other: Claude Code has no event for it, only `Stop` (whose input has the reply's
+text, `last_assistant_message`, but no sign that it asks something), so it is `idle`, and
+`idle_prompt` makes it `waiting` about 60 seconds later, if you have not typed since. Every
+idle agent waits for you in a way, so `ai-next` goes to idle agents when none waits. For a
+bell at the end of every turn as well, set `waiting` in the `Stop` hook instead of `idle`.
 
 **Codex** has lifecycle hooks with the same layout, in `~/.codex/hooks.json` (or
 `[[hooks.<Event>]]` tables in `config.toml`): `UserPromptSubmit`, `PermissionRequest` (runs

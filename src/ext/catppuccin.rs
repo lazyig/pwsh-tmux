@@ -37,6 +37,10 @@ pub const FILES: &[(&str, &str)] = &[
     ("catppuccin/status/user.conf", include_str!("../../ext/catppuccin/status/user.conf")),
     ("catppuccin/status/weather.conf", include_str!("../../ext/catppuccin/status/weather.conf")),
     ("catppuccin/utils/status_module.conf", include_str!("../../ext/catppuccin/utils/status_module.conf")),
+    // pwsh-tmux's own module (ext-ai-agents), next to catppuccin's so that its
+    // `#{d:current_file}/../utils/status_module.conf` is catppuccin's
+    #[cfg(feature = "ext-ai-agents")]
+    ("catppuccin/status/ai.conf", include_str!("../../ext/ai-agents/catppuccin_ai.conf")),
 ];
 
 // ---- what the theme sets ---------------------------------------------------------------
@@ -60,9 +64,13 @@ const WINDOWS_OPTION_DEFAULTS: &[(&str, &str)] = &[
 ];
 
 /// Status line options set after the theme, each only while it still has tmux's
-/// default value (a configuration that set it keeps its own).
+/// default value (a configuration that set it keeps its own). With ext-ai-agents the
+/// right side starts with the AI agents' module while the server has agents.
 const STATUS_DEFAULTS: &[(&str, &str)] = &[
     ("status-left", ""),
+    #[cfg(feature = "ext-ai-agents")]
+    ("status-right", "#{?ai_agents,#{E:@catppuccin_status_ai},}#{E:@catppuccin_status_application}#{E:@catppuccin_status_session}"),
+    #[cfg(not(feature = "ext-ai-agents"))]
     ("status-right", "#{E:@catppuccin_status_application}#{E:@catppuccin_status_session}"),
     ("status-left-length", "100"),
     ("status-right-length", "100"),
@@ -113,6 +121,10 @@ fn theme_commands(global: &Options, windows: bool) -> Vec<Vec<String>> {
     for file in ["catppuccin_options_tmux.conf", "catppuccin_tmux.conf"] {
         cmds.push(argv(&["source-file", &format!("{DIR}/{file}")]));
     }
+    // and the AI agents' module, as a module of catppuccin's own
+    if cfg!(feature = "ext-ai-agents") {
+        cmds.push(argv(&["source-file", &format!("{DIR}/status/ai.conf")]));
+    }
     // (catppuccin sets none of these, so they can be checked now)
     for (name, value) in STATUS_DEFAULTS {
         let default = options::def(name).map(|d| d.default);
@@ -129,7 +141,9 @@ mod tests {
 
     #[test]
     fn files_are_the_release() {
-        assert_eq!(FILES.len(), 2 + 4 + 16 + 1);
+        // catppuccin's, and pwsh-tmux's own AI agents' module
+        let own = usize::from(cfg!(feature = "ext-ai-agents"));
+        assert_eq!(FILES.len(), 2 + 4 + 16 + 1 + own);
         for (name, text) in FILES {
             assert!(name.starts_with("catppuccin/") && !text.is_empty(), "{name}");
         }

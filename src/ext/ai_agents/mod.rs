@@ -3,7 +3,8 @@
 //! for its output instead of polling with sleep (`ai-wait`), read only what is new
 //! (`ai-read -s`), and see what runs where (`ai-ls`). `#{ai_state}` says whether an
 //! agent works, waits for its user or is idle, and a window rings its bell once when
-//! one of its agents starts waiting.
+//! one of its agents starts waiting. `ai-next` (prefix `a`) goes to an agent that waits,
+//! and `#{ai_working}`, `#{ai_waiting}`, `#{ai_idle}` count them for a status line.
 //!
 //! - The caller of a command is the pane the client was started in (the client sends
 //!   `PWSH_TMUX_PANE`, `Identity::ctx_pane`). `ai-run` marks the panes it makes
@@ -29,22 +30,24 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// The commands of this extension: (name, alias, flags without value, flags with value).
-pub const COMMANDS: [(&str, &str, &str, &str); 7] = [
+pub const COMMANDS: [(&str, &str, &str, &str); 8] = [
     ("ai-help", "", "", ""),
     ("ai-kill", "", "", "t"),
     ("ai-ls", "", "j", ""),
+    ("ai-next", "", "p", ""),
     ("ai-read", "", "s", "St"),
     ("ai-run", "", "kWw", "cnT"),
     ("ai-send", "", "l", "t"),
     ("ai-wait", "", "", "ipTt"),
 ];
 /// Their argument counts.
-pub const ARG_COUNTS: [(&str, i32, i32); 7] = [("ai-help", 0, 0), ("ai-kill", 0, 0), ("ai-ls", 0, 0), ("ai-read", 0, 0), ("ai-run", 1, -1), ("ai-send", 1, -1), ("ai-wait", 0, 0)];
+pub const ARG_COUNTS: [(&str, i32, i32); 8] = [("ai-help", 0, 0), ("ai-kill", 0, 0), ("ai-ls", 0, 0), ("ai-next", 0, 0), ("ai-read", 0, 0), ("ai-run", 1, -1), ("ai-send", 1, -1), ("ai-wait", 0, 0)];
 /// Their usage strings.
-pub const USAGE: [(&str, &str); 7] = [
+pub const USAGE: [(&str, &str); 8] = [
     ("ai-help", ""),
     ("ai-kill", "[-t target-pane]"),
     ("ai-ls", "[-j]"),
+    ("ai-next", "[-p]"),
     ("ai-read", "[-s] [-S lines] [-t target-pane]"),
     ("ai-run", "[-kWw] [-c start-directory] [-n name] [-T timeout] shell-command [argument ...]"),
     ("ai-send", "[-l] [-t target-pane] key ..."),
@@ -228,13 +231,62 @@ fn recent(at: Instant) -> bool {
     crate::format::instant_now().saturating_duration_since(at) < WORKING
 }
 
-/// `#{ai_agent}` (as `#{pane_ai_agent}`) and `#{ai_state}`.
+/// `#{ai_agent}` (as `#{pane_ai_agent}`) and `#{ai_state}` of a pane, and the agents of
+/// the server counted by their state: `#{ai_agents}`, `#{ai_working}`, `#{ai_waiting}`,
+/// `#{ai_idle}` (see [`agent_panes`]).
 pub fn format_var(srv: &Server, name: &str, pane: Option<PaneId>) -> Option<String> {
+    let count = |want: Option<&str>| agent_panes(srv).iter().filter(|(_, s)| want.is_none_or(|w| s == w)).count().to_string();
     match name {
         "ai_agent" => Some(pane.and_then(|p| super::ai_sessions::pane_agent(srv, p)).unwrap_or_default().to_string()),
         "ai_state" => Some(pane.and_then(|p| state(srv, p)).unwrap_or_default()),
+        "ai_agents" => Some(count(None)),
+        "ai_working" => Some(count(Some("working"))),
+        "ai_waiting" => Some(count(Some("waiting"))),
+        "ai_idle" => Some(count(Some("idle"))),
         _ => None,
     }
+}
+
+/// The live panes of agents, each with its `#{ai_state}`, in session, window and pane
+/// order (a window linked into several sessions once): those an agent was found in, and
+/// those whose `@ai_state` the agent's hooks set.
+fn agent_panes(srv: &Server) -> Vec<(PaneId, String)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for s in srv.sessions.values() {
+        for wid in s.links.values() {
+            let Some(w) = srv.windows.get(wid) else { continue };
+            for pane in w.panes() {
+                let Some(p) = srv.panes.get(&pane) else { continue };
+                let agent = super::ai_sessions::pane_agent(srv, pane).is_some() || p.options.get("@ai_state").is_some_and(|v| !v.is_empty());
+                if p.dead.is_none() && agent && seen.insert(pane) {
+                    out.push((pane, state(srv, pane).unwrap_or_default()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The pane `ai-next` goes to from `current`: the next agent after it (in
+/// [`agent_panes`] order, round to the start) that waits, else the next that is idle.
+fn next_agent(panes: &[(PaneId, String)], current: Option<PaneId>) -> Option<PaneId> {
+    let start = current.and_then(|c| panes.iter().position(|(p, _)| *p == c)).map_or(0, |i| i + 1);
+    let after = |want: &str| (0..panes.len()).map(|k| &panes[(start + k) % panes.len()]).find(|(_, s)| s == want).map(|(p, _)| *p);
+    after("waiting").or_else(|| after("idle"))
+}
+
+/// The key ai-next is bound to in the prefix table (set before the configuration, which
+/// can bind the key to something else or unbind it).
+pub const NEXT_KEY: &str = "a";
+
+/// Before the configuration: binds [`NEXT_KEY`] to `ai-next`, as a default binding.
+pub fn before_config(srv: &mut Server) {
+    srv.bindings.entry("prefix".into()).or_default().insert(NEXT_KEY.into(), crate::server::Binding {
+        cmd: "ai-next".into(),
+        repeat: false,
+        note: "Go to an AI agent that waits for you, or else one that is idle".into(),
+    });
 }
 
 // ---- waiting -------------------------------------------------------------------------------
@@ -528,6 +580,15 @@ pub fn command(srv: &mut Server, name: &str, o: &Opts, ctx: &mut Ctx) -> Option<
         "ai-run" => cmd_run(srv, o, ctx),
         "ai-wait" => cmd_wait(srv, o, ctx),
         "ai-read" => cmd_read(srv, o, ctx),
+        "ai-next" => (|| {
+            let current = srv.resolve_pane(ctx, None).ok().and_then(|t| t.pane);
+            let pane = next_agent(&agent_panes(srv), current).ok_or("ai-next: no agent waits for you or is idle")?;
+            if o.has('p') {
+                ctx.out.push_str(&format!("%{pane}\n"));
+                return Ok(Flow::Next);
+            }
+            srv.exec(vec!["switch-client".into(), "-t".into(), format!("%{pane}")], ctx)
+        })(),
         "ai-ls" => {
             ctx.out.push_str(&if o.has('j') { ls_json(srv) } else { ls_text(srv) });
             Ok(Flow::Next)
@@ -882,6 +943,12 @@ ai-ls [-j]
     target, session, window, index, command, cwd, title, alive, exit_status,
     exit_signal, owner, allow, agent, state.
 
+ai-next [-p]
+    Goes to an agent that waits for you (#{ai_state} waiting), else to one that is
+    idle (its turn ended: it may have asked something in its reply), the next one
+    after the current pane, round to the first. -p prints its id instead. Bound to
+    prefix a.
+
 ai-send -t pane [-l] key ...
     send-keys to a pane: only one of the caller's own panes (made by its ai-run), or
     one the user handed over with `set -p -t <pane> @ai_allow on`. -l sends the keys
@@ -895,7 +962,8 @@ ai-help
 #{ai_state}: the pane's @ai_state if set (an agent's hooks set it: working, waiting,
 idle, ...), else done (the pane is dead), working (an agent found in the pane had
 output in the last 3 seconds) or idle. When a pane's @ai_state becomes \"waiting\" its
-window rings the bell once. #{ai_agent}: claude, codex, agy or empty.
+window rings the bell once. #{ai_agent}: claude, codex, agy or empty. #{ai_agents},
+#{ai_working}, #{ai_waiting}, #{ai_idle}: how many agents there are, and in each state.
 
 The owner rule only stops an agent from typing into the user's panes by mistake; it is
 not a security boundary (the agent runs as the same user).
@@ -944,6 +1012,24 @@ mod tests {
         assert!(!waits(&["ai-read", "-t", "%1"]));
         assert!(!waits(&["wait-for", "x"]));
         assert!(!waits(&[]));
+    }
+
+    #[test]
+    fn next_agent_waits_first_then_idle_round_from_the_current() {
+        let panes = |v: &[(PaneId, &str)]| v.iter().map(|(p, s)| (*p, s.to_string())).collect::<Vec<_>>();
+        let list = panes(&[(1, "idle"), (2, "waiting"), (3, "working"), (4, "waiting"), (5, "idle")]);
+        assert_eq!(next_agent(&list, None), Some(2));
+        assert_eq!(next_agent(&list, Some(2)), Some(4));
+        assert_eq!(next_agent(&list, Some(4)), Some(2));
+        // a current pane that is no agent's: from the start
+        assert_eq!(next_agent(&list, Some(9)), Some(2));
+        let list = panes(&[(1, "idle"), (3, "working"), (5, "idle")]);
+        assert_eq!(next_agent(&list, Some(1)), Some(5));
+        assert_eq!(next_agent(&list, Some(5)), Some(1));
+        // the only one: the current pane itself
+        assert_eq!(next_agent(&panes(&[(1, "waiting")]), Some(1)), Some(1));
+        assert_eq!(next_agent(&panes(&[(3, "working"), (4, "done")]), None), None);
+        assert_eq!(next_agent(&[], None), None);
     }
 
     #[test]

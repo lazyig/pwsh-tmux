@@ -8,9 +8,10 @@
 //!
 //! | hook | called from | for |
 //! |---|---|---|
-//! | [`before_startup_config`] | `server::run`, before `load_config` | ext-defaults |
+//! | [`before_startup_config`] | `server::run`, before `load_config` | ext-defaults, the key of `ai-next` |
 //! | [`config_end_items`] | `Server::load_config`, before cfg_done | items after the config |
 //! | [`queue_item`] | `Server::run_queue_inner` | runs those items (theme, restore, `ai-run -w`'s close) |
+//! | [`prompt_marks`] | `procinfo::interactive` (Windows) | ext-defaults: OSC 133 A in PowerShell's prompt |
 //! | [`server_listening`] | `server::run`, once the socket is the server's | the restore waits for it |
 //! | [`builtin_file`] | `source-file` in `server/cmds.rs` | embedded read-only files |
 //! | [`COMMANDS`], [`ARG_COUNTS`], [`USAGE`], [`command`] | the command table and dispatcher in `server/cmds.rs` | `ai-*` commands |
@@ -97,6 +98,10 @@ pub fn before_startup_config(_srv: &mut Server) {
     if enabled() {
         ai_sessions::before_config(_srv);
     }
+    #[cfg(feature = "ext-ai-agents")]
+    if enabled() {
+        ai_agents::before_config(_srv);
+    }
 }
 
 /// The queue item that runs [`after_startup_config`] once the startup configuration's
@@ -157,6 +162,14 @@ pub fn server_listening(_srv: &mut Server) {
     if enabled() {
         ai_sessions::server_listening(_srv);
     }
+}
+
+/// Whether the PowerShell prompt wrapper (Windows, `procinfo::interactive`) also marks
+/// where each prompt starts with OSC 133 A (ext-defaults), as shells with shell
+/// integration do: tmux's next-prompt and previous-prompt then find PowerShell's prompts.
+/// (`PWSH_TMUX_NO_HOOK=1` turns the whole wrapper off.)
+pub fn prompt_marks() -> bool {
+    cfg!(feature = "ext-defaults") && enabled()
 }
 
 // ---- embedded files ------------------------------------------------------------------
