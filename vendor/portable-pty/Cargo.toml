@@ -61,9 +61,6 @@ optional = true
 version = "1.0"
 optional = true
 
-[dependencies.serial2]
-version = "0.2"
-
 [dependencies.shell-words]
 version = "1.1"
 
