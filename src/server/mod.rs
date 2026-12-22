@@ -5773,12 +5773,12 @@ impl Server {
                 Some(e) => {
                     // output goes to stdout, the error to stderr
                     if !ctx.out.is_empty() {
-                        c.send(S_STDOUT, ctx.out.as_bytes());
+                        c.send(S_STDOUT, &crate::rawarg::to_bytes(&ctx.out));
                     }
                     c.send(S_REPLY, &encode_reply(1, &e));
                 }
                 None if ctx.retval != 0 => {
-                    c.send(S_STDOUT, ctx.out.as_bytes());
+                    c.send(S_STDOUT, &crate::rawarg::to_bytes(&ctx.out));
                     c.send(S_REPLY, &encode_reply(ctx.retval as u8, ""));
                 }
                 None => c.send(S_REPLY, &encode_reply(0, &ctx.out)),

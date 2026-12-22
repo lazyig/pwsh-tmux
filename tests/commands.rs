@@ -4686,3 +4686,24 @@ fn a_command_exec_ed_soon_after_the_window_was_checked_renames_it() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// save-buffer - and show-buffer write a buffer's bytes to a command client as they are
+/// (cmd_save_buffer_exec's file_write), UTF-8 or not.
+#[test]
+fn binary_buffers_reach_stdout_unchanged() {
+    use std::io::Write;
+    let ctx = Ctx::new("rawbuf");
+    ctx.ok(&["new-session", "-d", "-s", "b"]);
+    // (U+10FF41 stands for a raw byte on the wire: it is UTF-8 here and stays itself)
+    let data = b"\xff\x00\x80a\xed\x95\n\xf4\x8f\xbd\x81";
+    let mut child = ctx.command().args(["load-buffer", "-"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(data).unwrap();
+    assert!(child.wait().unwrap().success());
+    for args in [&["save-buffer", "-"][..], &["show-buffer"]] {
+        assert_eq!(ctx.command().args(args).output().unwrap().stdout, data, "{args:?}");
+    }
+    // what was printed before an error too
+    let out = ctx.command().args(["show-buffer", ";", "show-buffer", "-b", "nosuch"]).output().unwrap();
+    assert!(!out.status.success());
+    assert_eq!(out.stdout, data);
+}

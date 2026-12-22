@@ -808,7 +808,7 @@ impl Server {
             Some(c) => {
                 let mut out = std::mem::take(&mut w.queue.ctx.out).to_string();
                 out.push_str(text);
-                c.send(S_STDOUT, out.as_bytes());
+                c.send(S_STDOUT, &crate::rawarg::to_bytes(&out));
             }
             None => w.queue.ctx.out.push_str(text),
         }

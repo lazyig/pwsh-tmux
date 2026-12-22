@@ -33,9 +33,9 @@ Environment: PWSH_TMUX_SHELL overrides the default shell (pwsh, then powershell 
 Windows; pwsh, then $SHELL on Unix).
 ";
 
-/// Command-line arguments that are not valid UTF-8 (tmux takes any bytes and check_name
-/// rejects such names): each byte that is not part of a UTF-8 character becomes a
-/// private-use character, and back to the byte when the client prints a reply.
+/// Command-line arguments and paste buffers that are not valid UTF-8 (tmux takes any
+/// bytes; check_name rejects such names): each byte that is not part of a UTF-8 character
+/// becomes a private-use character, and back to the byte when the client prints a reply.
 pub mod rawarg {
     const BASE: u32 = 0x10FF00;
 
@@ -47,17 +47,30 @@ pub mod rawarg {
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
-            let mut out = String::new();
-            for chunk in a.as_bytes().utf8_chunks() {
-                out.push_str(chunk.valid());
-                out.extend(chunk.invalid().iter().map(|b| char::from_u32(BASE + *b as u32).unwrap()));
-            }
-            out
+            from_bytes(a.as_bytes())
         }
         #[cfg(not(unix))]
         {
             a.to_string_lossy().into_owned()
         }
+    }
+
+    /// The text [`to_bytes`] turns back into `bytes` (the bytes of a character that is
+    /// itself one of the private-use ones are kept one by one too).
+    pub fn from_bytes(bytes: &[u8]) -> String {
+        let place = |b: &u8| char::from_u32(BASE + *b as u32).unwrap();
+        let mut out = String::with_capacity(bytes.len());
+        for chunk in bytes.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                if is_raw(c) {
+                    out.extend(c.encode_utf8(&mut [0; 4]).as_bytes().iter().map(place));
+                } else {
+                    out.push(c);
+                }
+            }
+            out.extend(chunk.invalid().iter().map(place));
+        }
+        out
     }
 
     pub fn to_bytes(s: &str) -> Vec<u8> {

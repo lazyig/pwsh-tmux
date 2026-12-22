@@ -2007,6 +2007,18 @@ impl Server {
         p.send(out);
     }
 
+    /// A paste buffer as command output. tmux writes its bytes to a command client that
+    /// has no session (file_write): those that are not UTF-8 travel as rawarg
+    /// characters, which that client turns back. View mode and control clients get text.
+    fn buffer_text<'a>(&self, ctx: &Ctx, data: &'a [u8]) -> std::borrow::Cow<'a, str> {
+        let command_client = ctx.reply.and_then(|c| self.clients.get(&c)).is_some_and(|c| !c.attached && c.control == 0);
+        if command_client {
+            crate::rawarg::from_bytes(data).into()
+        } else {
+            String::from_utf8_lossy(data)
+        }
+    }
+
     // ---- the dispatcher ---------------------------------------------------------------------
 
     pub fn exec(&mut self, argv: Vec<String>, ctx: &mut Ctx) -> Result<Flow, String> {
@@ -4969,7 +4981,7 @@ impl Server {
                     Some(n) => self.buffers.iter().find(|b| b.name == n).ok_or_else(|| format!("no buffer {n}"))?,
                     None => self.top_buffer().map(|i| &self.buffers[i]).ok_or("no buffers")?,
                 };
-                ctx.out.push_str(&String::from_utf8_lossy(&b.data));
+                ctx.out.push_str(&self.buffer_text(ctx, &b.data));
                 Ok(Flow::Next)
             }
             "save-buffer" => {
@@ -4979,7 +4991,8 @@ impl Server {
                 };
                 let path = o.rest.first().ok_or("save-buffer needs a path")?;
                 if path == "-" {
-                    ctx.out.push_str(&String::from_utf8_lossy(&b.data));
+                    let text = self.buffer_text(ctx, &b.data);
+                    ctx.out.push_str(&text);
                     return Ok(Flow::Next);
                 }
                 let path = self.resolve_path(ctx, path);
