@@ -1697,6 +1697,11 @@ impl Server {
     /// into its queue as a group (KEY_GROUP marks) that runs for this client, its pane
     /// and the key, as key_bindings_dispatch's new item and state.
     pub fn run_key_string(&mut self, cid: ClientId, cmd: &str, pane: Option<PaneId>, key: &str) {
+        if self.client_is_readonly(Some(cid)) && !self.binding_allowed_readonly(cmd) {
+            // key_bindings_read_only: cmdq_error, which capitalizes a client's message
+            self.set_message(cid, "Client is read-only");
+            return;
+        }
         match self.parse_string(cmd) {
             Ok(cmds) if self.key_capture.is_some() => {
                 // send-keys without -K (key_bindings_dispatch with no event): the queue's

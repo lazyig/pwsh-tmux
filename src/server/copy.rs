@@ -38,23 +38,29 @@ pub(super) fn default_binding_command(cmd: &str) -> String {
     }
 }
 
-/// The commands with CMD_READONLY: all a read-only client's key binding may run.
-const READONLY_BINDING_CMDS: &[&str] = &["attach-session", "copy-mode", "detach-client", "list-clients", "send-keys", "switch-client"];
+/// The commands with CMD_READONLY: all a read-only client's command line or key binding
+/// may run.
+pub(super) const READONLY_CMDS: &[&str] = &["attach-session", "copy-mode", "detach-client", "list-clients", "send-keys", "switch-client"];
 
 impl Server {
-    /// key_bindings_dispatch: a read-only client's binding runs only if all its commands
-    /// (cmd_list_all_have, with command aliases expanded as the parser does) may.
-    pub(super) fn binding_allowed_readonly(&self, cmd: &str) -> bool {
-        let Ok(cmds) = crate::cmdparse::parse(cmd) else { return false };
+    /// cmd_list_all_have(cmdlist, CMD_READONLY), which server_client_dispatch_command and
+    /// key_bindings_dispatch ask of the whole list before any of it runs (with command
+    /// aliases expanded as the parser does).
+    pub(super) fn commands_allowed_readonly(&self, cmds: &[Vec<String>]) -> bool {
         let aliases = self.command_aliases();
-        let readonly = |c: &[String]| c.first().and_then(|n| super::cmds::canonical(n)).is_some_and(|n| READONLY_BINDING_CMDS.contains(&n));
-        cmds.iter().all(|c| {
+        let readonly = |c: &[String]| c.first().and_then(|n| super::cmds::canonical(n.trim_start_matches("\0alias:"))).is_some_and(|n| READONLY_CMDS.contains(&n));
+        cmds.iter().filter(|c| !c.is_empty()).all(|c| {
             let alias = c.first().and_then(|name| aliases.iter().find_map(|a| a.split_once('=').filter(|(n, _)| n == name).map(|(_, v)| v.to_string())));
             match alias {
                 Some(v) => crate::cmdparse::parse(&v).is_ok_and(|cs| cs.iter().all(|c| readonly(c))),
                 None => readonly(c),
             }
         })
+    }
+
+    /// [`Server::commands_allowed_readonly`] for a binding's command string.
+    pub(super) fn binding_allowed_readonly(&self, cmd: &str) -> bool {
+        crate::cmdparse::parse(cmd).is_ok_and(|cmds| self.commands_allowed_readonly(&cmds))
     }
 
     /// The copy-mode-line-numbers option for a pane's window.

@@ -142,7 +142,9 @@ class Audit:
         self.run(owner, 'new-session', '-d', '-s', 'shared', '-x', '100', '-y', '30')
         self.check('unshared endpoint refuses other UID', bool(self.run(reader, 'ls', expected=False)))
         self.run(owner, 'server-access', '-ar', str(reader))
-        self.check('read-only UID can list', 'shared:' in self.run(reader, 'ls'))
+        # tmux's CMD_READONLY: list-clients may run, ls may not
+        self.run(reader, 'list-clients')
+        self.check('read-only UID cannot list sessions', 'read-only' in self.run(reader, 'ls', expected=False))
         self.check('unlisted UID refused', 'not allowed' in self.run(self.outsider, 'ls', expected=False))
         marker = self.base / str(owner) / 'forbidden-job'
         shell = 'touch ' + str(marker)
@@ -152,22 +154,16 @@ class Audit:
             ['server-access', '-w', str(reader)], ['switch-client', '-r'],
         ]:
             self.check('denied ' + ' '.join(argv[:2]), 'read-only' in self.run(reader, *argv, expected=False))
-        self.run(reader, 'display-message', '-p', '#(' + shell + ')')
-        self.run(reader, 'ls', '-F', '#(' + shell + ')')
+        for argv in [['display-message', '-p', '#(' + shell + ')'], ['ls', '-F', '#(' + shell + ')'],
+                     ['show-environment', '-g'], ['show-buffer'], ['capture-pane', '-p']]:
+            self.check('denied query ' + argv[0], 'read-only' in self.run(reader, *argv, expected=False))
         self.check('query formats did not start jobs', not marker.exists())
-        batch = []
-        for n in range(16):
-            if n:
-                batch.append(';')
-            batch += ['display-message', '-p', '#{p10000:#{l:x}}' * 100]
-        self.check('combined reply amplification refused', 'output limit exceeded' in self.run(reader, *batch, expected=False))
         cache_fmt = '#(printf OWNER_CACHE_PROOF)'
         self.run(owner, 'display-message', '-p', cache_fmt)
         deadline = time.monotonic() + 5
         while self.run(owner, 'display-message', '-p', cache_fmt).strip() != 'OWNER_CACHE_PROOF':
             assert time.monotonic() < deadline, 'owner format job failed'
             time.sleep(0.02)
-        self.check('owner cached shell output hidden from reader', self.run(reader, 'display-message', '-p', cache_fmt).strip() == '')
         writable = self.control(owner)
         restricted = self.control(reader)
         clients = self.run(owner, 'list-clients', '-F', '#{client_user}:#{client_name}')
@@ -179,6 +175,9 @@ class Audit:
             self.check('control rejects ' + line.split()[0] + ' ' + line.split()[1], 'client is read-only' in output)
         self.control_command(restricted, "display-message -p -c " + writer_name + " '#(" + shell + ")'")
         self.check('format target cannot substitute writer authority', not marker.exists())
+        # control lines may still query, without the owner's cached job output
+        output = self.control_command(restricted, "display-message -p 'CACHED=" + cache_fmt + "'")
+        self.check('owner cached shell output hidden from reader', '\nCACHED=\n' in output.replace('\r', ''))
         output = self.control_command(restricted, 'attach-session -t shared')
         self.check('reattach preserves ACL read-only', ' 1' in output)
         before = self.run(owner, 'display-message', '-p', '-t', 'shared', '#{pane_id}:#{window_panes}:#{session_windows}')

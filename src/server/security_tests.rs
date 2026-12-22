@@ -88,16 +88,46 @@ fn command(srv: &mut Server, args: &[&str]) -> Result<Flow, String> {
     srv.exec(args.iter().map(|s| s.to_string()).collect(), &mut ctx)
 }
 
+/// A line typed by a read-only control client, which may also look.
+fn typed(srv: &mut Server, args: &[&str]) -> Result<Flow, String> {
+    let mut ctx = Ctx { client: Some(1), control_line: true, ..Ctx::default() };
+    srv.exec(args.iter().map(|s| s.to_string()).collect(), &mut ctx)
+}
+
+#[test]
+fn readonly_command_runs_only_cmd_readonly_commands() {
+    let (mut srv, _) = fixture();
+    for args in [
+        vec!["show-environment", "-g"], vec!["show-buffer"], vec!["capture-pane", "-p"], vec!["display-message", "-p", "x"],
+        vec!["list-sessions"], vec!["list-keys"], vec!["show-options", "-g"], vec!["has-session"], vec!["server-access", "-l"],
+        vec!["refresh-client", "-C", "90x20"],
+    ] {
+        assert_eq!(command(&mut srv, &args).err().as_deref(), Some("client is read-only"), "{args:?}");
+    }
+    assert!(command(&mut srv, &["list-clients"]).is_ok());
+    // cmd_list_all_have is asked of the whole list
+    let list = |names: &[&str]| names.iter().map(|n| vec![n.to_string()]).collect::<Vec<_>>();
+    assert!(srv.commands_allowed_readonly(&list(&["list-clients", "detach"])));
+    assert!(!srv.commands_allowed_readonly(&list(&["list-clients", "ls"])));
+    // tmux does not check control lines; they keep the wider list
+    assert!(typed(&mut srv, &["list-sessions"]).is_ok());
+}
+
+#[test]
+fn readonly_key_binding_is_refused_as_a_whole() {
+    let (mut srv, _) = fixture();
+    srv.clients.get_mut(&1).unwrap().attached = true;
+    // key_bindings_dispatch: detach-client may run, but not in a list with another
+    srv.run_key_string(1, "detach-client ; set-option -g @ro 1", None, "x");
+    assert!(srv.clients[&1].attached);
+    srv.run_key_string(1, "detach-client", None, "x");
+    assert!(!srv.clients[&1].attached);
+}
+
 #[test]
 fn readonly_format_never_starts_shell_or_exposes_cached_output() {
     let (mut srv, events) = fixture();
-    assert!(
-        command(
-            &mut srv,
-            &["display-message", "-p", "#(echo SECURITY_PROOF)"]
-        )
-        .is_ok()
-    );
+    assert!(typed(&mut srv, &["display-message", "-p", "#(echo SECURITY_PROOF)"]).is_ok());
     assert!(srv.shell_cache.borrow().is_empty());
     assert!(events.try_recv().is_err());
     // A format target is not the security principal. Even a target with no
@@ -174,23 +204,12 @@ fn format_target_and_client_target_cannot_change_request_authority() {
     writable.acl_readonly = false;
     writable.attached = true;
     srv.clients.insert(2, writable);
-    assert!(
-        command(
-            &mut srv,
-            &[
-                "display-message",
-                "-p",
-                "-c",
-                "client-2",
-                "#(echo forbidden)"
-            ]
-        )
-        .is_ok()
-    );
+    assert!(typed(&mut srv, &["display-message", "-p", "-c", "client-2", "#(echo forbidden)"]).is_ok());
     assert!(srv.shell_cache.borrow().is_empty());
     assert!(events.try_recv().is_err());
     for cmd in ["refresh-client", "detach-client"] {
         assert!(command(&mut srv, &[cmd, "-t", "client-2"]).is_err());
+        assert!(typed(&mut srv, &[cmd, "-t", "client-2"]).is_err());
     }
     assert!(command(&mut srv, &["switch-client", "-c", "client-2"]).is_err());
     assert!(srv.clients[&2].attached);

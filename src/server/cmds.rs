@@ -2035,8 +2035,10 @@ impl Server {
         }
         let mut args = rest.to_vec();
         let env = if ENV_COMMANDS.contains(&full) { take_env(full, &mut args) } else { Vec::new() };
-        // read-only users (server-access -r) may only look
-        if ctx.readonly && !READ_ONLY_OK.contains(&full) {
+        // read-only clients run tmux's CMD_READONLY commands only. tmux does not check
+        // lines typed by a control client at all; here they may also look.
+        let allowed: &[&str] = if ctx.control_line { CONTROL_READ_ONLY_OK } else { super::copy::READONLY_CMDS };
+        if ctx.readonly && !allowed.contains(&full) {
             return err("client is read-only");
         }
         // the queue's { } blocks are marked (cmd_print shows them as blocks); the command
@@ -6237,8 +6239,8 @@ impl Server {
     }
 }
 
-/// Commands a read-only (server-access -r) client may run.
-const READ_ONLY_OK: &[&str] = &[
+/// Commands a read-only (server-access -r) control client may type.
+const CONTROL_READ_ONLY_OK: &[&str] = &[
     "attach-session", "detach-client", "has-session", "list-sessions", "list-windows", "list-panes", "list-clients", "list-buffers", "list-keys",
     "list-commands", "display-message", "show-options", "show-window-options", "show-environment", "show-hooks", "show-messages", "show-buffer",
     "capture-pane", "refresh-client", "switch-client", "server-access", "copy-mode", "send-keys",

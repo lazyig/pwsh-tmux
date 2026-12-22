@@ -250,8 +250,10 @@ PowerShell prompt hook described below.
 - **Control mode** (`-C`, `-CC`): `%begin/%end/%error`, `%output`, notifications
   (`%window-add`, `%layout-change`, `%session-changed`, ...), flow control
   (`refresh-client -f pause-after=N`, `-A %pane:pause|continue`) and subscriptions (`-B`).
-- **server-access**: let other users attach (`-S <socket>`), optionally read-only. On Windows
-  the named pipe's ACL is created when the server starts, so put `server-access -a user` in the
+- **server-access**: let other users attach (`-S <socket>`), optionally read-only. As in
+  tmux, a read-only client's commands and key bindings are limited to `attach-session`,
+  `copy-mode`, `detach-client`, `list-clients`, `send-keys` and `switch-client` (with extra
+  limits on their arguments). On Windows the named pipe's ACL is created when the server starts, so put `server-access -a user` in the
   config file.
 - **Platform details**: on Windows `#{pane_current_path}` comes from an OSC 7 prompt hook that
   is injected into PowerShell, and `#{pane_current_command}` / automatic-rename come from the

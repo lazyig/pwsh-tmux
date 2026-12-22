@@ -2983,6 +2983,11 @@ impl Server {
                     self.finish_queue(Queue { cmds: VecDeque::new(), ctx, soft: 0 }, Some(e));
                     return;
                 }
+                // server_client_read_only: one command without CMD_READONLY refuses the list
+                if self.client_is_readonly(Some(cid)) && !self.commands_allowed_readonly(&cmds) {
+                    self.finish_queue(Queue { cmds: VecDeque::new(), ctx, soft: 0 }, Some("client is read-only".into()));
+                    return;
+                }
                 self.run_queue(Queue { cmds: cmds.into_iter().filter(|c| !c.is_empty()).collect(), ctx , soft: 0 });
             }
             C_INPUT => {
