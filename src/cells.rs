@@ -119,11 +119,11 @@ impl Line {
 
     /// format_grid_hyperlink: the link of the cell at `x`, from the start of a wide
     /// character or tab.
-    pub fn hyperlink_at(&self, mut x: usize) -> Option<&std::sync::Arc<vt100::Hyperlink>> {
+    pub fn hyperlink_at(&self, mut x: usize) -> Option<std::sync::Arc<vt100::Hyperlink>> {
         while x > 0 && self.is_padding(x) {
             x -= 1;
         }
-        self.metadata.get(&u16::try_from(x).ok()?)?.hyperlink.as_ref()
+        self.metadata.get(&u16::try_from(x).ok()?)?.link()
     }
 
     /// Columns up to the last cell that is not blank or the end of the last tab
@@ -476,7 +476,7 @@ mod tests {
         assert_eq!((line.tab_at(0), line.tab_at(1), line.tab_at(7), line.tab_at(8)), (None, Some((1, 7)), Some((1, 7)), None));
         assert_eq!((0..14).filter(|&x| line.is_padding(x)).collect::<Vec<_>>(), [2, 3, 4, 5, 6, 7, 10, 13]);
         assert_eq!((0..20).map(|x| line.cell_text(x)).collect::<String>().trim_end_matches(' '), "a\tb中x\t");
-        assert_eq!((line.hyperlink_at(9).map(|l| l.uri.as_str()), line.hyperlink_at(10).is_some(), line.hyperlink_at(11)), (Some("http://w"), true, None));
+        assert_eq!((line.hyperlink_at(9).map(|l| l.uri.clone()), line.hyperlink_at(10).is_some(), line.hyperlink_at(11)), (Some("http://w".into()), true, None));
         // the plain capture path gives the tabs back and keeps a trailing one
         assert_eq!(text_at(p.screen(), 0), ("a\tb中x\t".to_string(), false));
         assert_eq!(line.tabs_end(), 16);

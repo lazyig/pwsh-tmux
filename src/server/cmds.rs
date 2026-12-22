@@ -3765,7 +3765,7 @@ impl Server {
                         let (text, wrapped) = match &line {
                             Some(line) if o.has('H') => {
                                 let mut uris = Vec::new();
-                                for l in line.metadata.values().filter_map(|m| m.hyperlink.as_ref()) {
+                                for l in line.metadata.values().filter_map(vt100::CellMetadata::link) {
                                     if links.contains(&l.inner) {
                                         continue;
                                     }
@@ -3773,7 +3773,7 @@ impl Server {
                                         break;
                                     }
                                     links.insert(l.inner);
-                                    uris.push(l.uri.as_str());
+                                    uris.push(l.uri.clone());
                                 }
                                 (uris.join(" "), line.wrapped)
                             }
@@ -6783,7 +6783,8 @@ fn capture_grid(screen: &vt100::Screen, limit: usize) -> String {
                 Some(c) if c.has_contents() => (c.contents().to_string(), if c.is_wide() { 2 } else { 1 }, false),
                 _ => (" ".to_string(), 1, false),
             };
-            let (link, linkid) = meta.and_then(|m| m.hyperlink.as_ref()).map_or(("NONE", "NONE"), |l| (l.uri.as_str(), if l.id.is_empty() { "NONE" } else { l.id.as_str() }));
+            let link = meta.and_then(|m| m.link());
+            let (link, linkid) = link.as_ref().map_or(("NONE", "NONE"), |l| (l.uri.as_str(), if l.id.is_empty() { "NONE" } else { l.id.as_str() }));
             let (fg, fgv) = colour(c.map_or(vt100::Color::Default, |c| c.fgcolor()));
             let (bg, bgv) = colour(c.map_or(vt100::Color::Default, |c| c.bgcolor()));
             let attr = c.map_or(0, |c| c.bold() as u32 | (c.dim() as u32) << 1 | (c.underline() as u32) << 2 | (c.inverse() as u32) << 4 | (c.italic() as u32) << 6);

@@ -4948,7 +4948,7 @@ mod tests {
                 }
                 let (text, meta) = out.last_mut().unwrap();
                 let at = text.chars().count();
-                meta.extend(l.metadata.iter().map(|(&x, m)| (at + usize::from(x), m.tab_width, m.hyperlink.as_ref().map(|h| h.uri.clone()))));
+                meta.extend(l.metadata.iter().map(|(&x, m)| (at + usize::from(x), m.tab_width, m.link().map(|h| h.uri.clone()))));
                 text.extend((0..cells_used(&l)).map(|x| if l.is_padding(x) { '_' } else { l.cell_text(x).chars().next().unwrap_or(' ') }));
                 open = l.wrapped;
             }

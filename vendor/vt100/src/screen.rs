@@ -146,11 +146,10 @@ pub struct Screen {
     tabs: Option<Vec<bool>>,
     /// The OSC 8 link of new text, the one DECSC saved, and named links by
     /// (id, URI) so the same pair gets the same link.
-    hyperlink: Option<alloc::sync::Arc<crate::Hyperlink>>,
-    saved_hyperlink: Option<alloc::sync::Arc<crate::Hyperlink>>,
-    hyperlinks: alloc::collections::BTreeMap<(String, String), alloc::sync::Weak<crate::Hyperlink>>,
-    /// Table size at which dead entries are swept next.
-    pub(crate) hyperlinks_sweep: usize,
+    hyperlink: Option<crate::LinkRef>,
+    saved_hyperlink: Option<crate::LinkRef>,
+    /// s->hyperlinks
+    links: alloc::sync::Arc<crate::hyperlinks::LinkSet>,
     /// The SGR being dispatched had no parameters at all (`CSI m`), which vte reports as
     /// a 0: tmux resets the link too only for that one.
     pub(crate) empty_sgr: bool,
@@ -197,7 +196,7 @@ impl Screen {
             alternate_saved: None,
             alternate_saved_attrs: crate::attrs::Attrs::default(),
             alternate_switches: 0,
-            tabs: None, hyperlink: None, saved_hyperlink: None, hyperlinks: Default::default(), hyperlinks_sweep: 5000, empty_sgr: false,
+            tabs: None, hyperlink: None, saved_hyperlink: None, links: alloc::sync::Arc::new(crate::hyperlinks::LinkSet::new()), empty_sgr: false,
         }
     }
 
@@ -288,8 +287,7 @@ impl Screen {
         }
     }
 
-    /// Apply OSC 8 (input_osc_8, hyperlinks_put), retaining only links referenced by
-    /// live/history cells. The URI and id are stored vis-encoded (utf8_stravis with
+    /// Apply OSC 8 (input_osc_8, hyperlinks_put). The URI and id are stored vis-encoded (utf8_stravis with
     /// VIS_OCTAL|VIS_CSTYLE) and a URI over 1024 bytes once encoded is no link.
     pub fn set_hyperlink(&mut self, params: &[u8], uri: &[u8]) {
         let ids: Vec<_> = params.split(|&b| b == b':').filter_map(|p| p.strip_prefix(b"id=")).filter(|s| !s.is_empty()).collect();
@@ -298,24 +296,7 @@ impl Screen {
         let uri = stravis(uri);
         if uri.len() > 1024 { self.hyperlink = None; return; }
         let id = ids.first().map_or_else(String::new, |id| stravis(id));
-        let key = (id, uri);
-        if !key.0.is_empty() {
-            if let Some(link) = self.hyperlinks.get(&key).and_then(alloc::sync::Weak::upgrade) {
-                self.hyperlink = Some(link); return;
-            }
-        }
-        // dead entries go once the table has doubled since the last sweep, so a long run
-        // of live named links costs amortised O(log n) each, not a full scan per link
-        if self.hyperlinks.len() >= self.hyperlinks_sweep {
-            self.hyperlinks.retain(|_, p| p.strong_count() != 0);
-            self.hyperlinks_sweep = (self.hyperlinks.len() * 2).max(5000);
-        }
-        static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-        let inner = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let (id, uri) = key;
-        let link = alloc::sync::Arc::new(crate::Hyperlink { inner, id, external_id: alloc::format!("tmux{:X}", inner), uri });
-        if !link.id.is_empty() { self.hyperlinks.insert((link.id.clone(), link.uri.clone()), alloc::sync::Arc::downgrade(&link)); }
-        self.hyperlink = Some(link);
+        self.hyperlink = Some(self.links.put(id, uri));
     }
 
     /// screen_reset_hyperlinks (clear-history -H): every cell loses its link and
@@ -323,7 +304,7 @@ impl Screen {
     pub fn reset_hyperlinks(&mut self) {
         self.hyperlink = None;
         self.saved_hyperlink = None;
-        self.hyperlinks.clear();
+        self.links.reset();
         self.grid.for_each_row_mut(crate::row::Row::clear_hyperlinks);
         self.alternate_grid.for_each_row_mut(crate::row::Row::clear_hyperlinks);
     }
@@ -1718,7 +1699,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         let insert = self.screen.insert_mode();
         let row = self.screen.grid_mut().current_row_mut();
         let first = row.get(col).unwrap().clone();
-        let link = |x: u16| row.cell_metadata(x).and_then(|m| m.hyperlink.as_ref()).map(|l| l.inner);
+        let link = |x: u16| row.cell_metadata(x).and_then(crate::CellMetadata::link).map(|l| l.inner);
         // a tab's own cell (its width is its size) and padding are content, except that a
         // one-column tab looks like the one-column tab it is compared with
         let tab = |x: u16| row.metadata().take_while(|&(at, _)| at <= x).filter(|(at, m)| x < at.saturating_add(m.tab_width)).map(|(at, m)| (at, m.tab_width)).last();
@@ -1858,6 +1839,8 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             let on_row = Self::on_row(&self.screen, &mut self.callbacks);
             self.screen.grid.erase_all_into_history(attrs, on_row);
         }
+        // screen_reinit ends with screen_reset_hyperlinks: the history's links go too
+        self.screen.links.reset();
         let history = self.screen.grid.take_history();
         let counters = self.screen.grid.history_counters();
         let lines_dropped = self.screen.grid.lines_dropped();

@@ -225,7 +225,8 @@ macro_rules! side {
                 let md: Vec<_> = r.metadata().collect();
                 for (col, m) in &md {
                     let _ = write!(o, " m{col}/{}", m.tab_width);
-                    if let Some(h) = &m.hyperlink {
+                    // (hyperlink_at: the field's type differs between copies)
+                    if let Some(h) = m.hyperlink.as_ref().and_then(|_| r.hyperlink_at(*col)) {
                         let n = o.link(h.inner);
                         let _ = write!(o, "/L{n}{:?}{:?}{:?}", h.id, h.external_id, h.uri);
                     }

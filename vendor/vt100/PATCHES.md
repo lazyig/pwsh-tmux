@@ -77,7 +77,10 @@ URI, anonymous links always new, URIs over 1024 bytes dropped) and HT tab cells
 the first cell's style and link; a tab's own cells are content to a later HT) live
 in an optional boxed map per row, so normal cells stay 32 bytes and ordinary rows
 allocate nothing. URIs and ids are vis-encoded (utf8_stravis) before the 1024 byte
-limit; dead named links are swept once the lookup table doubles. `CSI m` with no
+limit. As in hyperlinks.c one list holds every screen's links and drops the oldest when it
+reaches 5000 (src/hyperlinks.rs); cells hold a `LinkRef`, which resolves to nothing from
+then on, and a screen's links leave the list on reset (RIS, clear-history -H) or with the
+screen. `CSI m` with no
 parameter resets the link (vte reports it as 0, so the parser notes it), `CSI 0 m`
 keeps it. Rewriting a cell drops its entry and turns a tab covering it into
 spaces; an insert or delete inside a tab keeps the part before it. Reflow counts

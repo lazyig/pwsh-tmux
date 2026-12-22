@@ -793,16 +793,16 @@ pub fn line_with_escapes_from(line: &Line, st: &mut EscState, allocated: bool, k
         st.style = c.style;
         // grid_string_cells_code: an OSC 8 link (with its own id) follows the attributes;
         // a cell without one closes the link only if this line opened it
-        let next = line.metadata.get(&(x as u16)).and_then(|m| m.hyperlink.as_ref());
-        if next.map(|l| l.inner) != st.link {
-            if let Some(l) = next {
+        let next = line.metadata.get(&(x as u16)).and_then(vt100::CellMetadata::link);
+        if next.as_ref().map(|l| l.inner) != st.link {
+            if let Some(l) = &next {
                 let _ = write!(out, "\x1b]8;{}{};{}\x1b\\", if l.id.is_empty() { "" } else { "id=" }, l.id, l.uri);
                 open = true;
             } else if open {
                 out.push_str("\x1b]8;;\x1b\\");
                 open = false;
             }
-            st.link = next.map(|l| l.inner);
+            st.link = next.as_ref().map(|l| l.inner);
         }
         out.push_str(line.cell_text(x));
     }
@@ -1315,7 +1315,7 @@ impl Server {
                         let (text, mut style) = lines.get(y as usize).and_then(|l| l.cells.get(x as usize)).map_or((" ", Style::default()), |c| (c.text.as_str(), c.style));
                         overlay_style(&mut style, wstyle);
                         f.set_parts(ax, oy + ay, text, style);
-                        f.set_link(ax, oy + ay, lines.get(y as usize).and_then(|l| l.tab_at(x as usize).map_or(l.metadata.get(&x), |(at, _)| l.metadata.get(&(at as u16)))?.hyperlink.as_ref()));
+                        f.set_link(ax, oy + ay, lines.get(y as usize).and_then(|l| l.tab_at(x as usize).map_or(l.metadata.get(&x), |(at, _)| l.metadata.get(&(at as u16)))?.link()).as_ref());
                     }
                 }
             }
@@ -1336,7 +1336,7 @@ impl Server {
                         }
                         overlay_style(&mut style, wstyle);
                         f.set_parts(ax, oy + ay, text, style);
-                        f.set_link(ax, oy + ay, row.as_ref().and_then(|r| r.hyperlink_at(x)));
+                        f.set_link(ax, oy + ay, row.as_ref().and_then(|r| r.hyperlink_at(x)).as_ref());
                     }
                 }
             }
@@ -2071,7 +2071,7 @@ impl Server {
                                     }
                                     overlay_style(&mut cell.style, st);
                                     f.set(ix + x, iy + y, cell);
-                                    f.set_link(ix + x, iy + y, row.as_ref().and_then(|r| r.hyperlink_at(x)));
+                                    f.set_link(ix + x, iy + y, row.as_ref().and_then(|r| r.hyperlink_at(x)).as_ref());
                                 }
                             }
                         }

@@ -1485,7 +1485,7 @@ mod reflow_tests {
         let rows = (0..s.history_rows_len()).map(|i| {
             let r = s.history_row(i).unwrap();
             let cells = (0..=cols).map(|c| r.cell(c).cloned()).collect();
-            let meta = r.metadata().map(|(x, m)| (x, m.tab_width, m.hyperlink.as_ref().map(|h| h.uri.clone()))).collect();
+            let meta = r.metadata().map(|(x, m)| (x, m.tab_width, m.link().map(|h| h.uri.clone()))).collect();
             (cells, r.wrapped(), r.flags(), r.time(), r.used_len(), meta)
         });
         (rows.collect(), s.cursor_position(), s.grid().saved_pos, s.history_rows_len())

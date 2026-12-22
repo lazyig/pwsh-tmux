@@ -174,9 +174,9 @@ impl Row {
     }
 
     /// The link of the cell at `col` or of the tab covering it.
-    pub fn hyperlink_at(&self, col: u16) -> Option<&alloc::sync::Arc<crate::Hyperlink>> {
+    pub fn hyperlink_at(&self, col: u16) -> Option<alloc::sync::Arc<crate::Hyperlink>> {
         let (&x, m) = self.metadata.as_ref()?.range(..=col).next_back()?;
-        (x == col || col < x.saturating_add(m.tab_width)).then_some(m.hyperlink.as_ref()).flatten()
+        (x == col || col < x.saturating_add(m.tab_width)).then(|| m.link()).flatten()
     }
 
     /// Drops the hyperlinks of every cell (screen_reset_hyperlinks leaves the

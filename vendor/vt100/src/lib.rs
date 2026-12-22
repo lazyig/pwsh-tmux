@@ -49,12 +49,15 @@
 #![allow(clippy::type_complexity)]
 
 extern crate alloc;
+// the list of hyperlinks every screen shares needs a lock
+extern crate std;
 
 mod attrs;
 mod callbacks;
 pub mod capture;
 mod cell;
 mod grid;
+mod hyperlinks;
 mod parser;
 mod perform;
 mod row;
@@ -66,6 +69,7 @@ mod tmux_width;
 pub use attrs::Color;
 pub use callbacks::Callbacks;
 pub use cell::Cell;
+pub use hyperlinks::LinkRef;
 pub use row::grown_cellsize;
 pub use tmux_width::default_width;
 pub use row::{ROW_START_OUTPUT, ROW_START_PROMPT, ROW_HYPERLINK, ROW_EXTENDED, ROW_START_COMMAND, ROW_END_OUTPUT, ROW_SECOND_PROMPT};
@@ -91,9 +95,17 @@ pub struct Hyperlink {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CellMetadata {
     /// OSC 8 link attached to this cell.
-    pub hyperlink: Option<alloc::sync::Arc<Hyperlink>>,
+    pub hyperlink: Option<LinkRef>,
     /// Number of columns occupied by an original horizontal tab, or zero.
     pub tab_width: u16,
+}
+
+impl CellMetadata {
+    /// The cell's link, if it has one that the list still holds.
+    #[must_use]
+    pub fn link(&self) -> Option<alloc::sync::Arc<Hyperlink>> {
+        self.hyperlink.as_ref().and_then(LinkRef::get)
+    }
 }
 
 #[cfg(test)]
@@ -205,15 +217,15 @@ mod metadata_tests {
         let row = s.history_row(2).unwrap();
         let meta: alloc::vec::Vec<_> = row.metadata().collect();
         assert_eq!(meta.len(), 4);
-        assert_eq!(meta[0].1.hyperlink.as_ref().unwrap().uri, "https://example.org");
-        assert_eq!(meta[0].1.hyperlink.as_ref().unwrap().inner, meta[3].1.hyperlink.as_ref().unwrap().inner);
+        assert_eq!(meta[0].1.link().unwrap().uri, "https://example.org");
+        assert_eq!(meta[0].1.link().unwrap().inner, meta[3].1.link().unwrap().inner);
         assert_eq!(core::mem::size_of::<Cell>(), 38);
     }
     #[test]
     fn metadata_edits_reflow_and_anonymous_identity() {
         let mut p = parser(4, 16);
         p.process(b"\x1b]8;;https://a\x07ab\x1b]8;;\x07\x1b]8;;https://a\x07cd\x1b]8;;\x07\r\na\tb");
-        let ids: alloc::vec::Vec<_> = p.screen().history_row(0).unwrap().metadata().map(|(_,m)| m.hyperlink.as_ref().unwrap().inner).collect();
+        let ids: alloc::vec::Vec<_> = p.screen().history_row(0).unwrap().metadata().map(|(_,m)| m.link().unwrap().inner).collect();
         assert_eq!(ids[0], ids[1]); assert_ne!(ids[1], ids[2]);
         p.process(b"\x1b[1;2H\x1b[@");
         assert_eq!(p.screen().history_row(0).unwrap().metadata().map(|(x,_)| x).collect::<alloc::vec::Vec<_>>(), [0,2,3,4]);
@@ -242,8 +254,8 @@ mod metadata_tests {
         p.process(b"\x1b[H\x1b[M");
         let row = p.screen().history_row(0).unwrap();
         let m = row.cell_metadata(0).unwrap();
-        assert_eq!((m.tab_width, m.hyperlink.as_ref().unwrap().uri.as_str()), (8, "http://a"));
-        assert_eq!(row.cell_metadata(8).unwrap().hyperlink.as_ref().unwrap().uri, "http://b");
+        assert_eq!((m.tab_width, m.link().unwrap().uri.as_str()), (8, "http://a"));
+        assert_eq!(row.cell_metadata(8).unwrap().link().unwrap().uri, "http://b");
         // writing inside a tab turns it into spaces
         p.process(b"\x1b[1;4H-");
         assert_eq!(p.screen().history_row(0).unwrap().cell_metadata(0).map(|m| m.tab_width), Some(0));
@@ -305,8 +317,8 @@ mod metadata_tests {
         let mut p = parser(3, 20);
         p.process(b"\x1b]8;;http://s\x07\x1b7\x1b]8;;\x07A\x1b8B\x1b[0mC\x1b]8;;\x07D");
         let row = p.screen().history_row(0).unwrap();
-        let links: alloc::vec::Vec<_> = (0..4).map(|x| row.cell_metadata(x).and_then(|m| m.hyperlink.as_ref()).map(|l| l.uri.as_str())).collect();
-        assert_eq!(links, [Some("http://s"), Some("http://s"), None, None]);
+        let links: alloc::vec::Vec<_> = (0..4).map(|x| row.cell_metadata(x).and_then(CellMetadata::link).map(|l| l.uri.clone())).collect();
+        assert_eq!(links, [Some("http://s".into()), Some("http://s".into()), None, None]);
         // clear-history -H: every link goes, tabs stay
         let mut p = parser(3, 20);
         p.process(b"\x1b]8;;http://a\x07ab\r\n\x1b]8;;\x07\tc\r\n\r\n\r\n\x1b]8;;http://b\x07d");
@@ -348,7 +360,7 @@ mod metadata_tests {
         let links = |p: &Parser, y: usize, n: u16| -> alloc::vec::Vec<Option<alloc::string::String>> {
             let s = p.screen();
             let r = s.history_row(y).unwrap();
-            (0..n).map(|x| r.cell_metadata(x).and_then(|m| m.hyperlink.as_ref()).map(|l| l.uri.clone())).collect()
+            (0..n).map(|x| r.cell_metadata(x).and_then(CellMetadata::link).map(|l| l.uri.clone())).collect()
         };
         // hyperlinks_put: utf8_stravis(VIS_OCTAL|VIS_CSTYLE) keeps UTF-8 and doubles '\'
         let mut p = parser(4, 20);
@@ -357,12 +369,40 @@ mod metadata_tests {
         // CSI m is the default cell, link included; CSI 0 m keeps the link
         p.process(b"\r\n\x1b]8;;http://m\x07a\x1b[0mb\x1b[mc");
         assert_eq!(links(&p, 1, 3), [Some("http://m".into()), Some("http://m".into()), None]);
-        // a long run of live named links sweeps the lookup table only when it doubles
-        let mut p = Parser::new(NonZeroU16::new(4).unwrap(), NonZeroU16::new(80).unwrap(), 10000);
-        for i in 0..6000 {
-            p.process(alloc::format!("\x1b]8;id=n{i};http://n\x07x").as_bytes());
-        }
-        assert_eq!(p.screen().hyperlinks_sweep, 10000);
+    }
+    #[test]
+    fn the_oldest_link_goes_at_5000_as_in_hyperlinks_c() {
+        let new = || Parser::new(NonZeroU16::new(4).unwrap(), NonZeroU16::new(80).unwrap(), 10000);
+        let first = |p: &Parser| p.screen().history_row(0).unwrap().cell_metadata(0).and_then(CellMetadata::link);
+        let fill = |p: &mut Parser, n: usize| {
+            for _ in 0..n {
+                p.process(b"\x1b]8;;http://n\x07x\x1b]8;;\x07");
+            }
+        };
+        let mut p = new();
+        p.process(b"\x1b]8;id=a;http://a\x07A\x1b]8;;\x07\r\n");
+        let inner = first(&p).unwrap().inner;
+        // every screen's links are in the one list, until the screen goes
+        let mut other = new();
+        fill(&mut other, 4998);
+        assert_eq!(first(&p).unwrap().uri, "http://a");
+        drop(other);
+        fill(&mut p, 4998);
+        // still shared by its id and URI
+        p.process(b"\x1b]8;id=a;http://a\x07");
+        assert_eq!(first(&p).unwrap().inner, inner);
+        fill(&mut p, 1);
+        assert_eq!(first(&p), None);
+        // the id names a new link; the old cell stays without one
+        p.process(b"\x1b[2;1H\x1b]8;id=a;http://a\x07B");
+        assert_eq!(first(&p), None);
+        assert!(p.screen().history_row(p.screen().scrollback_len() + 1).unwrap().hyperlink_at(0).unwrap().inner != inner);
+        // screen_reinit resets the links, the history's too
+        let mut p = Parser::new(NonZeroU16::new(1).unwrap(), NonZeroU16::new(8).unwrap(), 10);
+        p.process(b"\x1b]8;;http://r\x07R\x1b]8;;\x07\r\n");
+        assert!(first(&p).is_some());
+        p.process(b"\x1bc");
+        assert_eq!(first(&p), None);
     }
     #[test]
     fn full_line_erases_clear_line_flags() {
