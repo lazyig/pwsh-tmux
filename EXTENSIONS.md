@@ -91,10 +91,9 @@ server applies the catppuccin theme the way the TPM plugin would at the end of a
 configuration:
 
 1. Sets, only where the configuration has not set them (`set -ogq`):
-   `@catppuccin_flavor mocha`, `@catppuccin_window_status_style rounded`; on Windows also
-   `@catppuccin_window_text " #W"` and `@catppuccin_window_current_text " #W"` (catppuccin's
-   default `#T` is the full path of powershell.exe there; on Linux and macOS `#T` stays and
-   shows a program's terminal title, such as what Claude Code is doing).
+   `@catppuccin_flavor mocha`, `@catppuccin_window_status_style rounded`,
+   `@catppuccin_window_text " #W"` and `@catppuccin_window_current_text " #W"`, so the
+   window tabs show the windows' names on every platform.
 2. Sources catppuccin's `catppuccin_options_tmux.conf` and `catppuccin_tmux.conf`.
 3. Sets each of these only while it still has tmux's default value:
    `status-left ""`, `status-right "#{E:@catppuccin_status_application}#{E:@catppuccin_status_session}"`,
@@ -105,14 +104,16 @@ describes (`set -g @catppuccin_flavor latte`, `set -g @catppuccin_window_status_
 slanted`, ...), and your own `status-left`/`status-right` are kept. The defaults above are
 in `src/ext/catppuccin.rs`.
 
-With `#T` a window's tab does not show its name: a window renamed by `automatic-rename`,
-`rename-window` or `new-window -n` looks the same, and a program that sends an APC string
-(a kitty graphics query, `Gi=31,...`) puts it in the tab, as that is a title in tmux. This
-is catppuccin's own default, also with the plugin in tmux. For names in the tabs:
+catppuccin's own default is `#T`, the pane title, also with the plugin in tmux. With it a
+window's tab does not show its name: a window renamed by `automatic-rename`,
+`rename-window` or `new-window -n` looks the same, the tab shows the host name until a
+program sets a title (on Windows the full path of powershell.exe), and a program that
+sends an APC string (a kitty graphics query, `Gi=31,...`) puts it in the tab, as that is a
+title in tmux. For catppuccin's titles in the tabs, as before 0.5.10 on Linux and macOS:
 
 ```
-set -g @catppuccin_window_text " #W"
-set -g @catppuccin_window_current_text " #W"
+set -g @catppuccin_window_text " #T"
+set -g @catppuccin_window_current_text " #T"
 ```
 
 With ext-ai-agents the theme also has a status module of pwsh-tmux's own, `ai`, built from

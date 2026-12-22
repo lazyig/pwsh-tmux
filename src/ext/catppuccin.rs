@@ -50,15 +50,12 @@ pub const FILES: &[(&str, &str)] = &[
 
 /// Theme options set before catppuccin's option file, each only if the configuration
 /// left it unset (`set -ogq`).
+/// The window text is the window's name, #W, on every platform: catppuccin's own is #T,
+/// the pane title, which is the full path of powershell.exe on Windows and the host name
+/// or a program's title elsewhere, and does not change when the window is renamed.
 const OPTION_DEFAULTS: &[(&str, &str)] = &[
     ("@catppuccin_flavor", "mocha"),
     ("@catppuccin_window_status_style", "rounded"),
-];
-
-/// On Windows also these: catppuccin's window text is #T, the pane title, which there is
-/// the full path of powershell.exe; the window name reads better. (On Unix #T stays: it
-/// shows what a program titles its terminal, such as Claude Code's task.)
-const WINDOWS_OPTION_DEFAULTS: &[(&str, &str)] = &[
     ("@catppuccin_window_text", " #W"),
     ("@catppuccin_window_current_text", " #W"),
 ];
@@ -88,7 +85,7 @@ pub fn after_config(srv: &Server) -> Vec<Vec<String>> {
     if super::is_off(srv.opts_server.get("@pwsh_tmux_theme")) || has_own_theme(&[&srv.opts_server, &srv.opts_session, &srv.opts_window]) {
         return Vec::new();
     }
-    theme_commands(&srv.opts_session, cfg!(windows))
+    theme_commands(&srv.opts_session)
 }
 
 /// Whether the configuration has a theme of its own: it set a catppuccin palette option
@@ -106,15 +103,14 @@ fn has_own_theme(options: &[&Options]) -> bool {
 }
 
 /// [`after_config`] for the global session options (where `set -g` puts user options
-/// and the status line's), with `windows` for the Windows defaults.
-fn theme_commands(global: &Options, windows: bool) -> Vec<Vec<String>> {
+/// and the status line's).
+fn theme_commands(global: &Options) -> Vec<Vec<String>> {
     if super::is_off(global.get("@pwsh_tmux_theme")) {
         return Vec::new();
     }
     let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<String>>();
     let mut cmds = Vec::new();
-    let extra: &[(&str, &str)] = if windows { WINDOWS_OPTION_DEFAULTS } else { &[] };
-    for (name, value) in OPTION_DEFAULTS.iter().chain(extra) {
+    for (name, value) in OPTION_DEFAULTS {
         cmds.push(argv(&["set-option", "-ogq", name, value]));
     }
     // what catppuccin.tmux (its TPM entry point) does
@@ -176,18 +172,18 @@ mod tests {
         // the set-option of `name`: its value
         let set = |cmds: &[Vec<String>], name: &str| cmds.iter().find(|c| c[0] == "set-option" && c.get(2).map(String::as_str) == Some(name)).map(|c| c[3].clone());
         let mut global = Options::defaults(options::Scope::Session);
-        let cmds = theme_commands(&global, false);
+        let cmds = theme_commands(&global);
         assert_eq!(set(&cmds, "status-left").as_deref(), Some(""));
         assert_eq!(set(&cmds, "@catppuccin_flavor").as_deref(), Some("mocha"));
         assert!(cmds.iter().any(|c| c[0] == "source-file" && c[1] == "pwsh-tmux-builtin:/catppuccin/catppuccin_tmux.conf"));
-        assert_eq!(set(&cmds, "@catppuccin_window_text"), None);
-        assert_eq!(set(&theme_commands(&global, true), "@catppuccin_window_text").as_deref(), Some(" #W"));
+        assert_eq!(set(&cmds, "@catppuccin_window_text").as_deref(), Some(" #W"));
+        assert_eq!(set(&cmds, "@catppuccin_window_current_text").as_deref(), Some(" #W"));
         global.set("status-left", "mine".into());
-        let cmds = theme_commands(&global, false);
+        let cmds = theme_commands(&global);
         assert_eq!(set(&cmds, "status-left"), None);
         assert!(set(&cmds, "status-right").is_some());
         global.set("@pwsh_tmux_theme", "none".into());
-        assert!(theme_commands(&global, false).is_empty());
+        assert!(theme_commands(&global).is_empty());
     }
 
     #[test]

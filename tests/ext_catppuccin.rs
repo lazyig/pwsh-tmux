@@ -51,7 +51,8 @@ fn theme_applies_without_a_configuration() {
     assert_eq!(show(&ctx, "status-left-length"), "100");
     // rounded window tabs
     assert!(show(&ctx, "window-status-format").contains('\u{e0b6}'), "{}", show(&ctx, "window-status-format"));
-    assert_eq!(show(&ctx, "@catppuccin_window_text"), if cfg!(windows) { " #W" } else { " #T" });
+    assert_eq!(show(&ctx, "@catppuccin_window_text"), " #W");
+    assert_eq!(show(&ctx, "@catppuccin_window_current_text"), " #W");
     // the modules the status line shows were built from the embedded utils file
     let session = show(&ctx, "@catppuccin_status_session");
     assert!(session.contains("#{E:@catppuccin_session_text}") && session.contains("#[fg=#cdd6f4,bg=#313244]"), "{session}");
@@ -79,8 +80,7 @@ fn theme_is_the_same_as_sourcing_the_files() {
     let f = config(
         "disk",
         &format!(
-            "set -g mouse on\nset -g base-index 1\nset -ogq @catppuccin_flavor mocha\nset -ogq @catppuccin_window_status_style rounded\n{}source {dir}/catppuccin_options_tmux.conf\nsource {dir}/catppuccin_tmux.conf\n{ai_module}set -g status-left \"\"\nset -g status-right \"{STATUS_RIGHT}\"\nset -g status-left-length 100\nset -g status-right-length 100\n",
-            if cfg!(windows) { "set -ogq @catppuccin_window_text \" #W\"\nset -ogq @catppuccin_window_current_text \" #W\"\n" } else { "" }
+            "set -g mouse on\nset -g base-index 1\nset -ogq @catppuccin_flavor mocha\nset -ogq @catppuccin_window_status_style rounded\nset -ogq @catppuccin_window_text \" #W\"\nset -ogq @catppuccin_window_current_text \" #W\"\nsource {dir}/catppuccin_options_tmux.conf\nsource {dir}/catppuccin_tmux.conf\n{ai_module}set -g status-left \"\"\nset -g status-right \"{STATUS_RIGHT}\"\nset -g status-left-length 100\nset -g status-right-length 100\n"
         ),
     );
     let disk = Ctx::new("ctp-disk");
