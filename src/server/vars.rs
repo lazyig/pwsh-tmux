@@ -244,11 +244,20 @@ impl Vars for VarCtx<'_> {
         let Some(p) = self.t.pane.and_then(|p| self.srv.panes.get(&p)) else { return 0 };
         let screen = p.screen();
         let (rows, cols) = screen.size();
-        let pattern = if regex { pattern.to_string() } else { format!("*{pattern}*") };
+        // window_pane_search: one regcomp for all the lines
+        let re = if regex {
+            let Some(re) = format::compile_regex(pattern, ignore_case) else { return 0 };
+            Some(re)
+        } else {
+            None
+        };
+        let glob = format!("*{pattern}*");
         (0..rows.get()).find(|&row| {
             let text = screen.contents_between(row, 0, row, cols.get());
-            if regex { format::regex_matches(&pattern, text.trim_end(), ignore_case) }
-            else { format::glob_match(&pattern, text.trim_end(), ignore_case) }
+            match &re {
+                Some(re) => re.is_match(text.trim_end()).unwrap_or(false),
+                None => format::glob_match(&glob, text.trim_end(), ignore_case),
+            }
         }).map_or(0, |row| row as usize + 1)
     }
 
