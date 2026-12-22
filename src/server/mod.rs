@@ -2647,8 +2647,20 @@ impl Server {
         if stream.set_nonblocking(true).is_err() {
             return;
         }
+        // server_accept checks the access list before anything else, so a user who is
+        // not on it takes no client slot. A Windows pipe says who connected only once
+        // it has been read from: the reader thread checks there.
+        #[cfg(unix)]
+        {
+            let user = ipc::peer_user_id(&stream).unwrap_or_default();
+            if !self.access_entry(&user).0 {
+                transport::refuse(&stream, "access not allowed");
+                log(&format!("refused client from user {}", if user.is_empty() { "unknown" } else { &user }));
+                return;
+            }
+        }
         if self.clients.len() >= transport::MAX_CLIENTS {
-            transport::refuse_full(&stream);
+            transport::refuse(&stream, &format!("server has too many clients (limit is {})", transport::MAX_CLIENTS));
             return;
         }
         let cid = self.id();
@@ -2705,7 +2717,9 @@ impl Server {
         });
         let etx = self.tx.clone();
         let (reader_io, reader_bytes) = (io.clone(), queued_bytes.clone());
+        #[cfg(windows)]
         let owner = self.owner.clone();
+        #[cfg(windows)]
         let allowed_users: Vec<String> = self.acl.iter().map(|a| a.0.clone()).collect();
         thread::spawn(move || {
             let mut first = true;
@@ -2719,10 +2733,10 @@ impl Server {
                     // header lets us authenticate before allocating the payload.
                     first = false;
                     let user = ipc::peer_user_id(&recv);
-                    let allowed = user.as_ref().is_some_and(|id| !id.is_empty()
-                        && (id == &owner || ipc::is_superuser(id) || allowed_users.contains(id)
-                            || ipc::group_id_of_user(id).is_some_and(|g| allowed_users.contains(&g))));
-                    if !allowed {
+                    // (Unix: checked in accept, and again with the group in client_user)
+                    #[cfg(windows)]
+                    if !user.as_ref().is_some_and(|id| !id.is_empty()
+                        && (id == &owner || ipc::is_superuser(id) || allowed_users.contains(id))) {
                         // No writer output exists before identification. Send the
                         // refusal here so closing the cancelled connection cannot
                         // discard an asynchronously queued error reply.
@@ -2877,15 +2891,22 @@ impl Server {
         self.check_destroy_unattached();
     }
 
-    /// server-access: let the owner, root/SYSTEM and allowed users in.
-    fn client_user(&mut self, cid: ClientId, user: Option<String>) {
-        let Some(c) = self.clients.get_mut(&cid) else { return };
-        let id = user.unwrap_or_default();
+    /// tmux server_acl_join: whether user `id` may connect (the owner, root/SYSTEM and
+    /// users on the server-access list), and the list's entry for them.
+    fn access_entry(&self, id: &str) -> (bool, Option<(String, bool)>) {
         // a user entry takes precedence over the user's group entry (server-access -g);
         // the owner and root need neither, so their group is not looked up (getpwuid)
-        let group = (id != self.owner && !ipc::is_superuser(&id)).then(|| ipc::group_id_of_user(&id)).flatten();
+        let group = (id != self.owner && !ipc::is_superuser(id)).then(|| ipc::group_id_of_user(id)).flatten();
         let entry = self.acl.iter().find(|a| a.0 == id).or_else(|| self.acl.iter().find(|a| Some(&a.0) == group.as_ref())).cloned();
-        let allowed = !id.is_empty() && (id == self.owner || ipc::is_superuser(&id) || entry.is_some());
+        let allowed = !id.is_empty() && (id == self.owner || ipc::is_superuser(id) || entry.is_some());
+        (allowed, entry)
+    }
+
+    /// server-access: let the owner, root/SYSTEM and allowed users in.
+    fn client_user(&mut self, cid: ClientId, user: Option<String>) {
+        let id = user.unwrap_or_default();
+        let (allowed, entry) = self.access_entry(&id);
+        let Some(c) = self.clients.get_mut(&cid) else { return };
         c.user = Some(id.clone());
         if !allowed {
             c.denied = true;

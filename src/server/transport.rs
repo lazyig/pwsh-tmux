@@ -30,16 +30,16 @@ const STALLED_POLL: Duration = Duration::from_millis(50);
 #[cfg(unix)]
 const TERMINAL_SEND_BUFFER: libc::c_int = 4096;
 
-/// Refuses a connection over MAX_CLIENTS (tmux has no such limit) with an error reply,
-/// as an access refusal is, so the client prints it and exits 1 rather than printing
+/// Refuses a connection with an error reply: a user not on the access list, or one over
+/// MAX_CLIENTS (tmux has no such limit), so the client prints it and exits 1 rather than printing
 /// "server exited unexpectedly". The main loop does this: one nonblocking write of a short frame to a
 /// new connection fits in its empty socket or pipe buffer at once (the deadline only
 /// bounds one that would not). Not logged: a client retrying in a loop would grow the
 /// log without end.
-pub fn refuse_full(stream: &Stream) {
+pub fn refuse(stream: &Stream, reason: &str) {
     let closed = Closer::default();
     let mut io = Io { stream, closed: &closed, deadline: Some(Instant::now() + Duration::from_millis(20)) };
-    let _ = write_frame(&mut io, S_REPLY, &encode_reply(1, &format!("server has too many clients (limit is {MAX_CLIENTS})")));
+    let _ = write_frame(&mut io, S_REPLY, &encode_reply(1, reason));
 }
 
 /// Lowers the send buffer of an attached terminal client's connection (see
@@ -503,18 +503,35 @@ mod tests {
     fn unauthorized_os_peer_gets_refusal_before_disconnect() {
         // root/SYSTEM is deliberately trusted by the server policy.
         if ipc::is_superuser(&ipc::own_user_id()) { return; }
-        let (server, mut peer) = pair();
-        let (tx, events) = mpsc::sync_channel(64);
-        let mut srv = Server::new(tx);
-        srv.owner = "a-different-server-owner".into();
-        srv.accept(server);
-        write_frame(&mut peer, C_IDENTIFY, b"").unwrap();
-        let (kind, payload) = read_frame(&mut peer).expect("access refusal");
-        assert_eq!(kind, S_REPLY);
-        assert!(String::from_utf8_lossy(&payload).contains("access not allowed"));
-        let event = events.recv_timeout(Duration::from_secs(2)).expect("refused peer disconnect");
-        assert!(matches!(event, Event::ClientGone(_)));
-        srv.handle(event);
-        assert!(srv.clients.is_empty());
+        // the client's identify may be sent before the refusal or find the connection
+        // already closed
+        for write_first in [true, false] {
+            let (server, mut peer) = pair();
+            let (tx, events) = mpsc::sync_channel(64);
+            let mut srv = Server::new(tx);
+            srv.owner = "a-different-server-owner".into();
+            if write_first {
+                write_frame(&mut peer, C_IDENTIFY, b"").unwrap();
+            }
+            srv.accept(server);
+            // Unix refuses at accept (tmux server_accept): no client slot is taken
+            #[cfg(unix)]
+            assert!(srv.clients.is_empty(), "a refused user took a client slot");
+            if !write_first {
+                let _ = write_frame(&mut peer, C_IDENTIFY, b"");
+            }
+            let (kind, payload) = read_frame(&mut peer).expect("access refusal");
+            assert_eq!(kind, S_REPLY);
+            assert!(String::from_utf8_lossy(&payload).contains("access not allowed"));
+            #[cfg(windows)]
+            {
+                let event = events.recv_timeout(Duration::from_secs(2)).expect("refused peer disconnect");
+                assert!(matches!(event, Event::ClientGone(_)));
+                srv.handle(event);
+            }
+            #[cfg(unix)]
+            assert!(events.try_recv().is_err());
+            assert!(srv.clients.is_empty());
+        }
     }
 }
