@@ -341,7 +341,7 @@ fn tmux_prefixes_keep_their_commands() {
         // an ai-* prefix of several is ambiguous as any other
         let (ok, text) = ai.cmd(&["source-file", "-n", &ai.config("ai\n")]);
         let all = if cfg!(feature = "ext-ai-agents") {
-            "ai-list, ai-restore, ai-save, ai-help, ai-kill, ai-ls, ai-read, ai-run, ai-send, ai-wait"
+            "ai-list, ai-restore, ai-save, ai-help, ai-kill, ai-ls, ai-next, ai-read, ai-run, ai-send, ai-wait"
         } else {
             "ai-list, ai-restore, ai-save"
         };
