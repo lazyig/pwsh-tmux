@@ -193,3 +193,8 @@ Local addition: `Parser::stamp` changes whenever the parser is borrowed mutably
 (`process`, `set_size`, `set_input_buffer_size`, `screen_mut`, `callbacks_mut`,
 `screen_and_callbacks_mut`) and is never the same for two parsers, so a renderer
 can tell a screen it drew is unchanged without comparing it.
+
+Local fix: REP (CSI b) is INPUT_CSI_REP: it repeats at most to the end of the line, and only
+while the last thing dispatched was a printed character (tmux's INPUT_LAST; C0 controls, ESC
+and CSI sequences of tmux's tables, control strings and bytes that are not UTF-8 end it).
+Tests: lib.rs::tmux_screen_tests.

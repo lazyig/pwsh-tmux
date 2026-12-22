@@ -739,6 +739,33 @@ mod tmux_screen_tests {
     }
 
     #[test]
+    fn rep_stops_at_the_line_end_and_needs_a_printed_character_before_it() {
+        // INPUT_CSI_REP: n is at most screen_size_x - cx
+        let p = run(3, 8, "a\x1b[65535b");
+        assert_eq!((rows(&p)[..2].to_vec(), p.screen().cursor_position()), (alloc::vec!["aaaaaaaa".into(), String::new()], (0, 8)));
+        // nothing with a wrap pending
+        let p = run(3, 4, "abcd\x1b[3b");
+        assert_eq!(rows(&p)[..2], ["abcd", ""]);
+        // ~INPUT_LAST: C0, ESC, CSI, strings and bytes that are not UTF-8 end it
+        for between in ["\r", "\x07", "\x1b7", "\x1b\\", "\x1b[m", "\x1b[1C", "\x1b[c", "\x1b[?25h", "\x1b]2;t\x07", "\x1bPq\x1b\\", "\x1b_t\x1b\\", "\x1bkn\x18"] {
+            let p = run(3, 20, &alloc::format!("a{between}\x1b[3b"));
+            assert_eq!(rows(&p)[0].matches('a').count(), 1, "{between:?}");
+        }
+        let mut p = run(3, 20, "a");
+        p.process(b"\xff\x1b[3b");
+        assert_eq!(rows(&p)[0], "a\u{fffd}");
+        // REP itself ends it
+        assert_eq!(rows(&run(3, 20, "a\x1b[2b\x1b[2b"))[0], "aaa");
+        // unknown sequences keep it
+        for between in ["\x1bz", "\x1b[y", "\x1b[!p"] {
+            assert_eq!(rows(&run(3, 20, &alloc::format!("a{between}\x1b[2b")))[0], "aaa", "{between:?}");
+        }
+        // the last character printed, also a UTF-8 or combining one
+        assert_eq!(rows(&run(3, 20, "\u{e9}\x1b[2b"))[0], "\u{e9}\u{e9}\u{e9}");
+        assert_eq!(rows(&run(3, 20, "e\u{301}\x1b[2b"))[0], "e\u{301}\u{301}\u{301}");
+    }
+
+    #[test]
     fn reverse_index_scrolls_only_at_the_top_of_the_region() {
         // screen_write_reverseindex: above the region on the first row nothing moves
         let p = run(6, 8, "a\r\nb\r\nc\x1b[2;5r\x1b[H\x1bM");

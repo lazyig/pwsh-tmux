@@ -8,10 +8,19 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
         // a C1 control sent as UTF-8 is a character tmux keeps (utf8_width gives it no
         // width, so it joins the cell before); lone C1 bytes come through execute()
         self.text(c);
+        // input_print and input_top_bit_set keep the character for REP; vte prints
+        // U+FFFD for bytes that are not UTF-8, which tmux does not repeat
+        match c {
+            '\u{7f}' => {}
+            '\u{fffd}' => self.screen.last_char = None,
+            _ => self.screen.last_char = Some(c),
+        }
     }
 
     fn execute(&mut self, b: u8) {
         self.screen.end_print_run();
+        // input_c0_dispatch
+        self.screen.last_char = None;
         match b {
             7 => self.callbacks.audible_bell(&mut self.screen),
             8 => self.bs(),
@@ -32,6 +41,15 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
 
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, b: u8) {
         self.screen.end_print_run();
+        // input_esc_dispatch: the sequences in input_esc_table; unknown ones keep it
+        if matches!(
+            (intermediates, b),
+            (b"", b'7' | b'8' | b'=' | b'>' | b'D' | b'E' | b'H' | b'M' | b'\\' | b'c')
+                | (b"#", b'8')
+                | (b"(" | b")", b'0' | b'B')
+        ) {
+            self.screen.last_char = None;
+        }
         if intermediates == b"#" && b == b'8' {
             self.decaln();
         } else if matches!(intermediates, b"(" | b")") && matches!(b, b'0' | b'B') {
@@ -75,7 +93,7 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
         &mut self,
         params: &vte::Params,
         intermediates: &[u8],
-        _ignore: bool,
+        ignore: bool,
         c: char,
     ) {
         self.screen.end_print_run();
@@ -205,6 +223,11 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
                 );
             }
         }
+        // input_csi_dispatch, after REP has read it; an unknown or discarded
+        // sequence keeps it
+        if !ignore && in_input_csi_table(intermediates, c) {
+            self.screen.last_char = None;
+        }
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], bel_terminated: bool) {
@@ -264,6 +287,19 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
                 self.callbacks.unhandled_osc_terminated(&mut self.screen, params, bel_terminated);
             }
         }
+    }
+}
+
+/// Whether tmux's input_csi_table has a sequence with these intermediate (and private
+/// marker) bytes and this final one.
+fn in_input_csi_table(intermediates: &[u8], c: char) -> bool {
+    match intermediates {
+        b"" => "@ABCDEFGHJKLMPSTXZ`bcdfghlmnrstu".contains(c),
+        b"?" => matches!(c, 'S' | 'h' | 'l' | 'n'),
+        b">" => matches!(c, 'c' | 'm' | 'n' | 'q'),
+        b"$" | b"?$" => c == 'p',
+        b" " => c == 'q',
+        _ => false,
     }
 }
 

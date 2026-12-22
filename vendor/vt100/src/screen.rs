@@ -112,7 +112,9 @@ pub struct Screen {
     mouse_protocol_encoding: MouseProtocolEncoding,
     cursor_style: CursorStyle,
 
-    last_char: Option<char>,
+    /// tmux ictx->last with INPUT_LAST: the character REP repeats, forgotten when
+    /// anything but a printed character is dispatched (`perform.rs`).
+    pub(crate) last_char: Option<char>,
     scroll_on_clear: bool,
     allow_alternate: bool,
     widths: Vec<(u32, u32, u16)>,
@@ -1561,7 +1563,6 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 .unwrap()
                 .set(c, attrs);
             screen.grid_mut().drawing_cell_mut(base_pos).unwrap().set_wide(width == 2);
-            screen.last_char = Some(c);
             screen.grid_mut().col_inc(width);
             if nowrap && screen.grid().pos().col >= screen.grid().size().cols() {
                 let last = screen.grid().size().cols() - 1;
@@ -1661,7 +1662,6 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         screen.grid_mut().col_wrap(1, wrap, on_row);
         // col_wrap always leaves the cursor on a valid cell
         let pos = screen.grid().pos();
-        screen.last_char = Some(c);
         screen.grid_mut().col_inc(1);
         let cleanup_attrs = screen.attrs;
         let hyperlink = screen.hyperlink.clone();
@@ -1996,8 +1996,11 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // CSI b (REP - Repeat last printed character)
     pub(crate) fn rep(&mut self, count: u16) {
+        // INPUT_CSI_REP: at most to the end of the line
         if let Some(c) = self.screen.last_char {
-            for _ in 0..count {
+            let grid = self.screen.grid();
+            let room = grid.size().cols().saturating_sub(grid.pos().col);
+            for _ in 0..count.min(room) {
                 self.text(c);
             }
         }
