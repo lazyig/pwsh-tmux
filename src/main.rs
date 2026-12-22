@@ -7,7 +7,6 @@ mod ext;
 mod format;
 mod ipc;
 mod keys;
-#[allow(dead_code)]
 mod layout;
 mod options;
 mod opts;

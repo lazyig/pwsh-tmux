@@ -111,6 +111,7 @@ impl Node {
     }
 
     /// The tiled panes (no floating ones), in tree order.
+    #[cfg(test)]
     pub fn tiled(&self) -> Vec<PaneId> {
         let mut out = Vec::new();
         self.visit(&mut |n| if let Node::Leaf(p) = n { out.push(*p) });
@@ -152,7 +153,6 @@ impl Node {
         }
     }
 
-    /// tmux `layout_cell_is_tiled || layout_cell_has_tiled_child`.
     /// The smallest size the tiled panes fit in, one cell each and one per separator
     /// (layout_resize_check's PANE_MINIMUM): a window is never smaller than this.
     pub fn min_size(&self) -> (u16, u16) {
@@ -168,6 +168,7 @@ impl Node {
         }
     }
 
+    /// tmux `layout_cell_is_tiled || layout_cell_has_tiled_child`.
     pub fn has_tiled(&self) -> bool {
         match self {
             Node::Leaf(_) => true,
@@ -197,29 +198,6 @@ impl Node {
                 None => b.geom_mut(id),
             },
             _ => None,
-        }
-    }
-
-    /// Turn tiled pane `id` into a floating one in place (tmux `layout_remove_tile`: its
-    /// space goes to its neighbours) or back (`layout_insert_tile`).
-    pub fn set_floating(&mut self, id: PaneId, g: Option<FGeom>) -> bool {
-        match self {
-            Node::Leaf(p) if *p == id => match g {
-                Some(g) => {
-                    *self = Node::Float(id, g);
-                    true
-                }
-                None => false,
-            },
-            Node::Float(p, _) if *p == id => match g {
-                Some(_) => false,
-                None => {
-                    *self = Node::Leaf(id);
-                    true
-                }
-            },
-            Node::Split { a, b, .. } => a.set_floating(id, g) || b.set_floating(id, g),
-            _ => false,
         }
     }
 
@@ -362,6 +340,7 @@ impl Node {
     }
 
     /// Replace leaf `target` with a split of `target` and `new`.
+    #[cfg(test)]
     pub fn split(&mut self, target: PaneId, new: PaneId, horizontal: bool) -> bool {
         match self {
             Node::Leaf(p) if *p == target => {
@@ -379,6 +358,7 @@ impl Node {
     }
 
     /// Remove a leaf, collapsing its parent split. Returns None when the tree becomes empty.
+    #[cfg(test)]
     pub fn remove(self, target: PaneId) -> Option<Node> {
         match self {
             Node::Leaf(p) | Node::Float(p, _) if p == target => None,
@@ -394,6 +374,7 @@ impl Node {
     /// Grow/shrink the pane by moving the nearest enclosing separator of the
     /// matching orientation `cells` cells toward `dir` (the mouse: layout_resize_pane
     /// without taking from the other side).
+    #[cfg(test)]
     pub fn resize(&mut self, target: PaneId, dir: Dir, cells: u16, r: Rect) -> bool {
         self.resize_pane(target, dir, cells, r, false)
     }
@@ -482,44 +463,6 @@ impl Node {
         cell.store(&mut sizes);
         self.set_ratios(&sizes);
         true
-    }
-
-    // Some(true) done, Some(false) target found below but not yet adjusted, None not found.
-    fn resize_inner(&mut self, target: PaneId, dir: Dir, cells: u16, r: Rect) -> Option<bool> {
-        match self {
-            Node::Leaf(p) => (*p == target).then_some(false),
-            Node::Float(..) => None,
-            // a side with only floating panes is not part of the tiled layout
-            Node::Split { a, b, .. } if !a.has_tiled() => b.resize_inner(target, dir, cells, r),
-            Node::Split { a, b, .. } if !b.has_tiled() => a.resize_inner(target, dir, cells, r),
-            Node::Split { horizontal, ratio, a, b } => {
-                let total = if *horizontal { r.w } else { r.h };
-                let (ma, mb) = (a.min_size(), b.min_size());
-                let (la, _) = if *horizontal { split_len_min(total, *ratio, ma.0, mb.0) } else { split_len_min(total, *ratio, ma.1, mb.1) };
-                let (ra, rb) = if *horizontal {
-                    (Rect { w: la, ..r }, Rect { x: r.x + la + 1, w: total.saturating_sub(la + 1), ..r })
-                } else {
-                    (Rect { h: la, ..r }, Rect { y: r.y + la + 1, h: total.saturating_sub(la + 1), ..r })
-                };
-                let found = match a.resize_inner(target, dir, cells, ra) {
-                    Some(done) => Some(done),
-                    None => b.resize_inner(target, dir, cells, rb),
-                };
-                match found {
-                    Some(false) if *horizontal == matches!(dir, Dir::Left | Dir::Right) && total >= 3 => {
-                        let avail = (total - 1) as f32;
-                        let delta = cells as f32 / avail;
-                        let new = match dir {
-                            Dir::Right | Dir::Down => *ratio + delta,
-                            Dir::Left | Dir::Up => *ratio - delta,
-                        };
-                        *ratio = new.clamp(1.0 / avail, 1.0 - 1.0 / avail);
-                        Some(true)
-                    }
-                    other => other,
-                }
-            }
-        }
     }
 }
 
@@ -635,7 +578,7 @@ fn chain(mut items: Vec<(Node, u16)>, horizontal: bool) -> Node {
 /// Build a tree for a preset over `panes` (in order; `panes[0]` is the main pane
 /// of the main-* layouts). `main_size` is the main pane's rows (main-horizontal)
 /// or columns (main-vertical); `None` uses tmux's defaults (24 / 80), clamped to fit.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn preset(name: &str, panes: &[PaneId], area: Rect, main_size: Option<u16>) -> Option<Node> {
     preset_with_options(name, panes, area, main_size, None, 0)
 }
@@ -1592,12 +1535,11 @@ pub fn attach_float(root: Node, id: PaneId, g: FGeom) -> Node {
 }
 
 /// Parse a tmux layout string onto `panes` (all tiled).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn parse_layout_string(s: &str, panes: &[PaneId], _area: Rect) -> Result<Node, String> {
     apply_layout_string(s, panes, &[]).map(|a| a.node)
 }
 
-#[allow(dead_code)]
 impl Node {
     fn leaves_mut<'a>(&'a mut self, out: &mut Vec<&'a mut PaneId>) {
         match self {
@@ -1614,10 +1556,6 @@ impl Node {
             Node::Leaf(p) | Node::Float(p, _) => *p == id,
             Node::Split { a, b, .. } => a.contains(id) || b.contains(id),
         }
-    }
-
-    fn is_split(&self, horizontal: bool) -> bool {
-        matches!(self, Node::Split { horizontal: h, .. } if *h == horizontal)
     }
 
     /// Swap two panes' positions in the tree (no-op unless both are present).
@@ -1639,6 +1577,7 @@ impl Node {
     /// Rotate pane ids through the leaf positions (tmux `rotate-window`):
     /// `down` (-D) moves each pane to the next position (the last becomes first),
     /// otherwise (-U) each pane moves to the previous position (the first becomes last).
+    #[cfg(test)]
     pub fn rotate(&mut self, down: bool) {
         let mut ids = self.panes();
         if ids.len() < 2 {
