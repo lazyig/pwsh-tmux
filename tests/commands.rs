@@ -625,6 +625,25 @@ fn respawn_and_remain_on_exit() {
     assert_eq!(ids(&ctx, "r").len(), 1);
 }
 
+#[test]
+fn respawning_an_empty_pane_keeps_it() {
+    // regress/respawn-pane-empty.sh (tmux 3.8a, issue 5701): the old child's exit does
+    // not kill or mark dead the empty pane that replaced it, which has no tty
+    let ctx = Ctx::new("respawn-empty");
+    ctx.ok(&["new-session", "-d", "-s", "e"]);
+    ctx.wait_prompt("e");
+    ctx.ok(&["respawn-pane", "-k", "-E", "-t", "e"]);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(ctx.fmt("e", "#{pane_dead}:#{pane_pid}:#{pane_tty}"), "0::");
+    ctx.ok(&["set", "-g", "remain-on-exit", "on"]);
+    ctx.ok(&["respawn-pane", "-k", "-t", "e"]);
+    ctx.wait_prompt("e");
+    ctx.ok(&["respawn-pane", "-k", "-E", "-t", "e"]);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(ctx.fmt("e", "#{pane_dead}:#{pane_tty}"), "0:");
+    assert_eq!(ids(&ctx, "e").len(), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn remain_on_exit_keeps_the_last_output_of_a_flood() {

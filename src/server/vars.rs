@@ -510,9 +510,10 @@ impl Vars for VarCtx<'_> {
             "pane_start_command" => pane.map(|p| p.track.argv.iter().map(|a| options::escape_arg(a)).collect::<Vec<_>>().join(" ")),
             "pane_start_path" => pane.map(|p| p.start_path.clone()),
             "pane_pid" => pane.and_then(|p| p.pid).map(|p| p.to_string()),
-            // the pty's device on Unix; a ConPTY has no name
+            // the pty's device on Unix; a ConPTY has no name. An empty pane has none
+            // (spawn_pane clears it for SPAWN_EMPTY, also on respawn in tmux 3.8a).
             #[cfg(unix)]
-            "pane_tty" => pane.map(|p| p.master.tty_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+            "pane_tty" => pane.map(|p| p.pid.and_then(|_| p.master.tty_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
             #[cfg(not(unix))]
             "pane_tty" => pane.map(|_| String::new()),
             "pane_width" => pane.map(|p| p.size.0.to_string()),
