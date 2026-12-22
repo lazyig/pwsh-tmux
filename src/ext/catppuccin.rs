@@ -82,8 +82,8 @@ struct Seen {
     /// from before the program running now (its prompt's, or one a program that ended
     /// left).
     at_prompt: Option<u64>,
-    /// The pane's last OSC 133 prompt time (`#{pane_last_prompt_time}`).
-    prompt_time: u64,
+    /// The pane's OSC 133 prompt marks counted when last seen.
+    prompts: u64,
 }
 
 /// Whether the pane's shell (a pane started with no command) is at its prompt: it is
@@ -132,7 +132,7 @@ pub fn pane_read(srv: &mut Server, id: PaneId, title_set: bool) {
     if !p.track.argv.is_empty() {
         return;
     }
-    let prompt_time = p.parser.callbacks().osc.prompt_time;
+    let prompts = p.parser.callbacks().osc.prompts;
     let shell = cfg!(unix) && at_prompt(p);
     let n = srv.panes.len();
     let state = &mut srv.ext.catppuccin.seen;
@@ -145,8 +145,8 @@ pub fn pane_read(srv: &mut Server, id: PaneId, title_set: bool) {
     if shell {
         s.at_prompt = Some(before);
     }
-    if prompt_time != s.prompt_time {
-        s.prompt_time = prompt_time;
+    if prompts != s.prompts {
+        s.prompts = prompts;
         s.at_prompt = Some(s.sets);
     }
     // (panes that have gone)

@@ -201,6 +201,8 @@ pub struct OscState {
     pub pb_progress: u8,
     /// OSC 133: last prompt (A/N), command start (C) and end (D) times, and exit status.
     pub prompt_time: u64,
+    /// Counts the prompt marks (A/N), which can come more than once a second.
+    pub prompts: u64,
     pub cmd_start: u64,
     pub cmd_end: u64,
     pub cmd_running: bool,
@@ -262,7 +264,10 @@ impl OscState {
     fn osc133(&mut self, arg: &str) {
         let now = now_secs();
         match arg.as_bytes().first() {
-            Some(b'A' | b'N') => self.prompt_time = now,
+            Some(b'A' | b'N') => {
+                self.prompt_time = now;
+                self.prompts += 1;
+            }
             Some(b'C') => {
                 self.cmd_start = now;
                 self.cmd_end = 0;
