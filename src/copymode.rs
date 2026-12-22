@@ -441,6 +441,8 @@ pub struct RenderStyle {
     pub selection: Style,
     /// copy-mode-selection-style has noattr: the cells' own attributes are not kept.
     pub selection_noattr: bool,
+    /// The screen without its selection (screen_write_preview does not copy it).
+    pub hide_selection: bool,
     pub matched: Style,
     pub current_match: Style,
     pub mark: Style,
@@ -459,6 +461,7 @@ impl Default for RenderStyle {
         RenderStyle {
             selection: mode,
             selection_noattr: true,
+            hide_selection: false,
             matched: Style { fg: BLACK, bg: CYAN, attrs: 0, ..Style::default() },
             current_match: Style { fg: BLACK, bg: MAGENTA, attrs: 0, ..Style::default() },
             mark: Style { fg: BLACK, bg: YELLOW, attrs: 0, ..Style::default() },
@@ -2307,7 +2310,7 @@ impl CopyMode {
         let mode = self.line_number_mode();
         let needle = self.search.as_ref().map(|(t, _)| t.as_str()).filter(|t| !t.is_empty() && self.search_marks);
         let cur_row = self.cy - self.top;
-        let screen_sel = self.screen_selection();
+        let screen_sel = self.screen_selection().filter(|_| !st.hide_selection);
         let text_x = lnw.min(self.width - 1);
         // the cursor line and the current match follow tmux's cursor (search_cursor)
         let (search_cy, search_cx) = self.search_cursor();

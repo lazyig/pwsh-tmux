@@ -1230,6 +1230,35 @@ impl Server {
         base
     }
 
+    /// The screen of the mode a pane is in, `w` x `h` with only `rows` drawn, and its
+    /// cursor (column, row) if it shows one; None for a pane in no mode.
+    pub(super) fn mode_rows(&self, id: PaneId, cid: Option<ClientId>, (w, h): (u16, u16), rows: std::ops::Range<usize>) -> Option<(Vec<Line>, Option<(u16, u16)>)> {
+        Some(match self.panes.get(&id)?.mode.as_ref()? {
+            PaneMode::Copy(cm) => {
+                let (lines, cur) = cm.render_rows(&self.copy_render_style(id, cid), rows);
+                (lines, Some((cur.1, cur.0)))
+            }
+            PaneMode::Tree(t) => t.render_rows(self, w, h, rows),
+            PaneMode::Switch(s) => s.render_rows(self, w, h, rows),
+            PaneMode::Panes(m) => (m.render_rows(self, w, h, rows), None),
+            // the clock's screen is cleared before the time is drawn (clock_screen)
+            PaneMode::Clock => (Vec::new(), None),
+        })
+    }
+
+    /// The clock drawn on a `w` x `h` screen; the cells with the returned style are blank.
+    pub(super) fn clock_screen(&self, id: PaneId, cid: Option<ClientId>, (w, h): (u16, u16), bg: Color) -> (Frame, Style) {
+        let wid = self.window_of(id);
+        // style_apply of clock-mode-colour: a format, theme colours from the client
+        let colour = self.style_option(&format!("fg={}", self.opt_window(wid, "clock-mode-colour")), Style::default(), self.target_for_pane(id), cid).map_or(Color::Idx(4), |s| s.fg);
+        let text = clock_text(self.opt_window_str(wid, "clock-mode-style"), format::now().time());
+        let mut pf = Frame::new(w, h);
+        let marker = Style { attrs: 0x80, ..Style::default() };
+        pf.cells.iter_mut().for_each(|c| c.style = marker);
+        draw_clock(&mut pf, Rect { x: 0, y: 0, w, h }, &text, colour, bg);
+        (pf, marker)
+    }
+
     /// Draw a pane's content (or its mode) with its top left at (x0, y0) of the window,
     /// clipped to `clip` (window columns and rows on the client); sets the cursor and the
     /// terminal modes for the active pane.
@@ -1247,7 +1276,6 @@ impl Server {
         // only the part on the client: a floating pane may be far bigger
         let span = |o: i32, n: u16, c: u16| (o.max(0) - o).min(n as i32) as u16..((c as i32 - o).clamp(0, n as i32)) as u16;
         let is_active = id == win.active;
-        let pane_target = self.target_for_pane(id);
         let Some((wstyle, dim)) = self.pane_look(cid, wid, id) else { return };
         let dim_style = |style: &mut Style| {
             if dim != 0 {
@@ -1257,18 +1285,7 @@ impl Server {
         };
         // a huge floating pane's mode screen is drawn only in the rows on the client
         let rows = if (w as usize * h as usize) <= 1 << 20 { 0..h as usize } else { let r = span(y0, h, clip.1); r.start as usize..r.end as usize };
-        let mode_lines: Option<(Vec<Line>, Option<(u16, u16)>)> = match &p.mode {
-            Some(PaneMode::Copy(cm)) => {
-                let (lines, cur) = cm.render_rows(&self.copy_render_style(id, Some(cid)), rows);
-                Some((lines, Some((cur.1, cur.0))))
-            }
-            Some(PaneMode::Tree(t)) => Some(t.render_rows(self, w, h, rows)),
-            Some(PaneMode::Switch(s)) => Some(s.render_rows(self, w, h, rows)),
-            Some(PaneMode::Panes(m)) => Some((m.render_rows(self, w, h, rows), None)),
-            // the clock's screen is cleared before the time is drawn
-            Some(PaneMode::Clock) => Some((Vec::new(), None)),
-            None => None,
-        };
+        let mode_lines = self.mode_rows(id, Some(cid), (w, h), rows);
         match &mode_lines {
             Some((lines, _)) => {
                 for y in span(y0, h, clip.1) {
@@ -1306,13 +1323,7 @@ impl Server {
         // the clock is drawn in the pane and then clipped with it (a huge pane's clock is
         // far off the client anyway)
         if matches!(p.mode, Some(PaneMode::Clock)) && (w as usize * h as usize) <= 1 << 20 {
-            // style_apply of clock-mode-colour: a format, theme colours from the client
-            let colour = self.style_option(&format!("fg={}", self.opt_window(Some(wid), "clock-mode-colour")), Style::default(), pane_target, Some(cid)).map_or(Color::Idx(4), |s| s.fg);
-            let text = clock_text(self.opt_window_str(Some(wid), "clock-mode-style"), format::now().time());
-            let mut pf = Frame::new(w, h);
-            let marker = Style { attrs: 0x80, ..Style::default() };
-            pf.cells.iter_mut().for_each(|c| c.style = marker);
-            draw_clock(&mut pf, Rect { x: 0, y: 0, w, h }, &text, colour, wstyle.bg);
+            let (pf, marker) = self.clock_screen(id, Some(cid), (w, h), wstyle.bg);
             for y in span(y0, h, clip.1) {
                 for x in span(x0, w, clip.0) {
                     if let (Some((ax, ay)), Some(cell)) = (vis(x, y), pf.get(x, y).filter(|c| c.style != marker)) {

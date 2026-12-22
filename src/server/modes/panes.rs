@@ -28,9 +28,9 @@ pub struct Panes {
     pub preview: Option<Preview>,
 }
 
-/// A copy of a pane's screen (window_panes_set_preview): its size, cursor and cells.
-/// Only the part a drawing can show is kept: the whole screen up to the window's size,
-/// round the cursor for a bigger (floating) pane.
+/// A copy of what a pane shows, its mode's screen or its terminal (wp->screen): size,
+/// cursor and cells. Only the part a drawing can show is kept: the whole screen up to the
+/// area's size, round the cursor for a bigger (floating) pane.
 pub struct Preview {
     size: (u16, u16),
     cursor: (u16, u16),
@@ -39,18 +39,76 @@ pub struct Preview {
     rows: Vec<Vec<Cell>>,
 }
 
+/// screen_write_preview's first column or row shown of `size`, for `n` of them round the
+/// cursor at `c`.
+fn preview_start(c: u16, n: u16, size: u16, hidden: bool) -> u16 {
+    if hidden || n >= size { 0 } else { c.saturating_sub(n / 3).min(size - n) }
+}
+
 impl Preview {
-    pub fn new(pane: &Pane, (wsx, wsy): (u16, u16)) -> Preview {
-        let scr = pane.screen();
-        let (pw, ph) = pane.size;
+    /// window_panes_set_preview: the pane's screen as it is now, for an area as big as
+    /// the window.
+    pub fn new(srv: &Server, pane: PaneId, client: Option<ClientId>, area: (u16, u16)) -> Option<Preview> {
+        let p = srv.panes.get(&pane)?;
+        if p.mode.is_some() {
+            return Preview::of_mode(srv, pane, client, area, true, false);
+        }
+        let scr = p.screen();
         let (cy, cx) = scr.cursor_position();
-        let hidden = scr.hide_cursor();
-        // screen_write_preview's start for an area as big as the window
-        let start = |c: u16, n: u16, size: u16| if hidden || n >= size { 0 } else { c.saturating_sub(n / 3).min(size - n) };
-        let (nx, ny) = (wsx.max(1).min(pw), wsy.max(1).min(ph));
-        let origin = (start(cx, nx, pw), start(cy, ny, ph));
-        let rows = (0..ny).map(|y| (0..nx).map(|x| scr.cell(origin.1 + y, origin.0 + x).map(crate::cells::cell_from_vt).unwrap_or_default()).collect()).collect();
+        Some(Preview::copy(p.size, (cx, cy), scr.hide_cursor(), area, true, |y, x| scr.cell(y, x).map(crate::cells::cell_from_vt).unwrap_or_default()))
+    }
+
+    fn copy((pw, ph): (u16, u16), (cx, cy): (u16, u16), hidden: bool, (w, h): (u16, u16), round_cursor: bool, cell: impl Fn(u16, u16) -> Cell) -> Preview {
+        let (nx, ny) = (w.max(1).min(pw), h.max(1).min(ph));
+        let origin = if round_cursor { (preview_start(cx, nx, pw, hidden), preview_start(cy, ny, ph, hidden)) } else { (0, 0) };
+        let rows = (0..ny).map(|y| (0..nx).map(|x| cell(origin.1 + y, origin.0 + x)).collect()).collect();
         Preview { size: (pw, ph), cursor: (cx, cy), hidden, origin, rows }
+    }
+
+    /// The screen of the mode `pane` is in. `scaled` is a drawing by screen_write_preview,
+    /// which leaves a selection out (window_panes_copy_screen keeps it otherwise).
+    /// `round_cursor` keeps the cells round the cursor, else those at the top left.
+    fn of_mode(srv: &Server, pane: PaneId, client: Option<ClientId>, area: (u16, u16), round_cursor: bool, scaled: bool) -> Option<Preview> {
+        let p = srv.panes.get(&pane)?;
+        let size @ (pw, ph) = p.size;
+        // the rows wanted, once the cursor is known (a huge pane's screen is not all drawn)
+        let ny = area.1.max(1).min(ph);
+        let wanted = |cy: u16, hidden: bool| {
+            let y = if round_cursor { preview_start(cy, ny, ph, hidden) } else { 0 };
+            y as usize..(y + ny) as usize
+        };
+        let draw = |rows: std::ops::Range<usize>| -> Option<(Vec<Line>, Option<(u16, u16)>)> {
+            match p.mode.as_ref()? {
+                PaneMode::Copy(cm) => {
+                    let mut style = srv.copy_render_style(pane, client);
+                    style.hide_selection = scaled;
+                    let (lines, cur) = cm.render_rows(&style, rows);
+                    Some((lines, Some((cur.1, cur.0))))
+                }
+                // another pane's panes mode, drawn without going into modes again
+                PaneMode::Panes(m) => Some((m.render(srv, pw, ph, rows, true), None)),
+                _ => srv.mode_rows(pane, client, size, rows),
+            }
+        };
+        let cursor = match p.mode.as_ref()? {
+            PaneMode::Clock => {
+                let (frame, marker) = srv.clock_screen(pane, client, size, Color::Default);
+                return Some(Preview::copy(size, (0, 0), true, area, false, |y, x| frame.get(x, y).filter(|c| c.style != marker).cloned().unwrap_or_default()));
+            }
+            PaneMode::Panes(_) => None,
+            _ => draw(0..0)?.1,
+        };
+        let (cx, cy) = cursor.unwrap_or((0, 0));
+        let lines = draw(wanted(cy, cursor.is_none()))?.0;
+        Some(Preview::copy(size, (cx, cy), cursor.is_none(), area, round_cursor, |y, x| {
+            let Some(line) = lines.get(y as usize) else { return Cell::default() };
+            let mut cell = line.cells.get(x as usize).cloned().unwrap_or_default();
+            // an empty cell is a blank, unless a wide character covers it
+            if cell.text.is_empty() && (x == 0 || line.cells.get(x as usize - 1).is_none_or(|c| crate::width::str_width(&c.text) < 2)) {
+                cell.text = " ".into();
+            }
+            cell
+        }))
     }
 
     fn cell(&self, y: u16, x: u16) -> Cell {
@@ -259,6 +317,11 @@ impl Panes {
     /// The mode's screen with only `rows` drawn: the other rows are empty and take no
     /// writes (a huge floating pane shows a few of its rows).
     pub fn render_rows(&self, srv: &Server, w: u16, h: u16, rows: std::ops::Range<usize>) -> Vec<Line> {
+        self.render(srv, w, h, rows, false)
+    }
+
+    /// `nested`: this screen is drawn inside another pane's panes mode.
+    fn render(&self, srv: &Server, w: u16, h: u16, rows: std::ops::Range<usize>, nested: bool) -> Vec<Line> {
         let (wu, hu) = (w as usize, h as usize);
         let mut grid: Vec<Vec<Cell>> = (0..hu).map(|y| if rows.contains(&y) { vec![Cell { text: " ".into(), style: Style::default() }; wu] } else { Vec::new() }).collect();
         let shown = rows.start.min(hu)..rows.end.min(hu);
@@ -273,8 +336,12 @@ impl Panes {
         let draw_pane = |grid: &mut Vec<Vec<Cell>>, (p, x, y, sx, sy): Area| {
             let Some(pane) = srv.panes.get(&p) else { return };
             // the mode's own pane is drawn from its screen before the zoom, when that is big
-            // enough (window_panes_draw_pane)
-            let preview = self.preview.as_ref().filter(|v| p == self.owner && sx <= v.size.0 && sy <= v.size.1);
+            // enough, else from its terminal; another pane from what it shows, its mode's
+            // screen if it is in one (window_panes_draw_pane)
+            let shown = (p != self.owner && !(nested && matches!(pane.mode, Some(PaneMode::Panes(_)))))
+                .then(|| Preview::of_mode(srv, p, self.client, (sx, sy), scaled, scaled))
+                .flatten();
+            let preview = shown.as_ref().or_else(|| self.preview.as_ref().filter(|v| p == self.owner && sx <= v.size.0 && sy <= v.size.1));
             let scr = pane.screen();
             let ((cx, cy), hidden, (pw, ph)) = match preview {
                 Some(v) => (v.cursor, v.hidden, v.size),
@@ -532,6 +599,8 @@ impl Panes {
 #[cfg(test)]
 mod tests {
     use crate::server::pan::tests::{clients, kill, run};
+    use crate::cells::Color;
+    use crate::server::*;
 
     #[test]
     fn the_mode_pane_is_drawn_from_its_screen_before_the_zoom() {
@@ -551,6 +620,161 @@ mod tests {
         let row = |y: u16| -> String { f.row(y).iter().map(|c| c.text.as_str()).collect() };
         assert!(row(1).starts_with("row55 abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"), "{}", row(1));
         assert!(row(2).starts_with("IJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuv"), "{}", row(2));
+        kill(&mut srv);
+    }
+
+    const COPY: &str = "#{pane_mode}:#{scroll_position}:#{copy_cursor_x}:#{copy_cursor_y}:#{selection_present}:#{selection_start_x}:#{selection_start_y}:#{selection_end_x}:#{selection_end_y}";
+
+    /// Two panes side by side, the left one in copy mode, scrolled with a selection.
+    fn split_in_copy_mode() -> (Server, PaneId, PaneId) {
+        split_then_copy_mode(false)
+    }
+
+    /// With `zoom` the window is zoomed on the left pane before it enters copy mode.
+    fn split_then_copy_mode(zoom: bool) -> (Server, PaneId, PaneId) {
+        let (mut srv, _) = clients((100, 21), None);
+        run(&mut srv, 1, &["new-session", "-d", "-s", "s", "-x", "100", "-y", "20"]).unwrap();
+        let sid = *srv.sessions.keys().next().unwrap();
+        srv.attach_client(1, sid);
+        let left = srv.client_active_pane(1).unwrap();
+        run(&mut srv, 1, &["split-window", "-h", "-d"]).unwrap();
+        let wid = srv.client_window(1).unwrap();
+        let right = srv.windows[&wid].panes()[1];
+        for (pane, name) in [(left, "left"), (right, "right")] {
+            let g = srv.panes[&pane].generation;
+            let text: String = (1..=80).map(|i| format!("{name}{i:02} abcdefghij\r\n")).collect();
+            srv.pane_data(pane, g, text.as_bytes());
+        }
+        let target = format!("%{left}");
+        if zoom {
+            run(&mut srv, 1, &["resize-pane", "-Z", "-t", &target]).unwrap();
+        }
+        run(&mut srv, 1, &["copy-mode", "-t", &target]).unwrap();
+        for command in ["page-up", "begin-selection", "cursor-up"] {
+            run(&mut srv, 1, &["send-keys", "-t", &target, "-X", command]).unwrap();
+        }
+        (srv, left, right)
+    }
+
+    fn state(srv: &Server, pane: PaneId) -> String {
+        srv.expand_for_pane(pane, COPY)
+    }
+
+    /// The first row drawn, and whether the left pane's first columns (clear of the pane
+    /// number) show a selection.
+    fn drawn(srv: &Server) -> (String, bool) {
+        let f = srv.compose(1).unwrap().frame;
+        let selected = (0..20).any(|y| f.row(y)[..10].iter().any(|c| c.style.bg != Color::Default));
+        (f.row(0).iter().map(|c| c.text.as_str()).collect(), selected)
+    }
+
+    #[test]
+    fn copy_mode_is_shown_and_keeps_its_position_and_selection_under_panes_mode() {
+        // zoomed by the mode, -Z, and in a window zoomed already; left by q, a chosen
+        // pane and the time running out, in the copy mode pane and the other one
+        for (flags, zoom) in [("-d0", false), ("-Zd0", false), ("-d0", true)] {
+            for (other, leave) in [(false, "q"), (false, "0"), (false, "time"), (true, "q")] {
+                // (selecting the other pane would unzoom, and so does choosing a pane,
+                // after which copy mode takes the smaller size)
+                if zoom && (other || leave == "0") {
+                    continue;
+                }
+                let case = format!("{flags} zoomed={zoom} other={other} {leave}");
+                let (mut srv, left, right) = split_then_copy_mode(zoom);
+                let before = state(&srv, left);
+                assert!(before.starts_with("copy-mode:") && before.contains(":1:"), "{before}");
+                let (top, selected) = drawn(&srv);
+                assert!(top.starts_with("left") && !top.starts_with("left62") && selected, "{top}");
+                let pane = if other { right } else { left };
+                let target = format!("%{pane}");
+                run(&mut srv, 1, &["select-pane", "-t", &target]).unwrap();
+                run(&mut srv, 1, &["display-panes", flags, "-t", &target]).unwrap();
+                // (with -Z the screen is in the pane, and scaled: the next test)
+                if flags == "-d0" {
+                    let (first, selected) = drawn(&srv);
+                    assert!(first.starts_with(&top[..17]), "{case}: {first}");
+                    assert!(selected, "{case}");
+                }
+                if leave == "time" {
+                    srv.exit_mode(pane);
+                } else {
+                    run(&mut srv, 1, &["send-keys", "-t", &target, leave]).unwrap();
+                }
+                assert_eq!(state(&srv, left), before, "{case}");
+                kill(&mut srv);
+            }
+        }
+    }
+
+    #[test]
+    fn a_scaled_drawing_of_another_pane_in_copy_mode_leaves_the_selection_out() {
+        let (mut srv, left, right) = split_in_copy_mode();
+        // -Z: the mode's screen is the right pane's 49 columns, the window 100
+        let target = format!("%{right}");
+        run(&mut srv, 1, &["select-pane", "-t", &target]).unwrap();
+        run(&mut srv, 1, &["display-panes", "-Zd0", "-t", &target]).unwrap();
+        let f = srv.compose(1).unwrap().frame;
+        // the left pane's part of it: its copy mode round the cursor, not its terminal
+        let rows: Vec<String> = (0..20).map(|y| f.row(y)[51..61].iter().map(|c| c.text.as_str()).collect()).collect();
+        assert!(rows.iter().any(|r| r.contains("cdefghij")), "{rows:?}");
+        let shown = |srv: &Server| {
+            let Some(PaneMode::Panes(m)) = &srv.panes[&right].mode else { panic!("no panes mode") };
+            m.render_rows(srv, 49, 20, 0..20)
+        };
+        let selected = |lines: &[crate::cells::Line]| lines.iter().any(|l| l.cells[..5].iter().any(|c| c.style.bg != Color::Default));
+        assert!(!selected(&shown(&srv)));
+        srv.exit_mode(right);
+        // the mode's own pane is drawn from the copy taken at its full size, which has it
+        let target = format!("%{left}");
+        run(&mut srv, 1, &["select-pane", "-t", &target]).unwrap();
+        run(&mut srv, 1, &["display-panes", "-Zd0", "-t", &target]).unwrap();
+        let Some(PaneMode::Panes(m)) = &srv.panes[&left].mode else { panic!("no panes mode") };
+        assert!(selected(&m.render_rows(&srv, 49, 20, 0..20)));
+        kill(&mut srv);
+    }
+
+    #[test]
+    fn panes_modes_that_show_each_other_end() {
+        let (mut srv, left, right) = split_in_copy_mode();
+        for pane in [left, right] {
+            run(&mut srv, 1, &["display-panes", "-Zd0", "-t", &format!("%{pane}")]).unwrap();
+        }
+        srv.compose(1).unwrap();
+        kill(&mut srv);
+    }
+
+    #[test]
+    fn a_tree_or_switch_mode_zoomed_over_copy_mode_leaves_it_alone() {
+        let (mut srv, left, _) = split_in_copy_mode();
+        let before = state(&srv, left);
+        let target = format!("%{left}");
+        for command in [["choose-tree", "-Z"], ["switch-mode", "-Z"]] {
+            run(&mut srv, 1, &[command[0], command[1], "-t", &target]).unwrap();
+            assert_eq!(srv.panes[&left].size.0, 100);
+            srv.exit_mode(left);
+            assert_eq!(state(&srv, left), before, "{command:?}");
+        }
+        kill(&mut srv);
+    }
+
+    #[test]
+    fn a_mode_under_another_takes_the_size_when_it_is_on_top_again() {
+        let (mut srv, left, _) = split_in_copy_mode();
+        let before = state(&srv, left);
+        let width = srv.panes[&left].size.0.to_string();
+        let target = format!("%{left}");
+        // resized and back while copy mode is under: it never hears of it
+        run(&mut srv, 1, &["display-panes", "-Zd0", "-t", &target]).unwrap();
+        for x in ["30", &width] {
+            run(&mut srv, 1, &["resize-pane", "-t", &target, "-x", x]).unwrap();
+        }
+        srv.exit_mode(left);
+        assert_eq!(state(&srv, left), before);
+        run(&mut srv, 1, &["display-panes", "-Zd0", "-t", &target]).unwrap();
+        run(&mut srv, 1, &["resize-pane", "-t", &target, "-x", "30"]).unwrap();
+        srv.exit_mode(left);
+        let Some(PaneMode::Copy(cm)) = &srv.panes[&left].mode else { panic!("no copy mode") };
+        assert_eq!(cm.render_with(&srv.copy_render_style(left, None)).0[0].cells.len(), 30);
         kill(&mut srv);
     }
 }

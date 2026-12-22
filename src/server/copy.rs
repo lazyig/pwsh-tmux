@@ -420,6 +420,7 @@ impl Server {
         RenderStyle {
             selection: style("copy-mode-selection-style"),
             selection_noattr: noattr,
+            hide_selection: false,
             matched: style("copy-mode-match-style"),
             current_match: style("copy-mode-current-match-style"),
             mark: style("copy-mode-mark-style"),

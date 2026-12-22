@@ -1891,6 +1891,9 @@ impl Server {
                     self.unzoom_window(wid);
                 }
             }
+            if let Some(p) = self.panes.get_mut(&pane) {
+                p.resize_mode();
+            }
             // window_fire_pane_mode_changed
             self.fire_pane_mode(pane, false, Some(mode.name()), next);
             // copy-mode -k and the other modes' -k: the pane goes with the mode
@@ -4043,13 +4046,11 @@ impl Server {
                     client: self.ctx_mode_client(ctx),
                     preview: None,
                 };
+                // window_panes_set_preview: a copy of what the pane shows (a mode's screen
+                // if it is in one), taken before the zoom
+                let w = &self.windows[&tt.wid.unwrap()];
+                m.preview = super::modes::PanesPreview::new(self, pane, m.client, (w.sx, w.sy));
                 if !o.has('Z') {
-                    // window_panes_init: a copy of the pane's screen before an unzoomed
-                    // window is zoomed for the mode
-                    let wid = tt.wid.unwrap();
-                    if !self.windows[&wid].zoomed {
-                        m.preview = self.panes.get(&pane).map(|p| super::modes::PanesPreview::new(p, (self.windows[&wid].sx, self.windows[&wid].sy)));
-                    }
                     m.zoomed = Some(self.zoom_for_mode(pane));
                 }
                 self.set_pane_mode(pane, PaneMode::Panes(Box::new(m)));
@@ -6125,7 +6126,13 @@ impl Server {
         if w.panes().len() > 1 {
             w.active = pane;
             w.zoomed = true;
+            // tmux zooms from the new mode's init, with that mode on top already: a mode
+            // the pane is in is not resized
+            let below = self.panes.get_mut(&pane).and_then(|p| p.mode.take());
             self.apply_layout(wid);
+            if let Some(p) = self.panes.get_mut(&pane) {
+                p.mode = below;
+            }
         }
         false
     }

@@ -88,6 +88,55 @@ fn display_panes_is_a_mode() {
     wait_for("-k kills", || ctx.ok(&["list-panes", "-t", "p"]).lines().count() == 2);
 }
 
+/// regress/display-panes.sh (3.8a): panes mode over copy mode shows what copy mode shows
+/// and returns to it with the position and selection as they were.
+#[test]
+fn display_panes_keeps_copy_mode() {
+    let ctx = Ctx::new("panes-copy");
+    let t = start(&ctx, "p");
+    ctx.ok(&["split-window", "-h", "-t", "p"]);
+    ctx.ok(&["respawn-pane", "-k", "-t", "p.0", "seq 1 200; printf 'COPY-READY\\n'; exec cat"]);
+    t.wait_screen("history", |s| s.contains("COPY-READY"));
+    ctx.ok(&["copy-mode", "-t", "p.0"]);
+    for command in ["page-up", "begin-selection", "cursor-up"] {
+        ctx.ok(&["send-keys", "-t", "p.0", "-X", command]);
+    }
+    let format = "#{scroll_position}:#{copy_cursor_x}:#{copy_cursor_y}:#{selection_present}:#{selection_start_x}:#{selection_start_y}:#{selection_end_x}:#{selection_end_y}";
+    let state = ctx.fmt("p.0", format);
+    assert_eq!(ctx.fmt("p.0", "#{selection_present}"), "1", "{state}");
+    // the second line of the view, which the live screen does not show
+    let line = ctx.ok(&["capture-pane", "-p", "-M", "-t", "p.0"]).lines().nth(1).unwrap().to_string();
+    let line = line.split_whitespace().next().unwrap().to_string();
+    let shows = |s: &str| s.lines().any(|l| l.split_whitespace().next() == Some(line.as_str()));
+    t.wait_screen("scrolled", shows);
+    let back = |ctx: &Ctx| {
+        wait_for("copy mode again", || ctx.fmt("p.0", "#{pane_mode}") == "copy-mode");
+        assert_eq!(ctx.fmt("p.0", format), state);
+    };
+
+    ctx.ok(&["select-pane", "-t", "p.0"]);
+    ctx.ok(&["display-panes", "-d", "0", "-t", "p.0", "set -g @picked '%%'"]);
+    t.wait_screen("preview", |s| shows(s) && !s.contains("COPY-READY") && ctx.fmt("p.0", "#{pane_mode}") == "panes-mode");
+    t.send(b"1");
+    back(&ctx);
+    wait_for("picked", || ctx.ok(&["show", "-gv", "@picked"]).trim().starts_with('%'));
+    // and after the time runs out
+    ctx.ok(&["display-panes", "-N", "-d", "200", "-t", "p.0"]);
+    back(&ctx);
+    // cancelled, and drawing the copy mode of another pane
+    for target in ["p.0", "p.1"] {
+        ctx.ok(&["select-pane", "-t", target]);
+        ctx.ok(&["display-panes", "-d", "0", "-t", target]);
+        assert_eq!(ctx.fmt(target, "#{pane_mode}"), "panes-mode");
+        t.wait_screen("preview", shows);
+        t.send(b"q");
+        wait_for("closed", || ctx.fmt(target, "#{pane_mode}") != "panes-mode");
+        back(&ctx);
+    }
+    ctx.ok(&["send-keys", "-t", "p.0", "-X", "cancel"]);
+    assert_eq!(ctx.fmt("p.0", "#{pane_in_mode}"), "0");
+}
+
 #[test]
 fn tree_mode_help_filter_hide_and_kill() {
     let ctx = Ctx::new("tree-38");

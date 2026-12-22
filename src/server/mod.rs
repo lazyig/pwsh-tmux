@@ -743,10 +743,16 @@ impl Pane {
         self.size = (cols, rows);
         let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
         self.parser.set_size(nz(rows), nz(cols));
-        for m in self.mode.iter_mut().chain(self.mode_stack.iter_mut()) {
-            if let PaneMode::Copy(cm) = m {
-                cm.resize(cols, rows);
-            }
+        self.resize_mode();
+    }
+
+    /// window_pane_resize and window_pane_reset_mode: only the top mode takes the pane's
+    /// size. The ones under it keep theirs until they are on top again, so a mode zoomed
+    /// over copy mode leaves its position and selection alone.
+    pub fn resize_mode(&mut self) {
+        let (cols, rows) = self.size;
+        if let Some(PaneMode::Copy(cm)) = &mut self.mode {
+            cm.resize(cols, rows);
         }
     }
 
