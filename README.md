@@ -57,6 +57,14 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.5.10 changes the window tabs of the `tmux-ext-*` builds' catppuccin theme, on
+every platform: a tab shows the name a window was given (`rename-window`, `new-window
+-n`), else the title the program running in it set (such as what Claude Code is doing,
+`#{pane_program_title}`), else the window's automatic name. A shell at its prompt, a
+title left by a program that ended, and on Windows the console's own title (the path of
+powershell.exe) are not shown. catppuccin's own `#T` can be set back in the
+configuration (see EXTENSIONS.md). The default build behaves as before.
+
 Version 0.5.9 adds to the `tmux-ext-*` builds: `ai-next` (prefix `a`) goes to an AI agent
 that waits for you, or else to one that is idle; the catppuccin status line shows how many
 agents work, wait and are idle (`#{ai_agents}`, `#{ai_working}`, `#{ai_waiting}`,
