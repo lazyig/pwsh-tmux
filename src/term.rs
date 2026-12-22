@@ -97,9 +97,11 @@ impl Drop for RawMode {
 
 /// Set while the terminal was last asked for focus reports (Enfcs): a console makes focus
 /// records on every focus change, but tmux's terminal is silent after Dsfcs.
+#[cfg(any(windows, test))]
 pub static FOCUS_REPORTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Notes the last focus reporting mode set in output written to the terminal.
+#[cfg(any(windows, test))]
 pub fn note_focus_mode(out: &[u8]) {
     let last = |pat: &[u8]| out.windows(pat.len()).rposition(|w| w == pat);
     let (on, off) = (last(b"\x1b[?1004h"), last(b"\x1b[?1004l"));

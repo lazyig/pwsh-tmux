@@ -872,6 +872,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 }
             }
             Ok((S_OUTPUT, p)) => {
+                #[cfg(any(windows, test))]
                 term::note_focus_mode(&p);
                 let _ = match &mut control_text {
                     Some(t) => out.write_all(&t.bytes(&p)),
