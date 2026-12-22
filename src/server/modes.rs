@@ -270,34 +270,6 @@ impl Menu {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code)]
-    pub fn new(title: String, items: Vec<MenuItem>, x: Option<&str>, y: Option<&str>, cw: u16, ch: u16, mouse: Option<(u16, u16)>, pane: Option<PaneId>) -> Menu {
-        let inner = items
-            .iter()
-            .map(|i| styled_width(&i.name) + if i.key.is_empty() { 0 } else { crate::format::width(&i.key) + 3 })
-            .chain(std::iter::once(crate::format::spans(&title, Style::default()).iter().map(|s| crate::format::width(&s.text)).sum()))
-            .max()
-            .unwrap_or(10) as u16;
-        let w = (inner + 4).min(cw);
-        let h = (items.len() as u16 + 2).min(ch);
-        let pos = |v: Option<&str>, total: u16, size: u16, mouse: Option<u16>| -> u16 {
-            let p = match v {
-                Some("C") => ((total.saturating_sub(1)) / 2).saturating_sub(size / 2),
-                Some("R") => total.saturating_sub(size),
-                Some("M") => mouse.unwrap_or(0),
-                Some("P") | Some("W") | None => mouse.map(|m| m.saturating_sub(1)).unwrap_or(total.saturating_sub(size) / 2),
-                Some("S") => total.saturating_sub(size + 1),
-                Some(n) => n.parse().unwrap_or(0),
-            };
-            p.min(total.saturating_sub(size))
-        };
-        let mx = pos(x, cw, w, mouse.map(|m| m.0));
-        let my = if y == Some("C") { ((ch.saturating_sub(1)) / 2).saturating_sub(h.div_ceil(2)) } else { pos(y, ch, h, mouse.map(|m| m.1)) };
-        let sel = items.iter().position(|i| !i.cmd.is_empty());
-        Menu { title, items, sel, x: mx, y: my, w, h, pane, nomouse: true, stayopen: false, look: OverlayLook::default(), opener: None }
-    }
-
     fn step(&mut self, dir: isize) {
         let n = self.items.len() as isize;
         if n == 0 {
