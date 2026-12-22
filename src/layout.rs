@@ -620,8 +620,8 @@ fn even_sizes(size: u16, n: usize) -> Vec<u16> {
 /// Chain nodes with the given cell sizes along one axis into a right-leaning
 /// binary tree whose ratios reproduce those sizes exactly.
 fn chain(mut items: Vec<(Node, u16)>, horizontal: bool) -> Node {
-    if items.len() == 1 {
-        return items.pop().unwrap().0;
+    if items.len() <= 1 {
+        return items.pop().map_or(Node::Leaf(0), |(node, _)| node);
     }
     let (first, sa) = items.remove(0);
     // floating items take no space
@@ -955,16 +955,22 @@ impl Cell {
         let CellKind::Container(h, ch) = &mut self.kind else { return None };
         let h = *h;
         let last = ch.last_mut()?;
+        let mut slot = None;
         if matches!(last.kind, CellKind::Container(..)) {
-            return last.remove_bottom_right();
+            slot = last.remove_bottom_right();
+            if !matches!(&last.kind, CellKind::Container(_, c) if c.is_empty()) {
+                return slot;
+            }
         }
+        // a leaf, or a node that lost its only cell, whose space goes as
+        // layout_remove_tile gives it (only version 1 has such nodes: all tiled)
         let gone = ch.pop()?;
-        let slot = match gone.kind {
-            CellKind::Leaf(s) => s,
-            CellKind::Float(s) => Some(s),
-            _ => None,
-        };
-        if gone.has_tiled() {
+        match gone.kind {
+            CellKind::Leaf(s) => slot = s,
+            CellKind::Float(s) => slot = Some(s),
+            CellKind::Container(..) => {}
+        }
+        if !matches!(gone.kind, CellKind::Float(_)) {
             if let Some(prev) = ch.iter_mut().rev().find(|c| c.has_tiled()) {
                 let add = if h { gone.w } else { gone.h } + 1;
                 prev.grow(h, add);
@@ -2279,6 +2285,19 @@ mod tests {
                     assert_eq!(q.to_layout_string(a), s);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn trimming_a_one_cell_node_removes_it() {
+        // layout_destroy_cell of the only cell of a node: layout_remove_tile gives the
+        // node's space to the cell before it
+        for body in [
+            "10x10,0,0{10x10,0,0,1,10x10,0,0[10x10,0,0,2]}",
+            "10x10,0,0{10x10,0,0,1,10x10,0,0[10x10,0,0{10x10,0,0,2}]}",
+        ] {
+            let applied = apply_layout_string(&format!("{},{body}", tmux_csum(body)), &[7], &[]).unwrap();
+            assert_eq!(rects(&applied.node, area(21, 10)), vec![(7, Rect { x: 0, y: 0, w: 21, h: 10 })], "{body}");
         }
     }
 
