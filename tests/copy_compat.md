@@ -105,8 +105,8 @@ The differences recorded here earlier are resolved since the integration:
   restart positions (searchx/searchy) follow window_copy_command; send -X parses
   flags (`--`), expands buffer prefixes and pipe commands, fails outside a mode.
 - copy-mode -s clones like window_copy_clone_screen (trim, height, reflow) and
-  resizes reflow with grid_reflow's split/join rules, including its counting of a
-  wide character's padding cell as a column.
+  resizes reflow with grid_reflow's split/join rules as of tmux 3.8a: the padding
+  cells of wide characters and tabs are width 0.
 
 These metadata and scrollbar limitations remain outside the round 2 search scope.
 The package should not be described as full window-copy.c parity. A no-current-client scroll-to-mouse probe crashed the live reference;

@@ -6679,7 +6679,8 @@ fn capture_grid(screen: &vt100::Screen, limit: usize) -> String {
             let (data, width, padding) = match c {
                 // a tab is one cell of its width, its other cells padding
                 _ if tab > 0 => { tab_end = xx + tab; (" ".repeat(tab), tab, false) }
-                _ if xx < tab_end => ("!".to_string(), 1, true),
+                // padding has no data and no width (grid_get_cell1)
+                _ if xx < tab_end => (String::new(), 0, true),
                 Some(c) if c.is_wide_continuation() => (String::new(), 0, true),
                 Some(c) if c.has_contents() => (c.contents().to_string(), if c.is_wide() { 2 } else { 1 }, false),
                 _ => (" ".to_string(), 1, false),

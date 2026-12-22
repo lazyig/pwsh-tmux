@@ -134,7 +134,7 @@ fn tab_cells_are_captured_and_copied_as_tabs() {
     assert_eq!(cap(&ctx, &["-F"])[..4], ["X a\tb\tc", "X \tlead", "X trail\t", "- xxxxxxxxyxxxxxxxxxxx"]);
     // -R shows a tab as one cell of its width followed by padding
     let grid = ctx.ok(&["capture-pane", "-p", "-R", "-t", "m"]);
-    assert!(grid.contains("\t\tC 0,1 data=(7,7,       ) flags=TAB[80] ") && grid.contains("\t\tC 0,2 data=(1,1,!) flags=PADDING[4] "), "{grid}");
+    assert!(grid.contains("\t\tC 0,1 data=(7,7,       ) flags=TAB[80] ") && grid.contains("\t\tC 0,2 data=(0,0,) flags=PADDING[4] "), "{grid}");
     assert!(grid.contains("\tL 0 (0) flags=EXTENDED[2] "), "{grid}");
     // the tab keeps the style of the cells it is written over
     // (capture -e writes only what changes, as grid_string_cells_code)
@@ -231,21 +231,23 @@ fn client_hyperlinks_are_feature_gated_and_survive_copy_mode() {
 }
 
 #[test]
-fn tabs_rewrap_with_their_padding_and_stay_tabs() {
-    // grid_reflow: a tab is a cell of its width and each padding cell counts a column,
-    // so what follows a tab moves on early; widened again the tab is still a tab
+fn tabs_rewrap_at_their_width_and_stay_tabs() {
+    // grid_reflow (3.8a): a tab is a cell of its width and its padding cells are width 0,
+    // so a line moves on only when its display width does not fit
     let ctx = Ctx::new("grid-tabflow");
     ctx.ok(&["new", "-d", "-s", "m", "-x", "20", "-y", "6", "printf 'abcde\\tf\\r\\nab\\tcd\\r\\n\\tx\\033[31m\\tq\\033[m\\r\\nzz\\t\\r\\n\\tA\\r\\033[3C\\tB'; sleep 100"]);
     wait_for("tab output", || ctx.capture("m").contains("B"));
     ctx.ok(&["resize-window", "-t", "m", "-x", "9"]);
-    let narrow = ["WX abcde\t", "- f", "WX ab\t", "- cd", "WX \t", "W x", "WX \t", "- q", "WX zz\t", "- "];
+    let narrow = ["X abcde\tf", "WX ab\tc", "- d", "WX \tx", "X \tq", "X zz\t", "X \tB"];
     wait_for("rewrap 9", || cap(&ctx, &["-F", "-S", "-"]).starts_with(&narrow.map(String::from)));
+    // a tab wider than the pane: the next row starts with its padding, which takes no
+    // columns; what follows it there is past the edge in tmux, at column 0 here
     ctx.ok(&["resize-window", "-t", "m", "-x", "5"]);
-    wait_for("rewrap 5", || cap(&ctx, &["-F", "-S", "-"]).len() > 16);
-    assert_eq!(cap(&ctx, &["-F", "-S", "-"])[..8], ["WX abcde", "WX \t", "- f", "WX ab", "W ", "WX \t", "W ", "- cd"]);
+    wait_for("rewrap 5", || cap(&ctx, &["-F", "-S", "-"])[0] == "WX abcde");
+    assert_eq!(cap(&ctx, &["-F", "-S", "-"])[..16], ["WX abcde", "X \tf", "WX ab", "W ", "WX \t", "- cd", "WX \t", "W x", "WX \t", "- q", "WX zz", "W ", "WX \t", "- ", "WX \t", "- B"]);
     ctx.ok(&["resize-window", "-t", "m", "-x", "20"]);
     // an HT over a tab's cells only moves the cursor (B replaces A after the tab)
-    wait_for("unwrap", || cap(&ctx, &["-F", "-S", "-"])[..6] == ["X abcde\tf", "X ab\tcd", "WX \tx", "X \tq", "X zz\t", "X \tB"]);
+    wait_for("unwrap", || cap(&ctx, &["-F", "-S", "-"])[..5] == ["X abcde\tf", "X ab\tcd", "X \tx\tq", "X zz\t", "X \tB"]);
     ctx.ok(&["resize-window", "-t", "m", "-x", "30"]);
     wait_for("unwrap 30", || cap(&ctx, &["-S", "-"])[..4] == ["abcde\tf", "ab\tcd", "\tx\tq", "zz\t"]);
 }

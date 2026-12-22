@@ -251,9 +251,8 @@ mod metadata_tests {
         let mut p = parser(4, 30);
         p.process(b"\x1b[3gab\x1b[1Dcd\x1b[1;20H\x1bH\x1b[1;4H\tX\x1b[2D\x1b[@Y");
         assert_eq!(tabs(&p, 0), [(3, 15)]);
-        // reflow (grid_reflow): a tab is one cell of its width and each of its padding
-        // cells counts a column, so what follows moves on early; the tab stays a tab, a
-        // split whose first cell is wider than the row leaves an empty row (tmux 3.8)
+        // reflow (grid_reflow): a tab is one cell of its width and its padding cells are
+        // width 0 (tmux 3.8a), so a line exactly its display width stays whole
         let mut p = parser(3, 20);
         p.process(b"abcde\tf\r\nab\tcd");
         assert_eq!(tabs(&p, 0), [(5, 3)]);
@@ -262,17 +261,46 @@ mod metadata_tests {
             let s = p.screen();
             (0..s.history_rows_len()).map(|y| { let r = s.history_row(y).unwrap(); let mut t = alloc::string::String::new(); r.write_plain(&mut t, w); (t.trim_end().into(), r.wrapped()) }).collect()
         };
-        p.set_size(NonZeroU16::new(3).unwrap(), NonZeroU16::new(9).unwrap());
-        assert_eq!(rows(&p, 9)[..4], [("abcde".into(), true), ("f".into(), false), ("ab".into(), true), ("cd".into(), false)]);
-        assert_eq!(tabs(&p, 0), [(5, 3)]);
-        assert_eq!(tabs(&p, 2), [(2, 6)]);
-        p.set_size(NonZeroU16::new(3).unwrap(), NonZeroU16::new(5).unwrap());
+        let width = |p: &mut Parser, w: u16| p.set_size(NonZeroU16::new(3).unwrap(), NonZeroU16::new(w).unwrap());
+        // "abcde" 5 + tab 3 + "f" 1 is 9; "ab" 2 + tab 6 + "cd" 2 is 10
+        width(&mut p, 9);
+        assert_eq!(rows(&p, 9)[..3], [("abcde   f".into(), false), ("ab      c".into(), true), ("d".into(), false)]);
+        assert_eq!((tabs(&p, 0), tabs(&p, 1)), (alloc::vec![(5, 3)], alloc::vec![(2, 6)]));
+        // at 5 the second tab (6) is wider than the row: grid_reflow_split moves it to a
+        // new line, leaving that one empty (0 + 6 > 5), and its padding to the one after
+        // (6 + 0 > 5), where "cd" follows at width 0. tmux keeps "cd" after the five
+        // padding cells, off the screen; with no padding cells here it is at column 0
+        width(&mut p, 5);
         let r = rows(&p, 5);
-        assert_eq!(r.iter().map(|(t, w)| (t.as_str(), *w)).take(8).collect::<alloc::vec::Vec<_>>(), [("abcde", true), ("", true), ("f", false), ("ab", true), ("", true), ("", true), ("", true), ("cd", false)]);
-        assert_eq!((tabs(&p, 1), tabs(&p, 5)), (alloc::vec![(0, 3)], alloc::vec![(0, 6)]));
-        p.set_size(NonZeroU16::new(3).unwrap(), NonZeroU16::new(20).unwrap());
+        assert_eq!(r.iter().map(|(t, w)| (t.as_str(), *w)).take(6).collect::<alloc::vec::Vec<_>>(), [("abcde", true), ("   f", false), ("ab", true), ("", true), ("", true), ("cd", false)]);
+        assert_eq!((tabs(&p, 1), tabs(&p, 4)), (alloc::vec![(0, 3)], alloc::vec![(0, 6)]));
+        width(&mut p, 20);
         assert_eq!(rows(&p, 20)[..2], [("abcde   f".into(), false), ("ab      cd".into(), false)]);
         assert_eq!((tabs(&p, 0), tabs(&p, 1)), (alloc::vec![(5, 3)], alloc::vec![(2, 6)]));
+        // a tab wider than the row that starts its line stays on it (`at` is its first
+        // padding cell), the padding on the next; one after another tab's padding goes
+        // to a row of its own; a line ending in one has a row of padding alone
+        let mut p = parser(8, 20);
+        p.process(b"\tx\r\n\t\ty\r\nzz\t\r\nq");
+        p.set_size(NonZeroU16::new(8).unwrap(), NonZeroU16::new(5).unwrap());
+        let r = rows(&p, 5);
+        assert_eq!(r.iter().map(|(t, w)| (t.as_str(), *w)).take(11).collect::<alloc::vec::Vec<_>>(),
+            [("", true), ("x", false), ("", true), ("", true), ("", true), ("y", false), ("zz", true), ("", true), ("", true), ("", false), ("q", false)]);
+        p.set_size(NonZeroU16::new(8).unwrap(), NonZeroU16::new(20).unwrap());
+        assert_eq!(rows(&p, 20)[..4], [("        x".into(), false), ("                y".into(), false), ("zz".into(), false), ("q".into(), false)]);
+        // wide characters exactly filling the row, and one column short of it
+        let mut p = parser(3, 20);
+        p.process("\u{4e2d}\u{4e2d}\u{4e2d}\u{4e2d}".as_bytes());
+        width(&mut p, 8);
+        assert_eq!(rows(&p, 8)[0], ("\u{4e2d}\u{4e2d}\u{4e2d}\u{4e2d}".into(), false));
+        width(&mut p, 7);
+        assert_eq!(rows(&p, 7)[..2], [("\u{4e2d}\u{4e2d}\u{4e2d}".into(), true), ("\u{4e2d}".into(), false)]);
+        // in one column the character (not kept) has its row and its padding, width 0,
+        // starts the next, where what follows goes
+        let mut p = parser(3, 20);
+        p.process("\u{4e2d}x".as_bytes());
+        width(&mut p, 1);
+        assert_eq!(rows(&p, 1)[..2], [("".into(), true), ("x".into(), false)]);
         // DECRC restores the saved link, SGR 0 keeps it
         let mut p = parser(3, 20);
         p.process(b"\x1b]8;;http://s\x07\x1b7\x1b]8;;\x07A\x1b8B\x1b[0mC\x1b]8;;\x07D");

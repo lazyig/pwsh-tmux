@@ -2529,9 +2529,11 @@ impl CopyMode {
         self.lines.wrapped(y)
     }
 
-    /// Length of the line's text (trailing blanks excluded).
+    /// Length of the line's text (trailing blanks excluded), at most the screen's width
+    /// (grid_line_length): a reflow leaves cells past it after the padding of a tab wider
+    /// than the screen.
     fn len(&self, y: usize) -> usize {
-        self.lines.text_len(y)
+        self.lines.text_len(y).min(self.width)
     }
 
     /// Number of cells copied from the line: the whole row when it soft-wraps.
@@ -3637,12 +3639,12 @@ impl CopyMode {
 }
 
 /// Cells a row uses (grid_line cellused): all of a wrapped row, up to the last written
-/// cell of another.
+/// cell or the end of the last tab of another.
 fn cells_used(l: &Line) -> usize {
     if l.wrapped {
         l.cells.len()
     } else {
-        l.cells.iter().rposition(|c| *c != Cell::default()).map_or(0, |i| i + 1)
+        l.cells.iter().rposition(|c| *c != Cell::default()).map_or(0, |i| i + 1).max(l.tabs_end())
     }
 }
 
@@ -3689,12 +3691,17 @@ fn unwrap_position(lines: &[Line], wx: Option<usize>, wy: usize) -> (usize, usiz
     }
 }
 
-/// A cell's width as grid_reflow reads it: a wide character's own width (gc->data.width,
-/// from tmux's table and codepoint-widths as the pane wrote it), 1 for anything else,
-/// including the padding cell after a wide character (it is stored as a compact cell,
-/// which grid_get_cell1 reads back as width 1).
-fn reflow_width(c: &Cell) -> usize {
-    if c.is_continuation() { 1 } else { crate::width::str_width(&c.text).max(1) }
+/// The width of cell `x` as grid_reflow reads it (grid_get_cell1): 0 for padding, a
+/// tab's own width, a wide character's (gc->data.width, from tmux's table and
+/// codepoint-widths as the pane wrote it), 1 for anything else.
+fn reflow_width(l: &Line, x: usize) -> usize {
+    if l.is_padding(x) {
+        return 0;
+    }
+    match l.tab_at(x) {
+        Some((_, width)) => width,
+        None => crate::width::str_width(&l.cells[x].text).max(1),
+    }
 }
 
 /// A row as grid_reflow works on it: its cells with their widths, whether it wraps and
@@ -3708,18 +3715,18 @@ fn reflow_grow(cellsize: u16, from: usize, to: usize, sx: usize) -> u16 {
     vt100::grown_cellsize(cellsize, n(from), n(to), n(sx))
 }
 
-/// grid_reflow, with grid_reflow_move, _split and _join as tmux 3.8 has them: rows too
+/// grid_reflow, with grid_reflow_move, _split and _join as tmux 3.8a has them: rows too
 /// wide are split, rows that wrap take what fits from the rows after them. Each row's
 /// gl->cellsize goes as tmux's does: a row moved across keeps its own, the first part
 /// of a split row has exactly its cells, the other parts and the cells joined onto a
 /// row are written a cell at a time, and the rest of a row a join took part of has
 /// exactly what is left.
 fn reflow(lines: &[Line], sx: usize) -> Vec<Line> {
-    // each cell with its width: a tab is a cell of its width and its padding cells one
-    // column each, as grid_reflow counts them
+    // each cell with its width: padding cells are 0, so a split puts those of a tab wider
+    // than the row on the next one, where they take cells but no columns
     let mut src: Vec<ReflowRow> = lines.iter().map(|l| {
         let cells = l.cells[..cells_used(l).min(l.cells.len())].iter().enumerate();
-        (cells.map(|(x, c)| (c.clone(), l.metadata.get(&(x as u16)).filter(|m| m.tab_width > 0).map_or_else(|| reflow_width(c), |m| usize::from(m.tab_width)))).collect(), l.wrapped, l.cellsize)
+        (cells.map(|(x, c)| (c.clone(), reflow_width(l, x))).collect(), l.wrapped, l.cellsize)
     }).collect();
     let mut dead = vec![false; src.len()];
     let mut target: Vec<ReflowRow> = Vec::with_capacity(src.len());
@@ -4891,20 +4898,33 @@ mod tests {
         // the prompt line is split: its mark and time stay on its first row
         let rows: Vec<(u8, u64, bool)> = cm.lines.iter().take(4).map(|l| (l.flags, l.time, l.wrapped)).collect();
         assert_eq!(rows, [(vt100::ROW_START_PROMPT, 1000, true), (0, 0, true), (0, 0, false), (vt100::ROW_START_OUTPUT | vt100::ROW_HYPERLINK | vt100::ROW_EXTENDED, 1000, true)]);
-        // the tab is a cell of its width and each padding cell counts a column
-        // (grid_reflow): the padding goes on to the next row, where it shows nothing, and
-        // takes the link's cells with it (capture-pane -M -F: "OHWX a^I", "HWX bz", "HX z")
-        assert_eq!(cm.lines[3].tab_at(4), Some((1, 7)));
-        assert_eq!((cm.lines[3].cells.len(), cm.lines[4].flags), (2, vt100::ROW_HYPERLINK | vt100::ROW_EXTENDED));
+        // the tab is a cell of its width and its padding cells are width 0 (grid_reflow):
+        // "a" and the tab fill the 8 columns, the padding with them
         let text = |l: &Line| (0..l.cells.len()).map(|x| l.cell_text(x)).collect::<String>();
-        assert_eq!((text(&cm.lines[4]), (0..6).all(|x| cm.lines[4].is_padding(x))), ("bz".into(), true));
-        assert_eq!((cm.lines[4].hyperlink_at(7).map(|l| l.uri.as_str()), cm.lines[5].hyperlink_at(0).map(|l| l.uri.as_str())), (Some("http://z"), Some("http://z")));
-        // drawn, the moved padding is blank so the text after it keeps its column
+        assert_eq!(cm.lines[3].tab_at(4), Some((1, 7)));
+        assert_eq!((cm.lines[3].cells.len(), text(&cm.lines[4]).trim_end(), cm.lines[4].flags), (8, "bzz", vt100::ROW_HYPERLINK | vt100::ROW_EXTENDED));
+        // at 4 columns the tab is wider than the row: "a", an empty row (0 + 7 > 4), the
+        // tab, then its six padding cells (7 + 0 > 4) and "bzz" after them, past the edge
+        let mut narrow = CopyMode::new(crate::cells::snapshot(p.screen()), 20, 4, (3, 3), true);
+        narrow.resize(4, 4);
+        cm.resize(4, 4);
+        for cm in [&narrow, &cm] {
+            let rows: Vec<(String, bool)> = cm.lines.iter().skip(5).take(4).map(|l| (text(l), l.wrapped)).collect();
+            assert_eq!(rows, [("a".into(), true), (String::new(), true), ("\t".into(), true), ("bzz".into(), false)]);
+            let moved = &cm.lines[8];
+            assert_eq!((moved.cells.len(), (0..6).all(|x| moved.is_padding(x)), moved.cell_text(6)), (9, true, "b"));
+        }
+        // drawn, the row is blank
         let (top, shown) = (cm.top, cm.show_position);
-        (cm.top, cm.show_position) = (4, false);
+        (cm.top, cm.show_position) = (8, false);
         let drawn: String = cm.render().0[0].cells.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(drawn, "      bz");
+        assert_eq!(drawn, "    ");
         (cm.top, cm.show_position) = (top, shown);
+        // the end of a line is no further than the screen (grid_line_length)
+        cm.set_cursor(8, 0);
+        cm.run("end-of-line", &[]);
+        assert!(cm.cx <= 4, "{}", cm.cx);
+        cm.resize(8, 4);
         cm.run("history-top", &[]);
         cm.run("next-prompt", &["-o".into()]);
         assert_eq!(cm.cursor_line(), "a\t");
@@ -5005,6 +5025,40 @@ mod tests {
     }
 
     #[test]
+    fn reflow_counts_display_columns_as_the_pane_does() {
+        // grid_reflow (3.8a): padding is width 0, so a line exactly as wide as the screen
+        // stays on one row; copy mode and the pane rewrap to the same rows
+        let nz = |n| std::num::NonZeroU16::new(n).unwrap();
+        let text = |l: &Line| (0..l.cells.len()).map(|x| l.cell_text(x)).collect::<String>().trim_end_matches(' ').to_string();
+        let both = |input: &str, width: u16| {
+            let mut p = vt100::Parser::new(nz(40), nz(40), 500);
+            p.process(input.as_bytes());
+            let mut cm = CopyMode::new(crate::cells::snapshot(p.screen()), 40, 40, (0, 0), true);
+            cm.resize(width, 40);
+            p.set_size(nz(40), nz(width));
+            let rows = |lines: Vec<Line>| {
+                let mut rows: Vec<(String, bool)> = lines.iter().map(|l| (text(l), l.wrapped)).collect();
+                rows.truncate(rows.iter().rposition(|r| !r.0.is_empty() || r.1).map_or(0, |i| i + 1));
+                rows
+            };
+            let copy = rows(cm.lines.to_vec());
+            assert_eq!(copy, rows(crate::cells::snapshot(p.screen())), "{input:?} at {width}");
+            copy
+        };
+        let cjk = "\u{4e2d}\u{4e2d}\u{4e2d}\u{4e2d}";
+        assert_eq!(both(cjk, 8), [(cjk.into(), false)]);
+        assert_eq!(both(cjk, 7), [("\u{4e2d}".repeat(3), true), ("\u{4e2d}".into(), false)]);
+        assert_eq!(both("abcde\tf", 9), [("abcde\tf".into(), false)]);
+        assert_eq!(both("abcde\tf", 8), [("abcde\t".into(), true), ("f".into(), false)]);
+        assert_eq!(both("abcde\tf", 7), [("abcde".into(), true), ("\tf".into(), false)]);
+        // every width, tabs wider than it too
+        let mixed = format!("abcde\tf\r\nab\tcd\r\n\tx\t\ty\r\nzz\t\r\n{cjk}a{cjk}\t{cjk}\r\n{}\tend\r\n\t\r\nq", "\u{4e2d}b".repeat(20));
+        for width in 2..=40 {
+            both(&mixed, width);
+        }
+    }
+
+    #[test]
     fn cursor_left_steps_onto_padding_and_cursor_hyperlink_reads_the_drawn_screen() {
         let nz = |n| std::num::NonZeroU16::new(n).unwrap();
         let mut p = vt100::Parser::new(nz(6), nz(30), 50);
@@ -5073,8 +5127,8 @@ mod tests {
         cm.resize(60, 3);
         assert_eq!(texts(&cm)[0], long);
         assert_eq!(cm.cursor(), (1, 0));
-        // grid_reflow counts a wide character's padding cell as a column: four CJK
-        // characters to a 13-column row, as live tmux 3.8 shows
+        // grid_reflow counts a wide character's padding cell as width 0 (3.8a): six CJK
+        // characters to a 13-column row (3.8 counted 1 and left four)
         let mut wide = Line { cells: Vec::new(), wrapped: false, ..Default::default() };
         for _ in 0..22 {
             wide.cells.push(Cell { text: "漢".into(), style: Style::default() });
@@ -5085,7 +5139,7 @@ mod tests {
         let mut cm = CopyMode::new(vec![first, rest, line("DONE", false)], 40, 6, (2, 0), true);
         cm.resize(13, 6);
         let t: Vec<String> = cm.lines.iter().map(|l| l.cells.iter().map(|c| c.text.as_str()).collect::<String>().trim_end().to_string()).collect();
-        assert_eq!(t[..7], ["漢漢漢漢", "漢漢漢漢", "漢漢漢漢", "漢漢漢漢", "漢漢漢漢", "漢漢", "DONE"]);
+        assert_eq!(t[..7], ["漢漢漢漢漢漢", "漢漢漢漢漢漢", "漢漢漢漢漢漢", "漢漢漢漢", "DONE", "", ""]);
     }
 
     #[test]
@@ -5279,7 +5333,7 @@ mod tests {
             cm.lines.to_vec().iter().take(3).map(|l| l.cells.iter().map(|c| c.text.as_str()).collect::<String>().trim_end().replace(ch, "W")).collect()
         };
         assert_eq!(rewrapped('\u{261d}'), rewrapped('\u{4e00}'));
-        assert_eq!(rewrapped('\u{261d}')[..2], ["ab", "W"]);
+        assert_eq!(rewrapped('\u{261d}')[..2], ["ab", "Wc"]);
     }
 
     #[test]

@@ -240,12 +240,15 @@ impl Grid {
         let mut out = VecDeque::new();
         let mut produced = 0usize;
         let mut row = crate::row::Row::new(size.cols());
-        // `col` is the next cell of the new row, `used` tmux's width count for it: a tab
-        // is one cell of its width followed by padding cells of one column each, so
-        // grid_reflow puts the padding (which has no cells here) after the tab and moves
-        // what follows on when it does not fit, as tmux 3.8 shows; the tab stays a tab
+        // `col` is the next cell of the new row, which is also grid_reflow's width count
+        // for it: a tab is one cell of its width and its padding cells are width 0
+        // (grid_get_cell1), as a wide character's are. A tab wider than the row is the
+        // exception: the split loop puts its padding, which takes no columns, on the row
+        // after it. A tab's padding has no cells here, so `pads` says that the row holds
+        // some (tmux's line is not empty) and what follows them starts at column 0; tmux
+        // keeps it past the padding cells, off the screen until the pane is widened
         let mut col = 0u16;
-        let mut used = 0u16;
+        let mut pads = false;
         let cols = size.cols();
         let mut cursor = (0usize, 0u16);
         let mut saved = (0usize, 0u16);
@@ -278,7 +281,7 @@ impl Grid {
                 row.set_cellsize(cellsize!($split));
                 emit(row, &mut out, &mut produced);
                 row = crate::row::Row::new(cols);
-                (col, used) = (0, 0);
+                col = 0;
                 (base, first, joined, start) = ($base, $first, false, $start);
             }};
         }
@@ -287,7 +290,7 @@ impl Grid {
             if !wrapped { old.trim(); }
             // grid_reflow_move: a whole line that fits, with nothing the loop below would
             // change (cursor, tabs, links, unpaired wide cells), is the row it would build
-            if !wrapped && col == 0 && used == 0 && old.cols() <= cols && index != cursor_row && index != saved_row
+            if !wrapped && col == 0 && !pads && old.cols() <= cols && index != cursor_row && index != saved_row
                 && !old.has_metadata() && old.wide_pairs_ok() && !slow_reflow() {
                 emit(old, &mut out, &mut produced);
                 (line_row, split) = (index + 1, false);
@@ -295,7 +298,7 @@ impl Grid {
             }
             let end = if wrapped { old.used_len() } else { old.cols() };
             // rewrapped rows keep the time their line entered the history
-            if col == 0 && used == 0 {
+            if col == 0 && !pads {
                 row.set_time(old.time());
                 row.set_flags(old.flags());
                 (base, first, joined, start) = (old.cellsize(), true, false, index);
@@ -306,15 +309,15 @@ impl Grid {
                 if cell.is_wide_continuation() { x += 1; continue; }
                 let metadata = old.cell_metadata(x).cloned();
                 let tab = metadata.as_ref().map_or(0, |m| m.tab_width);
-                // columns taken (a tab wider than the row is kept, clipped to it), the
-                // cells it has here and the padding counted after it
+                // columns taken (a tab wider than the row is kept, clipped to it) and the
+                // cells it has here
                 // a wide cell in the last column has no continuation cell (its second
                 // half was off the screen, screen_write_combine): it gets one here, and a
                 // cursor after it keeps its offset, on the second half (grid_unwrap_position)
                 let next = old.get(x + 1);
                 let half = next.is_some_and(crate::Cell::is_wide_continuation);
-                let (width, span, padding) = if tab > 0 { (tab, tab.min(end - x), tab - 1) } else if cell.is_wide() { (2, if next.is_some() && !half { 1 } else { 2 }, 0) } else { (1, 1, 0) };
-                if used > 0 && used + width > cols {
+                let (width, span) = if tab > 0 { (tab, tab.min(end - x)) } else if cell.is_wide() { (2, if next.is_some() && !half { 1 } else { 2 }) } else { (1, 1) };
+                if (col > 0 || pads) && col.saturating_add(width) > cols {
                     if index != line_row {
                         // the rest of a row a join stopped in keeps its line (flags, time)
                         (line_row, split) = (index, false);
@@ -328,6 +331,7 @@ impl Grid {
                         wrap!(true, 0, false, index);
                         if first_part && width > cols { wrap!(true, 0, false, index); }
                     }
+                    pads = false;
                 }
                 // a cursor inside a tab keeps its offset, on a wide character its first half
                 let within = |c: u16| if tab > 0 { (col + c - x).min(cols - 1) } else if next.is_none() && c > x { col + 1 } else { col };
@@ -345,15 +349,14 @@ impl Grid {
                     if index != start { joined = true; }
                     if let Some(m) = metadata { row.set_metadata(col, m); }
                     col += width.min(cols - col);
-                    used = used.saturating_add(width);
                 }
-                for _ in 0..padding {
-                    if used + 1 > cols {
-                        let part = index == line_row;
-                        if !part { (line_row, split) = (index, false); } else { split = true; }
-                        wrap!(part, 0, false, index);
-                    }
-                    used += 1;
+                // the padding of a tab, or of a wide character in one column, wider than
+                // the row starts the next one (width + 0 > sx)
+                if width > cols && (tab > 0 || half) {
+                    let part = index == line_row;
+                    if !part { (line_row, split) = (index, false); } else { split = true; }
+                    wrap!(part, 0, false, index);
+                    pads = true;
                 }
                 x += span;
             }
@@ -363,11 +366,11 @@ impl Grid {
                 row.set_cellsize(cellsize!(false));
                 emit(row, &mut out, &mut produced);
                 row = crate::row::Row::new(cols);
-                (col, used) = (0, 0);
+                (col, pads) = (0, false);
                 (line_row, split) = (index + 1, false);
             }
         }
-        if col > 0 || used > 0 { row.set_cellsize(cellsize!(false)); emit(row, &mut out, &mut produced); }
+        if col > 0 || pads { row.set_cellsize(cellsize!(false)); emit(row, &mut out, &mut produced); }
         while out.len() < usize::from(size.rows()) {
             emit(crate::row::Row::new(size.cols()), &mut out, &mut produced);
         }

@@ -81,12 +81,13 @@ limit; dead named links are swept once the lookup table doubles. `CSI m` with no
 parameter resets the link (vte reports it as 0, so the parser notes it), `CSI 0 m`
 keeps it. Rewriting a cell drops its entry and turns a tab covering it into
 spaces; an insert or delete inside a tab keeps the part before it. Reflow counts
-widths as grid_reflow does (a tab is a cell of its width and each padding cell
-another column, a row that wrapped early ends at its last used cell, a split whose
+widths as tmux 3.8a's grid_reflow does (a tab is a cell of its width and padding
+cells are width 0, a row that wrapped early ends at its last used cell, a split whose
 first cell is wider than the row leaves an empty row, the rest of a row a join
-stopped in is a line of its own), so the tab stays a tab at any width; the padding
-has no cells here, which only moves where text after a tab is drawn on a row the
-padding went on to. ROW_HYPERLINK / ROW_EXTENDED (also set by wide, multi-byte and
+stopped in is a line of its own), so the tab stays a tab at any width. Padding has
+no cells here. The padding of a tab wider than the row goes on to the next row, and
+what follows it there starts at column 0; tmux keeps that text past the padding
+cells, where it is not drawn or captured until the line is widened again. ROW_HYPERLINK / ROW_EXTENDED (also set by wide, multi-byte and
 RGB cells) stay set until the row is cleared, as tmux's line flags; EL/ED/ECH over
 a whole line clear its flags (EL keeps the OSC 133 marks) and the line above's
 wrap. Rows that a shrink moves into the history get no time; the top line of a
