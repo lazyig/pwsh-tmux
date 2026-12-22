@@ -1917,15 +1917,19 @@ impl Server {
 
         // the window menu, above the panes (redraw_mark_menu)
         if let Some(m) = self.menus.get(&wid).filter(|_| c.overlay.is_none()) {
-            let ost = |name: &str, base: Style| self.style_option(self.opt_window_str(Some(wid), name), base, active_target, Some(cid)).unwrap_or(base);
+            // menu_reapply_styles: the options of the menu's target window and its pane's
+            // formats while the pane is there (a status line menu for another window is
+            // shown in this one, tmux 3.8a), else this window's
+            let (swid, st_target) = m.pane.and_then(|p| Some((self.window_of(p)?, self.target_for_pane(p)))).unwrap_or((wid, active_target));
+            let ost = |name: &str, base: Style| self.style_option(self.opt_window_str(Some(swid), name), base, st_target, Some(cid)).unwrap_or(base);
             // menu_reapply_styles: each from the default cell (style_apply)
             let st = ost("menu-style", Style::default());
             let bst = ost("menu-border-style", Style::default());
             let selected = ost("menu-selected-style", Style::default());
             // display-menu -s -S -H -b
-            let given = |v: &Option<String>, base: Style| self.flag_style(v.as_deref(), base, active_target, cid);
+            let given = |v: &Option<String>, base: Style| self.flag_style(v.as_deref(), base, st_target, cid);
             let (st, bst, selected) = (given(&m.look.style, st), given(&m.look.border_style, bst), given(&m.look.selected_style, selected));
-            let lines = m.look.lines.clone().unwrap_or_else(|| self.opt_window(Some(wid), "menu-border-lines"));
+            let lines = m.look.lines.clone().unwrap_or_else(|| self.opt_window(Some(swid), "menu-border-lines"));
             if (px, py) == (0, 0) {
                 m.draw(&mut f, oy, st, bst, selected, &lines);
             } else {

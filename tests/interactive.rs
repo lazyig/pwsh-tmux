@@ -2503,3 +2503,25 @@ fn prompt_answers_stay_in_the_quotes_of_the_shell_that_runs_them() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_status_line_menu_for_another_window_opens_in_the_current_one() {
+    // tmux 3.8a (cmd_display_menu_get_menu_pos, menu_display): from the mouse a menu is
+    // shown in the client's current window, and its items still act on the window that
+    // was clicked (regress/status-menu.sh)
+    let ctx = Ctx::new("status-menu");
+    let t = start(&ctx, "sm");
+    ctx.ok(&["rename-window", "-t", "sm:0", "main"]);
+    ctx.ok(&["new-window", "-d", "-t", "sm:1", "-n", "other"]);
+    ctx.ok(&["set", "-g", "mouse", "on"]);
+    t.wait_screen("both windows", |s| s.lines().nth(29).is_some_and(|l| l.contains("1:other")));
+    let x = t.row(29).find("1:other").unwrap() as u16;
+    // (held down: a release outside a menu without -O closes it, menu_key)
+    t.mouse(2, x + 1, 29, false);
+    t.wait_screen("the menu in the current window", |s| s.contains("1:other") && s.contains("Kill") && s.contains("Respawn"));
+    assert_eq!(ctx.fmt("sm", "#{window_index}"), "0");
+    // its items act on the window clicked
+    t.send(b"X");
+    wait_for("window 1 killed", || ctx.ok(&["list-windows", "-t", "sm", "-F", "#{window_index}"]).trim() == "0");
+    assert_eq!(ctx.fmt("sm", "#{window_name}"), "main");
+}

@@ -4101,8 +4101,11 @@ impl Server {
                     options::validate("menu-border-lines", Some(v), None).map_err(|e| format!("menu-border-lines {e}"))?;
                 }
                 let nomouse = ctx.mouse.is_none() && !o.has('M');
-                // the menu belongs to the target window and is placed in it (menu_display)
-                let Some(wid) = tt.wid.or_else(|| self.client_window(cid)) else { return Ok(Flow::Next) };
+                // the menu is placed in the target window (menu_display), or from the mouse
+                // in the client's current one (a status line menu for another window, tmux
+                // 3.8a); its items still act on the target
+                let shown = if ctx.mouse.is_some() { self.client_window(cid) } else { tt.wid };
+                let Some(wid) = shown.or_else(|| self.client_window(cid)) else { return Ok(Flow::Next) };
                 let (wsx, wsy) = self.windows.get(&wid).map_or((0, 0), |w| (w.sx, w.sy));
                 let fit = |p: u16, size: u16, total: u16| if size >= total { 0 } else if p + size > total { total - size } else { p };
                 let x = fit(x, w, wsx);

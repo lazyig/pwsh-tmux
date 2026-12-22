@@ -822,8 +822,10 @@ impl Server {
     #[allow(clippy::too_many_arguments)]
     pub fn menu_position(&self, cid: ClientId, t: vars::Target, m: Option<&MouseCtx>, xarg: Option<&str>, yarg: Option<&str>, w: u16, h: u16) -> Option<(u16, u16)> {
         let c = self.clients.get(&cid)?;
-        // without a window (no session) the client is the area, as for popups
-        let Some(win) = t.wid.and_then(|w| self.windows.get(&w)) else {
+        // without a window (no session) the client is the area, as for popups; from the
+        // mouse the client's current window (cmd_display_menu_get_menu_pos, tmux 3.8a)
+        let shown = if m.is_some() { self.client_window(cid) } else { t.wid };
+        let Some(win) = shown.or(t.wid).and_then(|w| self.windows.get(&w)) else {
             return self.overlay_position(cid, t, m, xarg, yarg, w, h);
         };
         let (wsx, wsy, w, h) = (win.sx as i64, win.sy as i64, w as i64, h as i64);
