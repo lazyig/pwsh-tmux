@@ -1323,6 +1323,7 @@ impl CopyMode {
         self.hsize()
     }
 
+    #[cfg(test)]
     pub fn selection_active(&self) -> bool {
         self.anchor.is_some()
     }
@@ -1411,6 +1412,7 @@ impl CopyMode {
     }
 
     /// copy_cursor_word: the word under the cursor.
+    #[cfg(test)]
     pub fn cursor_word(&self) -> String {
         self.word_under_cursor()
     }
@@ -1503,6 +1505,7 @@ impl CopyMode {
     }
 
     /// Replace the content keeping the position relative to the bottom.
+    #[cfg(test)]
     pub fn set_lines(&mut self, lines: impl Into<Backing>) {
         let old = self.lines.len();
         self.lines = lines.into();
@@ -1576,6 +1579,7 @@ impl CopyMode {
     }
 
     /// The scrollbar slider for the current view: (top row, height) within `height` rows.
+    #[cfg(test)]
     pub fn slider(&self) -> (usize, usize) {
         let total = self.hsize() + self.height;
         let slider_h = ((self.height as f64 * (self.height as f64 / total as f64)) as usize).max(1);
@@ -2287,10 +2291,12 @@ impl CopyMode {
     // ----------------------------------------------------------------- render
 
     /// The `height` lines to display plus the cursor position within them.
+    #[cfg(test)]
     pub fn render(&self) -> (Vec<Line>, (u16, u16)) {
         self.render_with(&RenderStyle::default())
     }
 
+    #[cfg(test)]
     pub fn render_with_style(&self, mode_style: Style) -> (Vec<Line>, (u16, u16)) {
         self.render_with(&RenderStyle { selection: mode_style, position: mode_style, ..RenderStyle::default() })
     }
@@ -2684,10 +2690,6 @@ impl CopyMode {
         self.update_cursor(y, x);
         self.lastcx = self.cx;
         self.ensure_visible();
-    }
-
-    fn set_x(&mut self, x: usize) {
-        self.set_cursor(self.cy, x);
     }
 
     /// window_copy_scroll_to: a line out of view is brought a quarter of the view from
@@ -3513,15 +3515,6 @@ impl CopyMode {
     fn sel_bounds(&self) -> Option<(Pos, Pos)> {
         let (s, e) = self.slots()?;
         Some(if s <= e { (s, e) } else { (e, s) })
-    }
-
-    /// Exclusive end column for an inclusive (vi) end at `x`, covering a wide char.
-    fn incl_end(&self, y: usize, x: usize) -> usize {
-        let mut e = x + 1;
-        while self.is_cont(y, e) {
-            e += 1;
-        }
-        e
     }
 
     /// window_copy_set_selection: the selection's ends as screen cells (the view's rows,

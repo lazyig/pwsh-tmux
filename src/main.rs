@@ -1,7 +1,6 @@
 mod cells;
 mod client;
 mod cmdparse;
-#[allow(dead_code)]
 mod copymode;
 /// Opt-in extensions (cargo features ext-*); empty hooks without them.
 mod ext;
