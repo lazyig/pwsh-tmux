@@ -121,6 +121,20 @@ fn a_title_left_by_a_program_that_ended_is_not_the_next_ones() {
     ctx.ok(&["select-pane", "-t", "a", "-T", "New task"]);
     assert_eq!(ctx.fmt("a", "[#{pane_program_title}]"), "[New task]");
     assert_eq!(ctx.fmt("a", "#{E:@catppuccin_window_text}"), " New task");
+    ctx.ok(&["send-keys", "-t", "a", "C-c"]);
+    wait_for("the prompt", || ctx.fmt("a", "#{pane_current_command}") != "sleep");
+    // one the shell sets for the command it runs next (as zsh's preexec does: printf is
+    // the shell's own), also the same as the title left from before
+    for title in ["Next task", "Next task"] {
+        ctx.wait_shell_ready("a");
+        let line = format!("printf '\\033]2;{title}\\033\\\\'; sleep 600");
+        ctx.ok(&["send-keys", "-t", "a", "-l", &line]);
+        ctx.ok(&["send-keys", "-t", "a", "Enter"]);
+        wait_for("sleep to run", || ctx.fmt("a", "#{pane_current_command}") == "sleep");
+        assert_eq!(ctx.fmt("a", "[#{pane_program_title}]"), format!("[{title}]"));
+        ctx.ok(&["send-keys", "-t", "a", "C-c"]);
+        wait_for("the prompt", || ctx.fmt("a", "#{pane_current_command}") != "sleep");
+    }
 }
 
 #[test]

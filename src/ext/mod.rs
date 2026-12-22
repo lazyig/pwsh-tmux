@@ -365,11 +365,11 @@ pub fn pane_output(_srv: &mut Server, _pane: PaneId) {
 }
 
 /// Output was read into a pane and its title and name applied (not called for an empty
-/// read). Must be cheap.
-pub fn pane_read(_srv: &mut Server, _pane: PaneId) {
+/// read); `title_set`: the read set a title (also one the same as before). Must be cheap.
+pub fn pane_read(_srv: &mut Server, _pane: PaneId, _title_set: bool) {
     #[cfg(feature = "ext-catppuccin")]
     if enabled() {
-        catppuccin::pane_read(_srv, _pane);
+        catppuccin::pane_read(_srv, _pane, _title_set);
     }
 }
 

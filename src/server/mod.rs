@@ -3098,6 +3098,7 @@ impl Server {
         let replies = std::mem::take(&mut cb.replies);
         let bell = std::mem::take(&mut cb.bell);
         let title = cb.title.take();
+        let title_set = title.is_some();
         let rename = cb.rename.take();
         let queries = std::mem::take(&mut cb.clipboard_queries);
         let sets = std::mem::take(&mut cb.clipboard_sets);
@@ -3137,7 +3138,7 @@ impl Server {
             }
         }
         if !data.is_empty() {
-            crate::ext::pane_read(self, id);
+            crate::ext::pane_read(self, id, title_set);
         }
         // screen_write_alternateon/off: each switch redraws (server_redraw_window_borders,
         // or popup_redraw_cb), so a 1049h and 1049l in one read still do

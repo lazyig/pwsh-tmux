@@ -122,10 +122,13 @@ set -g @catppuccin_window_text " #{?automatic-rename,#{?pane_program_title,#{pan
   the shell is the terminal's foreground process group; on Windows when no program runs
   under it (looked up about once a second, so also a `powershell` run from PowerShell
   counts as a program);
-- while the title is the one the pane had when its shell was last at its prompt: a
-  program that ended left it, and the program running now has not set one. On Linux and
-  macOS this is seen at each read of the pane's output; on Windows at each prompt mark
-  (OSC 133 A, which ext-defaults has PowerShell send), or any shell's that sends them;
+- while no title was set since the pane's shell was last at its prompt: the title is
+  the prompt's, or one a program that ended left, and the program running now has not
+  set one (a title set again, also the same, counts as set). On Linux and macOS the
+  shell is seen at its prompt at each read of the pane's output (a title the shell sets
+  for the command it runs next, as zsh's `preexec` can, is the command's); on Windows at
+  each prompt mark (OSC 133 A, which ext-defaults has PowerShell send), or any shell's
+  that sends them;
 - while the title is still the host name (a pane's first title), or the console's own on
   Windows (the shell's path, `C:\...\powershell.exe`).
 

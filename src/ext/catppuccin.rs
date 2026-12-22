@@ -65,8 +65,8 @@ const OPTION_DEFAULTS: &[(&str, &str)] = &[
     ("@catppuccin_window_current_text", WINDOW_TEXT),
 ];
 
-/// What the theme keeps of each pane: the title it had when its shell was last seen at
-/// its prompt, which a program run after that did not set.
+/// What the theme keeps of each pane, to tell a title the running program set from one
+/// left from before it.
 #[derive(Default)]
 pub struct State {
     seen: HashMap<PaneId, Seen>,
@@ -74,8 +74,14 @@ pub struct State {
 
 #[derive(Default)]
 struct Seen {
-    /// The title when the shell was last at its prompt.
-    prompt_title: Option<String>,
+    /// Counts the titles set (also one set again the same, and one set by a command).
+    sets: u64,
+    /// The title when last counted.
+    title: String,
+    /// The count while the shell was last at its prompt: a title not set since is left
+    /// from before the program running now (its prompt's, or one a program that ended
+    /// left).
+    at_prompt: Option<u64>,
     /// The pane's last OSC 133 prompt time (`#{pane_last_prompt_time}`).
     prompt_time: u64,
 }
@@ -96,43 +102,55 @@ fn at_prompt(p: &Pane) -> bool {
 }
 
 /// `#{pane_program_title}`: the pane's title while a program other than its shell runs
-/// and has set one ([`program_title`]), else empty. A title the pane already had when
-/// its shell was last at its prompt is left from before (a program that ended without
-/// setting its title back): it is not the running program's.
+/// and has set one ([`program_title`]), else empty. A title not set since its shell was
+/// last at its prompt is left from before (the shell's own, or one a program that ended
+/// left): it is not the running program's.
 pub fn format_var(srv: &Server, name: &str, pane: Option<PaneId>) -> Option<String> {
     if name != "pane_program_title" {
         return None;
     }
     let title = pane.and_then(|id| Some((id, srv.panes.get(&id)?))).and_then(|(id, p)| {
-        let left = srv.ext.catppuccin.seen.get(&id).and_then(|s| s.prompt_title.as_deref()) == Some(p.title.as_str());
+        // (a title set by a command, select-pane -T, since the last read is new)
+        let left = srv.ext.catppuccin.seen.get(&id).is_some_and(|s| s.title == p.title && s.at_prompt == Some(s.sets));
         program_title(&p.title, &srv.host, &p.track.shell, at_prompt(p) || left).map(str::to_string)
     });
     Some(title.unwrap_or_default())
 }
 
-/// After a read: the title, if the shell is at its prompt now (Unix), or has just drawn
-/// it (an OSC 133 A prompt mark in this read: Windows PowerShell's with ext-defaults,
-/// or any shell's that sends them).
-pub fn pane_read(srv: &mut Server, id: PaneId) {
+/// After a read (`title_set`: it set a title): counts the title, and notes the count
+/// while the shell is at its prompt.
+///
+/// On Unix that is a read while the shell is the pty's foreground process group, as it
+/// was before the read: a title the read set may be the next command's (zsh's preexec
+/// sets one before the command takes the terminal), and is not counted as the prompt's
+/// until a later read (the keys typed at the next prompt echo). On every platform also a
+/// read with an OSC 133 A prompt mark (Windows PowerShell's with ext-defaults, or any
+/// shell's that sends them), as it is after the read: the prompt is drawn after what the
+/// program that ended set.
+pub fn pane_read(srv: &mut Server, id: PaneId, title_set: bool) {
     let Some(p) = srv.panes.get(&id) else { return };
     if !p.track.argv.is_empty() {
         return;
     }
     let prompt_time = p.parser.callbacks().osc.prompt_time;
-    let seen = srv.ext.catppuccin.seen.get(&id);
-    let marked = prompt_time != seen.map_or(0, |s| s.prompt_time);
-    let prompt = (marked || (cfg!(unix) && at_prompt(p))).then(|| p.title.clone());
-    if !marked && (prompt.is_none() || seen.and_then(|s| s.prompt_title.as_ref()) == prompt.as_ref()) {
-        return;
-    }
+    let shell = cfg!(unix) && at_prompt(p);
+    let n = srv.panes.len();
     let state = &mut srv.ext.catppuccin.seen;
     let s = state.entry(id).or_default();
-    s.prompt_time = prompt_time;
-    if prompt.is_some() {
-        s.prompt_title = prompt;
+    let before = s.sets;
+    if title_set || s.title != p.title {
+        s.sets += 1;
+        s.title.clone_from(&p.title);
+    }
+    if shell {
+        s.at_prompt = Some(before);
+    }
+    if prompt_time != s.prompt_time {
+        s.prompt_time = prompt_time;
+        s.at_prompt = Some(s.sets);
     }
     // (panes that have gone)
-    if state.len() > srv.panes.len() {
+    if state.len() > n {
         state.retain(|id, _| srv.panes.contains_key(id));
     }
 }
