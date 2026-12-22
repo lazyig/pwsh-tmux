@@ -48,8 +48,6 @@ pub const FILES: &[(&str, &str)] = &[
 // catppuccin's. They are modelled on a macOS setup (mocha, rounded windows, an empty
 // status-left and the application and session modules on the right).
 
-/// Theme options set before catppuccin's option file, each only if the configuration
-/// left it unset (`set -ogq`).
 /// A window's tab text: the name a window was given (`rename-window`, `new-window -n`:
 /// automatic-rename is off), else the title a program in its active pane set
 /// ([`program_title`], such as Claude Code's task), else its automatic name.
@@ -57,6 +55,8 @@ pub const FILES: &[(&str, &str)] = &[
 /// renamed and is the host name, or the shell's own title, while nothing else set one.
 const WINDOW_TEXT: &str = " #{?automatic-rename,#{?pane_program_title,#{pane_program_title},#W},#W}";
 
+/// Theme options set before catppuccin's option file, each only if the configuration
+/// left it unset (`set -ogq`).
 const OPTION_DEFAULTS: &[(&str, &str)] = &[
     ("@catppuccin_flavor", "mocha"),
     ("@catppuccin_window_status_style", "rounded"),
