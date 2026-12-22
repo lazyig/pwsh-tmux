@@ -58,7 +58,7 @@ line time from the terminal's history line times (`top_line_time`).
 Fixed after the second live comparison (scenarios in the scratchpad `vb2/`, `v2dc/` and `vd3/` directories):
 
 - Prompts follow tmux 3.8 prompt.c: `-N` runs on a non-digit key and passes the key on; `-1` and `confirm-before` take control keys (`C-x` as 0x18), BSpace (0x7f) and Escape as one character before vi translation, and with `-I` text close without running; `-i` runs the template on every change with `=`, `+` (C-s) or `-` (C-r) in front, starting empty with the `-I` text kept for C-r/C-s, and cursor keys end it; empty input runs the template too.
-- Tab completion inserts the longest common prefix of command (and `command-alias`) names and otherwise shows the matches underlined after the input; a click picks one, and a click in the prompt moves the cursor.
+- Tab completion inserts the longest common prefix of command (and `command-alias`) names, and after the first word also option, hook and layout names (tmux 3.8a), and otherwise shows the matches underlined after the input; a click picks one, and a click in the prompt moves the cursor.
 - Templates use cmd_template_replace: `%%` escapes single quotes, `%%%` and `%N%` double-quote specials, each answer takes the next `%%`.
 - Prompt strings get the space command-prompt and confirm-before add (none for `-l` or the default `:`) and are formats expanded when drawn.
 - `command-prompt -P` (and the copy-mode prompts, which tmux 3.8 binds with `-P`) draw on the pane's last line.
