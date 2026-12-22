@@ -11,7 +11,7 @@ and Linux; `python tools/build_release.py --ext`) have every extension.
 | Feature | What it does |
 |---|---|
 | `ext-defaults` | Option defaults that differ from tmux's: `mouse on`, `base-index 1`; on Windows PowerShell's prompts are marked (OSC 133), so copy mode can jump between them |
-| `ext-catppuccin` | The [catppuccin/tmux](https://github.com/catppuccin/tmux) v2.3.2 theme (mocha, rounded windows), built in and applied after your configuration; with `ext-ai-agents` the status line also shows the AI agents |
+| `ext-catppuccin` | The [catppuccin/tmux](https://github.com/catppuccin/tmux) v2.3.2 theme (mocha, rounded windows), built in and applied after your configuration; window tabs show a given name, else a running program's title (`#{pane_program_title}`), else the automatic name; with `ext-ai-agents` the status line also shows the AI agents |
 | `ext-ai-sessions` | Remembers which AI agent sessions (Claude Code, Codex, Antigravity) run in which window and brings only those back after the server has gone (reboot, crash, `kill-server`) |
 | `ext-ai-agents` | Commands for an AI agent working in a pane: run a process in a pane of its own and wait for its output or exit, read only what is new, list the panes; `#{ai_state}`, a bell when an agent waits for you, and `ai-next` (prefix `a`) to go to it (needs `ext-ai-sessions`, which it turns on) |
 | `ext` | All of the above |
@@ -44,7 +44,7 @@ CARGO_TARGET_DIR=target-ext cargo test --features ext
 
 With `PWSH_TMUX_NO_EXT=1` in the environment of the command that starts the server, the
 server does none of the extensions' work: no extra defaults, no theme, no `pwsh-tmux-builtin:/`
-files, no AI session snapshot or restore, no `#{ai_state}` or bell for waiting agents, no
+files, no `#{pane_program_title}`, no AI session snapshot or restore, no `#{ai_state}` or bell for waiting agents, no
 `ai-next` key, no prompt marks. The `ai-*` commands are compiled into the
 command table, so they are still listed by `list-commands`, but they fail when run. (They
 never take a prefix of a tmux command: `a` is still `attach-session`, as in tmux.) It is read once, when the server starts. The integration tests set it, so the
@@ -91,9 +91,8 @@ server applies the catppuccin theme the way the TPM plugin would at the end of a
 configuration:
 
 1. Sets, only where the configuration has not set them (`set -ogq`):
-   `@catppuccin_flavor mocha`, `@catppuccin_window_status_style rounded`,
-   `@catppuccin_window_text " #W"` and `@catppuccin_window_current_text " #W"`, so the
-   window tabs show the windows' names on every platform.
+   `@catppuccin_flavor mocha`, `@catppuccin_window_status_style rounded`, and
+   `@catppuccin_window_text` and `@catppuccin_window_current_text` as below.
 2. Sources catppuccin's `catppuccin_options_tmux.conf` and `catppuccin_tmux.conf`.
 3. Sets each of these only while it still has tmux's default value:
    `status-left ""`, `status-right "#{E:@catppuccin_status_application}#{E:@catppuccin_status_session}"`,
@@ -104,17 +103,38 @@ describes (`set -g @catppuccin_flavor latte`, `set -g @catppuccin_window_status_
 slanted`, ...), and your own `status-left`/`status-right` are kept. The defaults above are
 in `src/ext/catppuccin.rs`.
 
-catppuccin's own default is `#T`, the pane title, also with the plugin in tmux. With it a
-window's tab does not show its name: a window renamed by `automatic-rename`,
-`rename-window` or `new-window -n` looks the same, the tab shows the host name until a
-program sets a title (on Windows the full path of powershell.exe), and a program that
-sends an APC string (a kitty graphics query, `Gi=31,...`) puts it in the tab, as that is a
-title in tmux. For catppuccin's titles in the tabs, as before 0.5.10 on Linux and macOS:
+A window's tab shows, on every platform:
+
+1. the name the window was given (`rename-window`, `new-window -n`, or any window while
+   `automatic-rename` is off);
+2. else the title a program in its active pane set, such as what Claude Code is doing,
+   while that program runs: `#{pane_program_title}`;
+3. else the window's automatic name (`zsh`, `vim`, ...).
+
+```
+set -g @catppuccin_window_text " #{?automatic-rename,#{?pane_program_title,#{pane_program_title},#W},#W}"
+```
+
+`#{pane_program_title}` is the pane's title, and empty while the pane's shell is at its
+prompt (it runs nothing; what a shell sets, such as `user@host:~/dir`, says less than the
+window's name), while the title is still the host name (a pane's first title), or while
+it is the console's own on Windows (the shell's path, `C:\...\powershell.exe`). A pane
+started with a command (`new-window claude`) has no shell: its title counts while it
+runs. This is pwsh-tmux's, not tmux's: tmux has no such variable.
+
+catppuccin's own default is `#T`, the pane title, also with the plugin in tmux: a window
+renamed by `automatic-rename`, `rename-window` or `new-window -n` looks the same, the tab
+shows the host name or the shell's title when nothing else set one (on Windows the full
+path of powershell.exe), and a program that sends an APC string (a kitty graphics query,
+`Gi=31,...`) puts it in the tab, as that is a title in tmux. For catppuccin's own, or just
+the names:
 
 ```
 set -g @catppuccin_window_text " #T"
 set -g @catppuccin_window_current_text " #T"
 ```
+
+(or `" #W"` for both).
 
 With ext-ai-agents the theme also has a status module of pwsh-tmux's own, `ai`, built from
 catppuccin's module template (`pwsh-tmux-builtin:/catppuccin/status/ai.conf`): an icon and

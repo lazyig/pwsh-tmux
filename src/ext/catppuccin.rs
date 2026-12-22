@@ -7,7 +7,7 @@
 //! every OS.
 
 use crate::options::{self, Options};
-use crate::server::Server;
+use crate::server::{PaneId, Server};
 
 /// catppuccin's directory under the builtin root.
 const DIR: &str = "pwsh-tmux-builtin:/catppuccin";
@@ -50,15 +50,51 @@ pub const FILES: &[(&str, &str)] = &[
 
 /// Theme options set before catppuccin's option file, each only if the configuration
 /// left it unset (`set -ogq`).
-/// The window text is the window's name, #W, on every platform: catppuccin's own is #T,
-/// the pane title, which is the full path of powershell.exe on Windows and the host name
-/// or a program's title elsewhere, and does not change when the window is renamed.
+/// A window's tab text: the name a window was given (`rename-window`, `new-window -n`:
+/// automatic-rename is off), else the title a program in its active pane set
+/// ([`program_title`], such as Claude Code's task), else its automatic name.
+/// catppuccin's own is #T, the pane title, which does not change when the window is
+/// renamed and is the host name, or the shell's own title, while nothing else set one.
+const WINDOW_TEXT: &str = " #{?automatic-rename,#{?pane_program_title,#{pane_program_title},#W},#W}";
+
 const OPTION_DEFAULTS: &[(&str, &str)] = &[
     ("@catppuccin_flavor", "mocha"),
     ("@catppuccin_window_status_style", "rounded"),
-    ("@catppuccin_window_text", " #W"),
-    ("@catppuccin_window_current_text", " #W"),
+    ("@catppuccin_window_text", WINDOW_TEXT),
+    ("@catppuccin_window_current_text", WINDOW_TEXT),
 ];
+
+/// `#{pane_program_title}`: the pane's title while a program other than its shell runs
+/// and has set one ([`program_title`]), else empty.
+pub fn format_var(srv: &Server, name: &str, pane: Option<PaneId>) -> Option<String> {
+    if name != "pane_program_title" {
+        return None;
+    }
+    let title = pane.and_then(|id| srv.panes.get(&id)).and_then(|p| {
+        // the shell a pane started with no command is at its prompt: it is the pty's
+        // foreground process group (Unix), or has no program under it (Windows)
+        let shell = p.track.argv.is_empty() && p.dead.is_none();
+        #[cfg(unix)]
+        let at_prompt = shell && p.pid.is_some_and(|pid| p.fg_pgrp() == Some(pid as i32));
+        #[cfg(not(unix))]
+        let at_prompt = shell && p.current_cmd.eq_ignore_ascii_case(&crate::server::procinfo::program_name(&p.track.shell));
+        program_title(&p.title, &srv.host, &p.track.shell, at_prompt).map(str::to_string)
+    });
+    Some(title.unwrap_or_default())
+}
+
+/// The title a program set, for a window's tab: none while the shell is at its prompt
+/// (what it sets, such as `user@host:~/dir`, says less than the window's name), none
+/// while the title is still a pane's first one, the host name, or the console's own,
+/// the shell's path (Windows: `C:\...\powershell.exe`, also after `Administrator: `).
+fn program_title<'a>(title: &'a str, host: &str, shell: &str, at_prompt: bool) -> Option<&'a str> {
+    let stem = |s: &str| {
+        let file = s.rsplit(['\\', '/']).next().unwrap_or(s).to_ascii_lowercase();
+        file.strip_suffix(".exe").map(str::to_string).unwrap_or(file)
+    };
+    let console = title.contains('\\') && !shell.is_empty() && stem(title) == stem(shell);
+    (!at_prompt && !title.is_empty() && title != host && !console).then_some(title)
+}
 
 /// Status line options set after the theme, each only while it still has tmux's
 /// default value (a configuration that set it keeps its own). With ext-ai-agents the
@@ -176,14 +212,33 @@ mod tests {
         assert_eq!(set(&cmds, "status-left").as_deref(), Some(""));
         assert_eq!(set(&cmds, "@catppuccin_flavor").as_deref(), Some("mocha"));
         assert!(cmds.iter().any(|c| c[0] == "source-file" && c[1] == "pwsh-tmux-builtin:/catppuccin/catppuccin_tmux.conf"));
-        assert_eq!(set(&cmds, "@catppuccin_window_text").as_deref(), Some(" #W"));
-        assert_eq!(set(&cmds, "@catppuccin_window_current_text").as_deref(), Some(" #W"));
+        assert_eq!(set(&cmds, "@catppuccin_window_text").as_deref(), Some(WINDOW_TEXT));
+        assert_eq!(set(&cmds, "@catppuccin_window_current_text").as_deref(), Some(WINDOW_TEXT));
         global.set("status-left", "mine".into());
         let cmds = theme_commands(&global);
         assert_eq!(set(&cmds, "status-left"), None);
         assert!(set(&cmds, "status-right").is_some());
         global.set("@pwsh_tmux_theme", "none".into());
         assert!(theme_commands(&global).is_empty());
+    }
+
+    #[test]
+    fn a_program_title_is_one_a_program_set() {
+        let t = |title, at_prompt| program_title(title, "box", "/bin/zsh", at_prompt);
+        assert_eq!(t("✳ Fix the tests", false), Some("✳ Fix the tests"));
+        assert_eq!(t("vim notes.txt", false), Some("vim notes.txt"));
+        // the shell at its prompt, whatever it set
+        assert_eq!(t("me@box:~/src", true), None);
+        // still the first title, or none
+        assert_eq!(t("box", false), None);
+        assert_eq!(t("", false), None);
+        // the console's own title on Windows: the shell's path
+        let w = |title| program_title(title, "BOX", "powershell.exe", false);
+        assert_eq!(w(r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"), None);
+        assert_eq!(w(r"Administrator: C:\WINDOWS\System32\WindowsPowerShell\v1.0\PowerShell.EXE"), None);
+        assert_eq!(program_title(r"C:\Program Files\PowerShell\7\pwsh.exe", "BOX", r"C:\Program Files\PowerShell\7\pwsh.exe", false), None);
+        assert_eq!(w(r"C:\tools\python.exe"), Some(r"C:\tools\python.exe"));
+        assert_eq!(w("✳ Fix the tests"), Some("✳ Fix the tests"));
     }
 
     #[test]

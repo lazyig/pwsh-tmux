@@ -13,6 +13,10 @@ const STATUS_RIGHT: &str = if cfg!(feature = "ext-ai-agents") {
     "#{E:@catppuccin_status_application}#{E:@catppuccin_status_session}"
 };
 
+/// The window tabs' text: a window's given name, else a program's title, else its
+/// automatic name.
+const WINDOW_TEXT: &str = " #{?automatic-rename,#{?pane_program_title,#{pane_program_title},#W},#W}";
+
 /// catppuccin mocha's base and latte's.
 const MOCHA_BASE: &str = "#1e1e2e";
 const LATTE_BASE: &str = "#eff1f5";
@@ -51,13 +55,46 @@ fn theme_applies_without_a_configuration() {
     assert_eq!(show(&ctx, "status-left-length"), "100");
     // rounded window tabs
     assert!(show(&ctx, "window-status-format").contains('\u{e0b6}'), "{}", show(&ctx, "window-status-format"));
-    assert_eq!(show(&ctx, "@catppuccin_window_text"), " #W");
-    assert_eq!(show(&ctx, "@catppuccin_window_current_text"), " #W");
+    assert_eq!(show(&ctx, "@catppuccin_window_text"), WINDOW_TEXT);
+    assert_eq!(show(&ctx, "@catppuccin_window_current_text"), WINDOW_TEXT);
     // the modules the status line shows were built from the embedded utils file
     let session = show(&ctx, "@catppuccin_status_session");
     assert!(session.contains("#{E:@catppuccin_session_text}") && session.contains("#[fg=#cdd6f4,bg=#313244]"), "{session}");
     // nothing went wrong while loading it
     assert!(!ctx.ok(&["show-messages"]).contains("pwsh-tmux-builtin:"), "{}", ctx.ok(&["show-messages"]));
+}
+
+#[test]
+fn a_tab_shows_a_given_name_else_a_programs_title_else_the_automatic_name() {
+    let ctx = Ctx::with_ext("ctp-tabs");
+    let shell = ctx.ok(&["new-session", "-d", "-s", "a", "-P", "-F", "#{window_id}"]).trim().to_string();
+    let mut program = vec!["new-window", "-d", "-t", "a:", "-P", "-F", "#{window_id}"];
+    program.extend(shell_argv("sleep 600", "Start-Sleep 600"));
+    let program = ctx.ok(&program).trim().to_string();
+    let named = ctx.ok(&["new-window", "-d", "-t", "a:", "-n", "notes", "-P", "-F", "#{window_id}"]).trim().to_string();
+    let tab = |w: &str| ctx.fmt(w, "#{E:@catppuccin_window_text}");
+    ctx.wait_shell_ready(&shell);
+    for w in [&shell, &program, &named] {
+        ctx.ok(&["select-pane", "-t", w, "-T", "✳ Fix the tests"]);
+    }
+    // the shell at its prompt: its automatic name, whatever title it set
+    let name = ctx.fmt(&shell, "#W");
+    assert!(!name.is_empty());
+    assert_eq!(tab(&shell), format!(" {name}"));
+    assert_eq!(ctx.fmt(&shell, "[#{pane_program_title}]"), "[]");
+    // a program's title
+    assert_eq!(tab(&program), " ✳ Fix the tests");
+    // a name given to the window
+    assert_eq!(tab(&named), " notes");
+    // given later, and automatic again
+    ctx.ok(&["rename-window", "-t", &program, "build"]);
+    assert_eq!(tab(&program), " build");
+    ctx.ok(&["set-option", "-w", "-t", &program, "automatic-rename", "on"]);
+    assert_eq!(tab(&program), " ✳ Fix the tests");
+    // without the extensions the variable is not there
+    let plain = Ctx::new("ctp-tabs-plain");
+    plain.ok(&["new-session", "-d", "-s", "a"]);
+    assert_eq!(plain.fmt("a", "[#{pane_program_title}]"), "[]");
 }
 
 #[test]
@@ -80,7 +117,7 @@ fn theme_is_the_same_as_sourcing_the_files() {
     let f = config(
         "disk",
         &format!(
-            "set -g mouse on\nset -g base-index 1\nset -ogq @catppuccin_flavor mocha\nset -ogq @catppuccin_window_status_style rounded\nset -ogq @catppuccin_window_text \" #W\"\nset -ogq @catppuccin_window_current_text \" #W\"\nsource {dir}/catppuccin_options_tmux.conf\nsource {dir}/catppuccin_tmux.conf\n{ai_module}set -g status-left \"\"\nset -g status-right \"{STATUS_RIGHT}\"\nset -g status-left-length 100\nset -g status-right-length 100\n"
+            "set -g mouse on\nset -g base-index 1\nset -ogq @catppuccin_flavor mocha\nset -ogq @catppuccin_window_status_style rounded\nset -ogq @catppuccin_window_text \"{WINDOW_TEXT}\"\nset -ogq @catppuccin_window_current_text \"{WINDOW_TEXT}\"\nsource {dir}/catppuccin_options_tmux.conf\nsource {dir}/catppuccin_tmux.conf\n{ai_module}set -g status-left \"\"\nset -g status-right \"{STATUS_RIGHT}\"\nset -g status-left-length 100\nset -g status-right-length 100\n"
         ),
     );
     let disk = Ctx::new("ctp-disk");

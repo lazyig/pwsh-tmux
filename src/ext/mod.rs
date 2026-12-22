@@ -311,6 +311,12 @@ pub const fn concat<T: Copy, const N: usize>(a: &[T], b: &[T]) -> [T; N] {
 /// A format variable the core does not know (asked before options of the same name).
 /// `sid`, `wid` and `pane` are the target with format_defaults applied.
 pub fn format_var(_srv: &Server, _name: &str, _client: Option<ClientId>, _sid: Option<SessId>, _wid: Option<WinId>, _pane: Option<PaneId>) -> Option<String> {
+    #[cfg(feature = "ext-catppuccin")]
+    if enabled() {
+        if let Some(v) = catppuccin::format_var(_srv, _name, _pane) {
+            return Some(v);
+        }
+    }
     #[cfg(feature = "ext-ai-sessions")]
     if enabled() {
         let v = ai_sessions::format_var(_srv, _name, _pane);
