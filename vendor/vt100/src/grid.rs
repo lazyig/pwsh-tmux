@@ -1340,6 +1340,13 @@ impl Grid {
         self.row_clamp();
     }
 
+    /// screen_write_cursormove with a row only (VPA): in origin mode it counts from
+    /// the scroll region's top and stops at its bottom; the column, a pending wrap
+    /// included, stays.
+    pub fn row_set_origin(&mut self, i: u16) {
+        self.row_set(if self.origin_mode { i.saturating_add(self.scroll_top).min(self.scroll_bottom) } else { i });
+    }
+
     pub fn col_inc(&mut self, count: u16) {
         self.pos.col = self.pos.col.saturating_add(count);
     }

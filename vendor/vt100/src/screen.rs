@@ -2110,7 +2110,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // CSI d
     pub fn vpa(&mut self, row: u16) {
-        self.screen.grid_mut().row_set(row - 1);
+        self.screen.grid_mut().row_set_origin(row - 1);
     }
 
     // CSI ? h

@@ -766,6 +766,20 @@ mod tmux_screen_tests {
     }
 
     #[test]
+    fn vertical_position_absolute_follows_origin_mode() {
+        let p = run(12, 8, "\x1b[5;10r\x1b[?6h\x1b[3G\x1b[1d");
+        assert_eq!(p.screen().cursor_position(), (4, 2));
+        let p = run(12, 8, "\x1b[5;10r\x1b[?6h\x1b[99d");
+        assert_eq!(p.screen().cursor_position(), (9, 0));
+        // a pending wrap stays (px = -1)
+        let p = run(12, 4, "\x1b[5;10r\x1b[?6habcd\x1b[2d");
+        assert_eq!(p.screen().cursor_position(), (5, 4));
+        // without origin mode the region does not matter
+        let p = run(12, 8, "\x1b[5;10r\x1b[2d");
+        assert_eq!(p.screen().cursor_position(), (1, 0));
+    }
+
+    #[test]
     fn reverse_index_scrolls_only_at_the_top_of_the_region() {
         // screen_write_reverseindex: above the region on the first row nothing moves
         let p = run(6, 8, "a\r\nb\r\nc\x1b[2;5r\x1b[H\x1bM");

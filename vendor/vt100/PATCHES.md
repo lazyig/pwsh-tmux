@@ -198,3 +198,6 @@ Local fix: REP (CSI b) is INPUT_CSI_REP: it repeats at most to the end of the li
 while the last thing dispatched was a printed character (tmux's INPUT_LAST; C0 controls, ESC
 and CSI sequences of tmux's tables, control strings and bytes that are not UTF-8 end it).
 Tests: lib.rs::tmux_screen_tests.
+
+Local fix: VPA (CSI d) is screen_write_cursormove: in origin mode the row counts from the
+scroll region's top and stops at its bottom. Tests: lib.rs::tmux_screen_tests.
