@@ -7,7 +7,6 @@
 //! Matching is smart-case. The text may hold `#[...]` styles: they are invisible to matching,
 //! but `align=` moves text exactly as it is drawn.
 
-use unicode_width::UnicodeWidthChar;
 
 const BONUS_EXACT: i64 = 1000;
 const BONUS_PREFIX: i64 = 200;
@@ -65,7 +64,8 @@ fn scan(text: &str) -> (Vec<Char>, [usize; 4]) {
     let mut widths = [0usize; 4];
     let mut current = Align::Left;
     let add = |out: &mut Vec<Char>, widths: &mut [usize; 4], a: Align, c: char| {
-        let width = c.width().unwrap_or(0);
+        // fuzzy_add takes tmux's width, which honours codepoint-widths
+        let width = crate::width::char_width(c).unwrap_or(0);
         out.push(Char { align: a, c, width, offset: widths[a as usize] });
         widths[a as usize] += width;
     };
@@ -363,6 +363,13 @@ mod tests {
         // the backwards pass prefers the shortest span
         let (m, _) = fuzzy_match("ab", "a-xab", 10).unwrap();
         assert_eq!(cols(&m), [3, 4]);
+    }
+
+    #[test]
+    fn columns_take_tmux_widths() {
+        // U+261D is two columns in tmux's table (one in unicode-width)
+        let (m, _) = fuzzy_match("x", "\u{261d}x", 10).unwrap();
+        assert_eq!(cols(&m), [2]);
     }
 
     #[test]
