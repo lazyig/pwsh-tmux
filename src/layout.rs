@@ -832,6 +832,9 @@ impl Cell {
 
 }
 
+/// tmux `LAYOUT_V1_MAX_DEPTH`: the deepest a version 1 layout may nest.
+const LAYOUT_V1_MAX_DEPTH: u32 = 1000;
+
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
@@ -867,7 +870,11 @@ impl Parser<'_> {
         u16::try_from(n).map_err(|_| "invalid layout: number too large".to_string())
     }
 
-    fn cell(&mut self) -> Result<Cell, String> {
+    /// layout_construct_v1
+    fn cell(&mut self, depth: u32) -> Result<Cell, String> {
+        if depth > LAYOUT_V1_MAX_DEPTH {
+            return Err("invalid layout: nested too deeply".into());
+        }
         let w = self.num16()?;
         self.expect(b'x')?;
         let h = self.num16()?;
@@ -892,10 +899,10 @@ impl Parser<'_> {
                 self.i += 1;
                 let horizontal = open == b'{';
                 let close = if horizontal { b'}' } else { b']' };
-                let mut children = vec![self.cell()?];
+                let mut children = vec![self.cell(depth + 1)?];
                 while self.peek() == Some(b',') {
                     self.i += 1;
-                    children.push(self.cell()?);
+                    children.push(self.cell(depth + 1)?);
                 }
                 self.expect(close)?;
                 cell.kind = CellKind::Container(horizontal, children);
@@ -1056,7 +1063,7 @@ fn parse_v1(s: &str) -> Result<Cell, String> {
         return Err("invalid layout checksum".into());
     }
     let mut p = Parser { s: body.as_bytes(), i: 0 };
-    let mut cell = p.cell().map_err(|_| "invalid layout".to_string())?;
+    let mut cell = p.cell(0).map_err(|_| "invalid layout".to_string())?;
     if p.i != body.len() {
         return Err("trailing data".into());
     }
@@ -2299,6 +2306,17 @@ mod tests {
             let applied = apply_layout_string(&format!("{},{body}", tmux_csum(body)), &[7], &[]).unwrap();
             assert_eq!(rects(&applied.node, area(21, 10)), vec![(7, Rect { x: 0, y: 0, w: 21, h: 10 })], "{body}");
         }
+    }
+
+    #[test]
+    fn version_1_layouts_nest_at_most_1000_deep() {
+        let nested = |depth: usize| {
+            let body = "1x1,0,0{".repeat(depth) + "1x1,0,0" + &"}".repeat(depth);
+            apply_layout_string(&format!("{},{body}", tmux_csum(&body)), &[1], &[])
+        };
+        assert!(nested(1000).is_ok());
+        assert_eq!(nested(1001).unwrap_err(), "invalid layout");
+        assert_eq!(nested(200_000).unwrap_err(), "invalid layout");
     }
 
     #[test]
