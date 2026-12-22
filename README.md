@@ -57,6 +57,14 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.5.9 adds to the `tmux-ext-*` builds: `ai-next` (prefix `a`) goes to an AI agent
+that waits for you, or else to one that is idle; the catppuccin status line shows how many
+agents work, wait and are idle (`#{ai_agents}`, `#{ai_working}`, `#{ai_waiting}`,
+`#{ai_idle}`); and on Windows PowerShell's prompts are marked (OSC 133 A), so copy mode's
+`previous-prompt` and `next-prompt` (`C-M-Up`, `C-M-Down`) go from command to command. The
+Claude Code hook example also sets `waiting` for `AskUserQuestion`. The default build is
+unchanged; its tests no longer fail with a long temporary directory on Windows.
+
 Version 0.5.8 follows tmux 3.8 in more places: `respawn-window` keeps the window's first
 pane, `select-pane -l` comes before its other flags, moving or linking windows and panes
 redraws only the sessions concerned, text attributes follow the terminal's capabilities
