@@ -870,6 +870,7 @@ fn send_keys_k_waits_for_a_command_prompt_its_keys_open() {
     // Menus and modes do not wait.
     let ctx = Ctx::new("sendk-wait");
     let t = start(&ctx, "w");
+    ctx.short_prompt("w");
     let client = ctx.ok(&["list-clients", "-F", "#{client_name}"]).trim().to_string();
     let quiet = || std::process::Stdio::null();
     ctx.ok(&["bind-key", "-n", "F9", "set", "-g", "@after", "yes"]);
@@ -909,6 +910,7 @@ fn send_keys_k_menus_and_prompts_a_binding_opens_do_not_take_the_later_keys() {
     // binding in the same send-keys opens does not get the keys after it.
     let ctx = Ctx::new("sendk-later");
     let t = start(&ctx, "w");
+    ctx.short_prompt("w");
     let client = ctx.ok(&["list-clients", "-F", "#{client_name}"]).trim().to_string();
     ctx.ok(&["send-keys", "-K", "-c", &client, "C-b", "<", "Q", "Z", "Q"]);
     t.wait_screen("window menu", |s| s.contains("Kill"));
@@ -1407,6 +1409,7 @@ fn display_message_keys_prompt_words_and_menu_flags() {
 fn display_prompt_flags_completion_and_mouse_like_tmux_3_8() {
     let ctx = Ctx::new("display-prompt38");
     let t = start(&ctx, "s");
+    ctx.short_prompt("s");
     let cursor = || t.screen.lock().unwrap().screen().cursor_position();
     let client = ctx.ok(&["list-clients", "-F", "#{client_name}"]).trim().to_string();
     ctx.ok(&["set", "-g", "display-time", "5000"]);
@@ -2135,6 +2138,7 @@ fn send_keys_k_menu_and_prompt_commands_run_after_the_queue() {
     // (the keys behind it and the after-send-keys hook)
     let ctx = Ctx::new("sendk-menuq");
     let t = start(&ctx, "w");
+    ctx.short_prompt("w");
     let client = only_client(&ctx);
     ctx.ok(&["bind-key", "-n", "F7", "set", "-ga", "@h", "7"]);
     ctx.ok(&["bind-key", "-n", "F6", "set", "-ga", "@h", "6"]);

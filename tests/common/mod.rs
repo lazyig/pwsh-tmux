@@ -211,6 +211,16 @@ impl Ctx {
         wait_for(&format!("prompt in {target}"), || !self.ok(&["capture-pane", "-p", "-t", target]).trim().is_empty());
     }
 
+    /// Gives the pane's shell a short prompt and waits for it. The shell's own may hold the
+    /// working directory (PowerShell's does, and the tests' is under the temporary directory):
+    /// a long one fills the line, and what is typed after it wraps in the middle (which
+    /// capture-pane -J does not join when the shell breaks the line itself).
+    pub fn short_prompt(&self, target: &str) {
+        self.ok(&["send-keys", "-t", target, "-l", sh("PS1='$ '", "function prompt { '$ ' }")]);
+        self.ok(&["send-keys", "-t", target, "Enter"]);
+        wait_for(&format!("short prompt in {target}"), || self.capture(target).trim_end().ends_with("\n$"));
+    }
+
     /// Waits until the pane's shell reads what is typed: it has run a command whose output
     /// (a line of just "pt-42") is not what was typed. A prompt on the screen is not yet that:
     /// a shell that reads a profile (Windows PowerShell) may still be starting, and keys sent

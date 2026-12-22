@@ -585,11 +585,7 @@ fn keys_config_and_capture() {
     ctx.wait_prompt("k");
     ctx.ok(&["send-keys", "-t", "k", "-l", "echo literal-Enter"]);
     ctx.ok(&["send-keys", "-t", "k", "-H", "0d"]);
-    // a short prompt of our own: the shell's may hold the working directory, which can fill
-    // the line so that what is typed after it wraps (a shell's own wrap is not joined by -J)
-    ctx.ok(&["send-keys", "-t", "k", "-l", sh("PS1='$ '", "function prompt { '$ ' }")]);
-    ctx.ok(&["send-keys", "-t", "k", "Enter"]);
-    wait_for("short prompt", || ctx.capture("k").trim_end().ends_with("\n$"));
+    ctx.short_prompt("k");
     let joined = || ctx.ok(&["capture-pane", "-p", "-J", "-t", "k"]);
     wait_for("literal", || joined().matches("literal-Enter").count() >= 2);
     ctx.ok(&["send-keys", "-t", "k", "-N", "3", "x"]);
@@ -1269,11 +1265,7 @@ fn run_shell_paste_and_display_flags() {
     // typed keys go to the mode)
     ctx.ok(&["copy-mode", "-q", "-t", "r"]);
     ctx.wait_shell_ready("r");
-    // a short prompt of our own: one holding a long working directory leaves too little of
-    // the line for what is pasted, which then wraps (keys_config_and_capture)
-    ctx.ok(&["send-keys", "-t", "r", "-l", sh("PS1='$ '", "function prompt { '$ ' }")]);
-    ctx.ok(&["send-keys", "-t", "r", "Enter"]);
-    wait_for("short prompt", || ctx.capture("r").trim_end().ends_with("\n$"));
+    ctx.short_prompt("r");
     let joined = || ctx.ok(&["capture-pane", "-p", "-J", "-t", "r"]);
     // paste-buffer passes control characters through vis(3) unless -S (typed at the prompt)
     ctx.ok(&["set-buffer", "x\u{1b}y"]);

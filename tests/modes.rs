@@ -561,6 +561,7 @@ fn send_keys_strings_go_to_the_mode_one_character_at_a_time() {
 fn numeric_prompts_take_the_input_at_the_first_other_key() {
     let ctx = Ctx::new("numeric");
     let t = start(&ctx, "nu");
+    ctx.short_prompt("nu");
     ctx.ok(&["bind", "-n", "F7", "command-prompt", "-N", "-p", "num", "set -g @n '%%'"]);
     ctx.ok(&["bind", "-n", "F8", "command-prompt", "-P", "-N", "-p", "num", "set -g @p '%%'"]);
     // PROMPT_NUMERIC: b runs the template with 5 and closes the prompt; b goes on to the pane
