@@ -530,10 +530,12 @@ pub(crate) fn message_area(width: u16, style: &str) -> (u16, u16) {
     (match style_align(style) { "right" => width - w, "centre" | "absolute-centre" => (width - w) / 2, _ => 0 }, w)
 }
 
+/// The style of a cell nothing was drawn on: a bit no attribute in cells.rs uses.
+const UNTOUCHED: u16 = 0x8000;
+
 // Preserve the existing status cells unless the format explicitly requests fill.
 fn message_cells(f: &mut Frame, y: u16, text: &str, base: Style) {
-    // No public style attribute uses bit 7, so it marks untouched cells.
-    let marker = Style { attrs: 0x80, ..Style::default() };
+    let marker = Style { attrs: UNTOUCHED, ..Style::default() };
     let mut fill = None;
     let mut rest = text;
     while let Some(i) = rest.find('#') {
@@ -1272,7 +1274,7 @@ impl Server {
         let colour = self.style_option(&format!("fg={}", self.opt_window(wid, "clock-mode-colour")), Style::default(), self.target_for_pane(id), cid).map_or(Color::Idx(4), |s| s.fg);
         let text = clock_text(self.opt_window_str(wid, "clock-mode-style"), format::now().time());
         let mut pf = Frame::new(w, h);
-        let marker = Style { attrs: 0x80, ..Style::default() };
+        let marker = Style { attrs: UNTOUCHED, ..Style::default() };
         pf.cells.iter_mut().for_each(|c| c.style = marker);
         draw_clock(&mut pf, Rect { x: 0, y: 0, w, h }, &text, colour, bg);
         (pf, marker)
@@ -2636,6 +2638,9 @@ mod display_tests {
         message_cells(&mut f, 1, "#[align=right,fill=blue]bye", Style::default());
         assert_eq!(f.cells[12..].iter().map(|c| c.text.as_str()).collect::<String>(), "         bye");
         assert_eq!(f.cells[12].style.bg, Color::Idx(4));
+        // a hidden cell with default colours is drawn, not left as untouched
+        message_cells(&mut f, 1, "#[fg=default,bg=default,hidden]x", Style::default());
+        assert_eq!((f.cells[12].text.as_str(), f.cells[12].style.attrs), ("x", crate::cells::HIDDEN));
     }
     #[test]
     fn style_links_are_vis_encoded_and_limited() {
