@@ -7,7 +7,6 @@ mod copymode;
 mod ext;
 mod format;
 mod ipc;
-#[allow(dead_code)]
 mod keys;
 #[allow(dead_code)]
 mod layout;

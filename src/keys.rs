@@ -6,7 +6,6 @@
 //! * [`parse_key_name`] / [`key_name`] convert between [`Key`] and tmux key names.
 //! * [`encode_key`] / [`encode_key_mode`] / [`encode_mouse`] re-encode input for a pane
 //!   according to its terminal modes.
-//! * [`mouse_key_name`] / [`click_key_name`] give tmux mouse binding names.
 
 use std::fmt::Write as _;
 
@@ -1309,38 +1308,6 @@ pub fn encode_mouse(m: &Mouse, mode: vt100::MouseProtocolMode, sgr: bool) -> Opt
             (32 + y) as u8,
         ])
     }
-}
-
-/// tmux mouse key name for bindings, e.g. MouseDown1Pane, MouseUp1Status, MouseDrag1Border,
-/// WheelUpPane, MouseMovePane, M-MouseDown3Pane. `area` is "Pane", "Status", "Border",
-/// "StatusLeft", "StatusRight", ...
-pub fn mouse_key_name(m: &Mouse, area: &str) -> String {
-    let mut s = m.mods.prefix();
-    let _ = match m.kind {
-        MouseKind::Down => write!(s, "MouseDown{}{area}", m.button),
-        MouseKind::Up => write!(s, "MouseUp{}{area}", m.button),
-        MouseKind::Drag => write!(s, "MouseDrag{}{area}", m.button),
-        MouseKind::WheelUp => write!(s, "WheelUp{area}"),
-        MouseKind::WheelDown => write!(s, "WheelDown{area}"),
-        MouseKind::Move => write!(s, "MouseMove{area}"),
-    };
-    s
-}
-
-/// Multi-click names: count 2 → DoubleClick1Pane, 3 → TripleClick1Pane, otherwise the
-/// plain [`mouse_key_name`]. Click counting / timing is left to the caller.
-pub fn click_key_name(count: u8, m: &Mouse, area: &str) -> String {
-    let what = match count {
-        2 => "DoubleClick",
-        3 => "TripleClick",
-        _ => return mouse_key_name(m, area),
-    };
-    format!("{}{what}{}{area}", m.mods.prefix(), m.button)
-}
-
-/// End-of-drag name (tmux "MouseDragEnd1Pane").
-pub fn drag_end_key_name(m: &Mouse, area: &str) -> String {
-    format!("{}MouseDragEnd{}{area}", m.mods.prefix(), m.button)
 }
 
 #[cfg(test)]
