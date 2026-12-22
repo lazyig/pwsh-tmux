@@ -128,7 +128,9 @@ set -g @catppuccin_window_text " #{?automatic-rename,#{?pane_program_title,#{pan
   shell is seen at its prompt at each read of the pane's output (a title the shell sets
   for the command it runs next, as zsh's `preexec` can, is the command's); on Windows at
   each prompt mark (OSC 133 A, which ext-defaults has PowerShell send), or any shell's
-  that sends them;
+  that sends them. On Windows ConPTY does not pass on a title that is the same as the
+  console's: a program that sets the title the shell set at its prompt is not seen
+  setting it;
 - while the title is still the host name (a pane's first title), or the console's own on
   Windows (the shell's path, `C:\...\powershell.exe`).
 
