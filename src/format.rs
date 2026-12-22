@@ -1954,8 +1954,8 @@ pub enum Align {
 /// values of the dark-theme-* and light-theme-* options) and the terminal colour used
 /// when there is no theme.
 const THEMES: [(&str, &str, &str, u8); 10] = [
-    ("themeblack", "gray5", "gray10", 0),
-    ("themewhite", "gray90", "gray95", 7),
+    ("themeblack", "gray5", "gray95", 0),
+    ("themewhite", "gray90", "gray10", 7),
     ("themelightgrey", "gray70", "gray80", 7),
     ("themedarkgrey", "gray15", "gray45", 0),
     ("themegreen", "yellowgreen", "seagreen", 2),
@@ -3578,6 +3578,18 @@ mod tests {
         assert_eq!(parse_color("ThemeGreen"), parse_color("yellowgreen"));
         assert_eq!(theme_color("themegreen", Theme::Light), parse_color("seagreen"));
         assert_eq!(theme_color("themegreen", Theme::Terminal), Some(Color::Idx(2)));
+        // tmux 3.8a swaps the light theme's black and white (a light background)
+        assert_eq!(theme_color("themeblack", Theme::Light), parse_color("gray95"));
+        assert_eq!(theme_color("themewhite", Theme::Light), parse_color("gray10"));
+        // the table's 256-colour values are those of the *-theme-* options' defaults
+        for (name, dark, light, _) in THEMES {
+            let colour = name.trim_start_matches("theme").replace("grey", "-grey");
+            for (theme, value) in [("dark", dark), ("light", light)] {
+                let option = format!("{theme}-theme-{}", colour.trim_start_matches('-'));
+                let default = crate::options::def(&option).map(|d| d.default).unwrap_or_default();
+                assert!(default.contains(&format!("256}},{value},")), "{option}: {default}");
+            }
+        }
     }
 
     /// A client whose theme resolves themered to bright red.
