@@ -243,7 +243,17 @@ impl Detector {
         let mut seen = HashSet::new();
         for (path, modified) in files {
             seen.insert(path.clone());
-            let meta = self.rollouts.entry(path.clone()).or_insert_with(|| read_rollout(&path)).clone();
+            // a first line codex has not finished writing is read again on the next scan
+            let meta = match self.rollouts.get(&path) {
+                Some(meta) => meta.clone(),
+                None => {
+                    let (meta, whole) = read_rollout(&path);
+                    if whole {
+                        self.rollouts.insert(path.clone(), meta.clone());
+                    }
+                    meta
+                }
+            };
             if let Some(r) = meta {
                 recent.push((r, modified));
             }
@@ -456,12 +466,18 @@ fn rollout_files(sessions: &Path, since: u64) -> Vec<(PathBuf, u64)> {
 
 /// The interactive session a rollout file holds (its first line), None for any other
 /// (`codex exec`, a subagent's, a review's) or a file that cannot be read.
-fn read_rollout(path: &Path) -> Option<Rollout> {
+/// A rollout's first line, and whether it was read whole (ends with a newline, or is at
+/// the 4 MiB cap, which a later read would not get past either).
+fn read_rollout(path: &Path) -> (Option<Rollout>, bool) {
     use std::io::{BufRead, Read};
-    let f = std::fs::File::open(path).ok()?;
+    const CAP: u64 = 4 << 20;
+    let Ok(f) = std::fs::File::open(path) else { return (None, false) };
     let mut line = String::new();
-    std::io::BufReader::new(f.take(4 << 20)).read_line(&mut line).ok()?;
-    rollout_meta(&line)
+    if std::io::BufReader::new(f.take(CAP)).read_line(&mut line).is_err() {
+        return (None, false);
+    }
+    let whole = line.ends_with('\n') || line.len() as u64 >= CAP;
+    (rollout_meta(&line), whole)
 }
 
 fn rollout_meta(line: &str) -> Option<Rollout> {
@@ -609,6 +625,16 @@ mod tests {
         // the exec rollout was read once and remembered as not interactive
         assert_eq!(d.rollouts.len(), 4);
         assert_eq!(d.rollouts.values().filter(|r| r.is_none()).count(), 1);
+        // a first line codex is still writing is not remembered, and is read again
+        let line = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"id-r\",\"timestamp\":\"2026-11-25T00:30:00Z\",\"cwd\":\"/r\",\"originator\":\"codex-tui\",\"source\":\"cli\"}}\n";
+        let path = day.join("rollout-5.jsonl");
+        std::fs::write(&path, &line[..40]).unwrap();
+        let r = [(0, "/r".into(), Some(t("2026-11-25T00:25:00Z")))];
+        assert_eq!(d.codex_sessions(&r, t("2026-11-25T01:00:00Z")), vec![(0, None)]);
+        assert!(!d.rollouts.contains_key(&path));
+        std::fs::write(&path, line).unwrap();
+        assert_eq!(d.codex_sessions(&r, t("2026-11-25T01:00:00Z")), vec![(0, Some("id-r".into()))]);
+        assert!(d.rollouts.contains_key(&path));
         let _ = std::fs::remove_dir_all(root);
     }
 
