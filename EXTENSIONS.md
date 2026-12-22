@@ -86,6 +86,16 @@ describes (`set -g @catppuccin_flavor latte`, `set -g @catppuccin_window_status_
 slanted`, ...), and your own `status-left`/`status-right` are kept. The defaults above are
 in `src/ext/catppuccin.rs`.
 
+With `#T` a window's tab does not show its name: a window renamed by `automatic-rename`,
+`rename-window` or `new-window -n` looks the same, and a program that sends an APC string
+(a kitty graphics query, `Gi=31,...`) puts it in the tab, as that is a title in tmux. This
+is catppuccin's own default, also with the plugin in tmux. For names in the tabs:
+
+```
+set -g @catppuccin_window_text " #W"
+set -g @catppuccin_window_current_text " #W"
+```
+
 The theme is **not** applied when
 
 - the configuration sets `@pwsh_tmux_theme` to `none` (or `off`, `no`, `false`, `0`, in any

@@ -355,6 +355,10 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
   events of up to 4 ms at once and checks the names between them in the same way; before
   0.5.8 it checked only after the burst, and on macOS renamed 3 to 5 of 64 such windows
   where tmux renamed 60 to 62 (49 of 64 with the check between reads, in the same run).
+  What is left is how often the whole echo comes in one read, which neither renames: on
+  macOS every window whose echo came in pieces was renamed (327 of 327) and none whose
+  echo came in one (57), and tmux 3.8 followed the same rule. On Linux the two rename
+  alike (busybox ash 58 of 80 in tmux 3.8, 59 here; bash 38 and 44).
   Popup titles (`display-popup -T`) and floating-pane titles (`new-pane -T`, as
   `select-pane -T`) go through clean_name only where 3.8 has it: a popup title never, so it
   keeps backslashes on both; a floating pane's title as above. The other escapes (tab,
