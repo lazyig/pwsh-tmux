@@ -1,4 +1,4 @@
-//! Mouse input, following tmux 3.6 (server_client_check_mouse and friends).
+//! Mouse input, following tmux 3.8a (server_client_check_mouse and friends).
 //!
 //! A terminal mouse report is classified into a key such as `MouseDown1Pane`,
 //! `SecondClick1Pane`, `MouseDrag1Border` or `MouseDragEnd1StatusDefault`. That key is
