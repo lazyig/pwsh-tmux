@@ -821,26 +821,7 @@ impl Server {
         }
         match input {
             Input::Key(k, raw) => self.handle_key(cid, k, raw),
-            Input::Mouse(m, _) => {
-                if m.kind == keys::MouseKind::Move && self.clients.get(&cid).is_some_and(|c| c.prompt.is_none() && c.overlay.is_none()) {
-                    if let Some(sid) = self.client_session(cid).filter(|s| self.opt_session_on(Some(*s), "focus-follows-mouse")) {
-                        let wid = self.sessions[&sid].active_window();
-                        let top = self.opt_session_str(Some(sid), "status-position") == "top";
-                        let offset = if top { self.status_lines(Some(sid)) } else { 0 };
-                        if let Some(y) = m.y.checked_sub(offset) {
-                            if let Some((pane, _)) = self.rects(wid).0.iter().find(|(_, r)| {
-                                let r = self.content_rect(wid, *r); m.x >= r.x && m.x < r.right() && y >= r.y && y < r.bottom()
-                            }).copied().filter(|(p, _)| *p != self.windows[&wid].active) {
-                                // server_client_check_mouse: a pane other than the active one,
-                                // then the borders and status (server-client.c:1185-1192)
-                                self.select_pane(wid, pane);
-                                self.mark_window_dirty(wid);
-                            }
-                        }
-                    }
-                }
-                self.handle_mouse(cid, m)
-            },
+            Input::Mouse(m, _) => self.handle_mouse(cid, m),
             Input::Paste(data) => self.handle_paste(cid, data),
             Input::Unknown(raw) => {
                 // focus reports reach panes through pane-focus-in/out (only those that asked)

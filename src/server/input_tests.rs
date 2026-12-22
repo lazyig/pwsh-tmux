@@ -203,6 +203,45 @@ fn input_option_cursor_styles_prompt_keypad_and_focus_following() {
 }
 
 #[test]
+fn focus_follows_mouse_over_floating_and_panned_panes() {
+    let mut f = fixture(); let pane = f.pane;
+    f.opts_session.set("mouse", "on".into()); f.opts_session.set("focus-follows-mouse", "on".into());
+    let wid = f.window_of(pane).unwrap();
+    let motion = |x, y| keys::Input::Mouse(keys::Mouse { kind: keys::MouseKind::Move, button: 0, x, y, mods: Mods::NONE }, vec![]);
+    // server_client_check_mouse selects the floating pane over a tiled one
+    run(&mut f, &["new-pane", "-d", "-x", "20", "-y", "5", "-X", "10", "-Y", "3"]);
+    let float = f.windows[&wid].panes().into_iter().find(|p| *p != pane).unwrap();
+    assert_eq!(f.windows[&wid].active, pane);
+    f.dispatch_input(1, motion(15, 5));
+    assert_eq!(f.windows[&wid].active, float);
+    f.dispatch_input(1, motion(60, 15));
+    assert_eq!(f.windows[&wid].active, pane);
+    // and in a window bigger than the client, the pane under the pointer in the view
+    run(&mut f, &["kill-pane", "-t", &format!("%{}", float)]);
+    run(&mut f, &["resize-window", "-x", "200", "-y", "23"]);
+    run(&mut f, &["split-window", "-h", "-d"]);
+    let right = f.windows[&wid].panes().into_iter().find(|p| *p != pane).unwrap();
+    run(&mut f, &["refresh-client", "-R", "100"]);
+    assert_eq!(f.view_offset(1).ox, 100);
+    f.dispatch_input(1, motion(30, 5));
+    assert_eq!(f.windows[&wid].active, right);
+}
+
+#[test]
+fn mouse_position_in_a_floating_pane_off_the_top_left() {
+    let mut f = fixture(); let pane = f.pane;
+    let wid = f.window_of(pane).unwrap();
+    run(&mut f, &["new-pane", "-d", "-x", "20", "-y", "5", "-X", "-5", "-Y", "-2"]);
+    let float = f.windows[&wid].panes().into_iter().find(|p| *p != pane).unwrap();
+    // the content is 18x3 at -4,-1 (cmd_mouse_at keeps the sign)
+    let at = |x, y| f.mouse_at(float, &super::mouse::MouseCtx { x, y, ..Default::default() }, false);
+    assert_eq!(at(0, 0), Some((4, 1)));
+    assert_eq!(at(13, 1), Some((17, 2)));
+    assert_eq!(at(14, 0), None);
+    assert_eq!(at(0, 2), None);
+}
+
+#[test]
 fn input_option_clipboard_request_buffer_and_off() {
     let mut f = fixture(); let pane = f.pane; let generation = f.panes[&pane].generation;
     f.clients.get_mut(&1).unwrap().features.add("clipboard");

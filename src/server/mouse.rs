@@ -311,6 +311,17 @@ impl Server {
             self.mouse_key(cid, key, ctx);
             return;
         }
+        // server_client_check_mouse: moving over a pane (tiled or floating) selects it
+        // with focus-follows-mouse
+        if ty == Type::Move && wh == Where::Pane {
+            if let (Some(sid), Some(wid), Some(pane)) = (ctx.sid, ctx.wid, ctx.pane) {
+                if self.windows.get(&wid).is_some_and(|w| w.active != pane) && self.opt_session_on(Some(sid), "focus-follows-mouse") {
+                    self.select_pane(wid, pane);
+                    self.mark_window_dirty(wid);
+                }
+            }
+        }
+        let c = self.clients.get_mut(&cid).unwrap();
         let key = match ty {
             Type::Move => format!("{mods}MouseMove{}", wh.name()),
             Type::Drag => {
@@ -426,7 +437,7 @@ impl Server {
                 }
             }
         }
-        let rects: Vec<(PaneId, Rect)> = self.rects(wid).0.into_iter().map(|(p, r)| (p, self.content_rect(wid, r))).collect();
+        let rects: Vec<(PaneId, Rect)> = self.rects(wid).0.into_iter().map(|(p, r)| (p, self.pane_content_rect(wid, p, r))).collect();
         // a pane's top status line goes before the bottom border of the pane above it
         if self.opt_window_str(Some(wid), "pane-border-status") == "top" {
             if let Some((pane, r)) = rects.iter().find(|(_, r)| r.y > 0 && py == r.y - 1 && x >= r.x && x <= r.right()) {
@@ -613,13 +624,21 @@ impl Server {
 
     /// Visible content rectangle of a pane in its window.
     pub fn pane_rect(&self, pane: PaneId) -> Option<Rect> {
+        let (x, y, w, h) = self.pane_offsets(pane)?;
+        Some(Rect { x: x.max(0) as u16, y: y.max(0) as u16, w, h })
+    }
+
+    /// Origin and size of a pane's content in its window (tmux wp->xoff, yoff, sx, sy):
+    /// a floating pane hanging off the left or top has a negative origin.
+    fn pane_offsets(&self, pane: PaneId) -> Option<(i32, i32, u16, u16)> {
         let wid = self.window_of(pane)?;
         if let Some(g) = self.pane_geom(wid, pane).filter(|_| self.shown_floating(wid, pane)) {
             let g = self.float_content(wid, pane, g);
-            return Some(Rect { x: g.x.max(0) as u16, y: g.y.max(0) as u16, w: g.w, h: g.h });
+            return Some((g.x, g.y, g.w, g.h));
         }
         let (rects, _) = self.rects(wid);
-        rects.into_iter().find(|(p, _)| *p == pane).map(|(_, r)| self.content_rect(wid, r))
+        let r = rects.into_iter().find(|(p, _)| *p == pane).map(|(p, r)| self.pane_content_rect(wid, p, r))?;
+        Some((r.x as i32, r.y as i32, r.w, r.h))
     }
 
     /// Pane-relative position of the event, or of the event before it (cmd_mouse_at).
@@ -629,11 +648,12 @@ impl Server {
         if m.statusat == Some(0) && y >= m.statuslines {
             y -= m.statuslines;
         }
-        let r = self.pane_rect(pane)?;
-        if x < r.x || x >= r.right() || y < r.y || y >= r.bottom() {
+        let (xoff, yoff, w, h) = self.pane_offsets(pane)?;
+        let (x, y) = (x as i32 - xoff, y as i32 - yoff);
+        if x < 0 || x >= w as i32 || y < 0 || y >= h as i32 {
             return None;
         }
-        Some((x - r.x, y - r.y))
+        Some((x as u16, y as u16))
     }
 
     /// Deliver a mouse key to a pane (window_pane_key): its mode, or the application.
