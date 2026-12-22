@@ -1,9 +1,11 @@
 # tmux compatibility
 
-## Baseline: tmux 3.8
+## Baseline: tmux 3.8a
 
-The compatibility baseline is **tmux 3.8**, the latest release: configs, themes and scripts
-written for 3.8 should behave the same. The baseline was previously tmux 3.6a; that
+The compatibility baseline is **tmux 3.8a**, the latest release: configs, themes and
+scripts written for 3.8 and 3.8a should behave the same, and `#{version}` is `3.8a`. The
+3.8a bug-fix release is covered in [What tmux 3.8a changed](#what-tmux-38a-changed); the
+checks below were made against 3.8. The baseline was previously tmux 3.6a; that
 investigation is kept below under [Earlier baseline: tmux 3.6a](#earlier-baseline-tmux-36a).
 The [3.8 C source](https://github.com/tmux/tmux/tree/3.8) is the authority for defaults
 and edge cases.
@@ -38,6 +40,26 @@ The last full Linux run of `cargo test --release` passed 667 tests (unit 439, at
 commands 130, grid_metadata 10, input_options 2, interactive 53, modes 29, ssh 1; the
 ui_compat test is ignored). The fixes from the last audit round were checked for Windows
 with `cargo check --target x86_64-pc-windows-gnu --tests` only, not run there.
+
+## What tmux 3.8a changed
+
+[3.8a](https://github.com/tmux/tmux/blob/3.8a/CHANGES) (34 commits after 3.8) was compared
+commit by commit. Followed: completion of option, hook and layout names after a prompt's
+first word; the light theme's default black and white swapped; `new-pane -Z` zooms a new
+floating pane; `select-layout -E` spreads nested split cells; an empty pane's `#{pane_tty}`
+stays empty after `respawn-pane`; attributes in the terminal's `ncv` are left out of
+coloured cells; a status line menu for another window opens in the current one; a tree
+mode menu does nothing once the client that opened it has gone; display-panes shows a
+pane's mode and copy mode keeps its position and selection under another mode; keys that
+arrive in one read with the key that opens a prompt, menu or pane prompt go to it (the
+upstream `regress/key-batch.sh` passes); the padding after a wide character or a tab takes
+no columns when lines are rewrapped (`capture-pane -R` shows it as `(0,0,)`).
+Not applicable: the window size query timeout (pwsh-tmux sends no `18t`/`14t`), crashes
+in menus over dead panes and in tree mode kills (not possible in this design), wide
+characters and deferred redraws around popups and menu overlap (frames are composed
+whole), and the bold bright palette (pane-colours and OSC 4 palettes are not
+implemented). Left: a pane narrower than one tab shows the text after the tab at the
+start of the next row, where tmux keeps it off the screen until the pane is widened.
 
 ## What tmux 3.7 and 3.8 added, now supported
 

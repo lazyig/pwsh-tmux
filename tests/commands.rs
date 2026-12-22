@@ -580,7 +580,7 @@ fn keys_config_and_capture() {
     ctx.ok(&["source-file", &dir.join("main.conf").to_string_lossy()]);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(ctx.fmt("k", "#{@mod} #{@inner} #{@inner_if} #{@after}"), "sub inner.conf yes main.conf");
-    assert_eq!(ctx.fmt("k", "[#{current_file}] #{version}"), "[] 3.8");
+    assert_eq!(ctx.fmt("k", "[#{current_file}] #{version}"), "[] 3.8a");
     // send-keys variants and capture-pane
     ctx.wait_prompt("k");
     ctx.ok(&["send-keys", "-t", "k", "-l", "echo literal-Enter"]);

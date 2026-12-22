@@ -4,7 +4,7 @@ A terminal multiplexer that follows tmux's commands, key bindings, options, form
 config syntax, written in Rust for **Windows** (ConPTY + named pipes) and **Linux/Unix**
 (pty + Unix sockets). The default shell is PowerShell (`pwsh`, falling back to
 `powershell.exe` on Windows; `pwsh`, then `$SHELL` on Unix). The compatibility baseline is
-**tmux 3.8**; [COMPATIBILITY.md](COMPATIBILITY.md) describes how it is checked and lists the
+**tmux 3.8a**; [COMPATIBILITY.md](COMPATIBILITY.md) describes how it is checked and lists the
 intentional and known differences.
 
 > [!IMPORTANT]

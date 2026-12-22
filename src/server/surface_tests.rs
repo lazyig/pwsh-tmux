@@ -267,7 +267,7 @@ fn replies(style: u16, input: &[u8]) -> String {
 #[test]
 fn pane_query_replies() {
     // XTVERSION
-    assert_eq!(replies(0, b"\x1b[>q"), "\x1bP>|tmux 3.8\x1b\\");
+    assert_eq!(replies(0, b"\x1b[>q"), "\x1bP>|tmux 3.8a\x1b\\");
     // DECRQM, private modes: set, reset, permanently reset (3) and unknown
     assert_eq!(replies(0, b"\x1b[?1h\x1b[?1$p\x1b[?3$p\x1b[?6$p\x1b[?7$p\x1b[?25$p\x1b[?9999$p"), "\x1b[?1;1$y\x1b[?3;4$y\x1b[?6;2$y\x1b[?7;1$y\x1b[?25;1$y\x1b[?9999;0$y");
     assert_eq!(replies(0, b"\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?1049h\x1b[?1000$p\x1b[?1006$p\x1b[?2004$p\x1b[?1049$p\x1b[?1004$p\x1b[?2026$p"),

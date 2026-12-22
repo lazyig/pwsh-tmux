@@ -1818,7 +1818,7 @@ pub enum ClientItem {
 }
 
 /// The tmux release whose behaviour this server matches (`#{version}`).
-pub const TMUX_VERSION: &str = "3.8";
+pub const TMUX_VERSION: &str = "3.8a";
 
 pub struct Queue {
     pub cmds: VecDeque<Vec<String>>,
