@@ -4707,3 +4707,20 @@ fn binary_buffers_reach_stdout_unchanged() {
     assert!(!out.status.success());
     assert_eq!(out.stdout, data);
 }
+
+/// capture-pane's -S and -E are formats, and one that is not a number up to SHRT_MAX is
+/// the default (cmd_capture_pane_history).
+#[test]
+fn capture_pane_range_arguments_are_formats_with_a_default() {
+    let ctx = Ctx::new("caprange");
+    ctx.ok(&["new-session", "-d", "-s", "r", "-x", "20", "-y", "4", "seq 1 10; sleep 100"]);
+    let capture = |range: &[&str]| ctx.ok(&[&["capture-pane", "-p", "-t", "r"][..], range].concat());
+    wait_for("output", || capture(&[]).contains("10"));
+    let screen = capture(&[]);
+    for bad in ["40000", "99999999999999999999", "x", "#{nothing}"] {
+        assert_eq!(capture(&["-S", bad]), screen, "-S {bad}");
+        assert_eq!(capture(&["-E", bad]), screen, "-E {bad}");
+    }
+    assert_eq!(capture(&["-S", "-#{pane_height}"]), capture(&["-S", "-4"]));
+    assert_eq!(capture(&["-S", "-4"]).lines().count(), 8);
+}

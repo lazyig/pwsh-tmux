@@ -3726,15 +3726,17 @@ impl Server {
                         (screen.history_rows_len() as i64, screen.scrollback_len() as i64)
                     };
                     let rows = total - hist;
-                    let parse = |v: Option<&str>, default: i64| -> i64 {
-                        match v {
+                    // args_strtonum_and_expand(INT_MIN, SHRT_MAX): a format, the default
+                    // when it is not such a number ("-" is the top, or for -E the end)
+                    let parse = |flag: char, default: i64| -> i64 {
+                        match o.get(flag) {
                             Some("-") => i64::MIN,
-                            Some(s) => s.parse().unwrap_or(default),
+                            Some(s) => crate::options::strtonum(&self.expand(tt, ctx.client, s), i32::MIN.into(), i16::MAX.into()).unwrap_or(default),
                             None => default,
                         }
                     };
-                    let start = parse(o.get('S'), 0);
-                    let end = parse(o.get('E'), rows - 1);
+                    let start = parse('S', 0);
+                    let end = parse('E', rows - 1);
                     let to_abs = |v: i64| -> i64 { if v == i64::MIN { 0 } else { (hist + v).clamp(0, total - 1) } };
                     let (mut a, mut b) = (to_abs(start), if o.get('E') == Some("-") { total - 1 } else { to_abs(end) });
                     if b < a {
