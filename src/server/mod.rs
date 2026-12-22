@@ -2031,6 +2031,17 @@ pub struct Server {
     pub ext: crate::ext::State,
 }
 
+/// A failed accept() (tmux server_accept): out of file descriptors, the connection stays
+/// pending and accepting again at once would spin, so wait a second first. This runs on
+/// the accept thread.
+fn accept_failed(e: &io::Error) {
+    log(&format!("accept failed: {e}"));
+    #[cfg(unix)]
+    if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
 pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
     // stderr is /dev/null for the detached server: keep panics in the log
     std::panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
@@ -2063,7 +2074,7 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
     ipc::serve(listener, move |conn| match conn {
         Ok(s) => atx.send(Event::Conn(s)).is_ok(),
         Err(e) => {
-            log(&format!("accept failed: {e}"));
+            accept_failed(&e);
             true
         }
     });
@@ -5986,6 +5997,23 @@ fn signal_number(_name: &str) -> Option<i32> {
     None
 }
 
+
+#[cfg(all(test, unix))]
+mod accept_tests {
+    use super::*;
+
+    #[test]
+    fn accept_waits_a_second_when_out_of_descriptors() {
+        for code in [libc::EMFILE, libc::ENFILE] {
+            let at = Instant::now();
+            accept_failed(&io::Error::from_raw_os_error(code));
+            assert!(at.elapsed() >= Duration::from_secs(1), "no pause after error {code}");
+        }
+        let at = Instant::now();
+        accept_failed(&io::Error::from_raw_os_error(libc::ECONNABORTED));
+        assert!(at.elapsed() < Duration::from_secs(1));
+    }
+}
 
 #[cfg(test)]
 mod log_tests {
