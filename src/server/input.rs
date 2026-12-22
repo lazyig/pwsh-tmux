@@ -2300,22 +2300,33 @@ impl Server {
         self.prompt_done_key(cid, pr);
     }
 
-    /// prompt_replace_complete: Tab completes a command name at the start of
-    /// the prompt to the longest common prefix of the matches, or keeps the
-    /// matches for drawing after the input when there is nothing to add.
+    /// prompt_replace_complete: Tab completes the word at the cursor to the
+    /// longest common prefix of the matches, or keeps the matches for drawing
+    /// after the input when there is nothing to add. The matches
+    /// (prompt_complete_commands) are command names and aliases, and after the
+    /// first word also option and hook names and layout names (tmux 3.8a).
     fn prompt_complete(&self, pr: &mut Prompt) -> bool {
         let Some((first, last)) = prompt_word_bounds(pr) else { return false };
         let word: String = pr.input[first..last].iter().collect();
-        if word.len() >= 64 || pr.history_type != 0 || first != 0 || word.is_empty() {
+        if word.len() >= 64 || pr.history_type != 0 || word.is_empty() {
             return false;
         }
-        let mut list: Vec<String> = super::cmds::command_names().filter(|n| n.starts_with(&word)).map(String::from).collect();
+        let mut list: Vec<String> = Vec::new();
+        // (prompt_complete_add: each once)
+        let mut add = |name: &str| {
+            if name.starts_with(&word) && !list.iter().any(|l| l == name) {
+                list.push(name.to_string());
+            }
+        };
+        super::cmds::command_names().for_each(&mut add);
         for (_, alias) in self.opts_server.array_items("command-alias") {
             if let Some((name, _)) = alias.split_once('=') {
-                if name.starts_with(&word) && !list.iter().any(|l| l == name) {
-                    list.push(name.to_string());
-                }
+                add(name);
             }
+        }
+        if first != 0 {
+            crate::options::DEFS.iter().map(|d| d.name).chain(crate::options::HOOKS.iter().map(|h| h.0)).for_each(&mut add);
+            crate::layout::PRESETS.iter().for_each(|l| add(l));
         }
         if list.is_empty() {
             return false;

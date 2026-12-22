@@ -548,7 +548,6 @@ pub fn neighbour(panes: &[(PaneId, Rect)], from: PaneId, dir: Dir, cursor: (u16,
 // ---- layout presets, editing and tmux layout strings ------------------------
 
 /// Names accepted by [`preset`], in tmux's `next-layout` order.
-#[allow(dead_code)] // wired up by the command layer
 pub const PRESETS: [&str; 7] = [
     "even-horizontal", "even-vertical", "main-horizontal", "main-horizontal-mirrored",
     "main-vertical", "main-vertical-mirrored", "tiled",

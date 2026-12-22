@@ -2735,3 +2735,32 @@ fn clear_on_attach_change_reaches_the_attached_client_for_its_detach() {
     run(&mut f, &["set", "-g", "clear-on-attach", "on"]);
     assert!(screens(&f).is_empty());
 }
+
+#[test]
+fn tab_completes_option_and_layout_names_after_the_first_word() {
+    // prompt_complete_commands (tmux 3.8a, issue 5731): commands and aliases for every
+    // word, and after the first also option (with hook) names and layout names
+    let mut f = fixture();
+    let complete = |f: &mut Fixture, typed: &[u8]| -> (String, Vec<String>) {
+        f.handle_input(1, b"\x02:");
+        f.handle_input(1, typed);
+        f.handle_input(1, b"\t");
+        let pr = f.clients[&1].prompt.as_ref().expect("prompt");
+        let out = (pr.input.iter().collect(), pr.complete.clone());
+        f.dispatch_input(1, keys::Input::Key(Key::plain(KeyCode::Escape), vec![27]));
+        out
+    };
+    assert_eq!(complete(&mut f, b"set status-j").0, "set status-justify ");
+    assert_eq!(complete(&mut f, b"set status-l").0, "set status-left"); // -length, -style
+    assert_eq!(complete(&mut f, b"selectl main-h").0, "selectl main-horizontal");
+    assert_eq!(complete(&mut f, b"set-hook -g after-sel").0, "set-hook -g after-select-");
+    // a command name is also completed after the first word (as tmux does)
+    assert_eq!(complete(&mut f, b"bind x new-w").0, "bind x new-window ");
+    // the first word is a command name only
+    assert_eq!(complete(&mut f, b"even-h").0, "even-h");
+    assert_eq!(complete(&mut f, b"status-l").0, "status-l");
+    // matches are listed once each, sorted
+    let (input, list) = complete(&mut f, b"set main-");
+    assert_eq!(input, "set main-");
+    assert_eq!(list, ["main-horizontal", "main-horizontal-mirrored", "main-pane-height", "main-pane-width", "main-vertical", "main-vertical-mirrored"]);
+}
