@@ -1368,25 +1368,139 @@ fn automatic_names_have_no_linked_windows_or_window_loop() {
     assert_eq!(f.expand(vars::Target::default(), None, "a#{S:s}b#{P:p}c"), format!("a{}b", "s".repeat(sessions)));
 }
 
+// regress/key-batch.sh: the keys read together with the one that opens a prompt, a pane
+// prompt or a menu still reach it (tmux 3.8a, issue 5782)
+
+fn window_name(f: &Fixture) -> String {
+    f.windows[&f.client_window(1).unwrap()].name.clone()
+}
+
+/// A fresh window name, then one read of `keys`.
+fn typed(f: &mut Fixture, keys: &[u8]) -> String {
+    run(f, &["rename-window", "original"]);
+    f.handle_input(1, keys);
+    assert!(f.client_items.is_empty() && f.clients[&1].prompt.is_none());
+    window_name(f)
+}
+
 #[test]
-fn keys_of_one_read_wait_behind_the_prompt_one_of_them_opens() {
-    // server_client_handle_key0 takes every key of a read before the client's queue runs
-    // any: C-b : opens a prompt that waits (CMD_RETURN_WAIT), and the keys read with it
-    // are items behind it in the client's queue, not keys for the prompt
+fn keys_of_one_read_reach_the_prompt_one_of_them_opens() {
     let mut f = fixture();
-    f.handle_input(1, b"\x02:abc\r");
-    assert_eq!(f.clients[&1].prompt.as_ref().map(|p| p.input.len()), Some(0));
-    assert_eq!(f.client_items.get(&1).map(|q| q.len()), Some(4));
-    // a later read goes to the prompt (handled at once, the queue may be blocked)
-    f.handle_input(1, b"x");
-    assert_eq!(f.clients[&1].prompt.as_ref().map(|p| p.input.iter().collect::<String>()), Some("x".into()));
-    // the prompt closes: its queue goes on, then the keys waiting behind it
     f.pane_input.try_iter().for_each(drop);
-    f.handle_input(1, b"\x03");
-    assert!(f.clients[&1].prompt.is_none());
-    assert!(f.client_items.is_empty());
-    let typed: Vec<u8> = f.pane_input.try_iter().flatten().collect();
-    assert_eq!(typed, b"abc\r");
+    assert_eq!(typed(&mut f, b"\x02,name\r"), "originalname");
+    run(&mut f, &["bind-key", "-n", "C-y", "confirm-before", "rename-window confirmed"]);
+    assert_eq!(typed(&mut f, b"\x19y"), "confirmed");
+    run(&mut f, &["bind-key", "-n", "C-y", "display-menu", "-T", "menu", "A", "a", "rename-window picked"]);
+    assert_eq!(typed(&mut f, b"\x19a"), "picked");
+    run(&mut f, &["bind-key", "-n", "C-p", "command-prompt -P 'rename-window \"p%%\"'"]);
+    assert_eq!(typed(&mut f, b"\x10abc\r"), "pabc");
+    // a command after the prompt in the same binding runs after its answer
+    run(&mut f, &["bind-key", "-n", "C-o", "command-prompt 'rename-window A' ; rename-window B"]);
+    assert_eq!(typed(&mut f, b"\x0fx\r"), "B");
+    // a key after the Enter that answers is not the prompt's
+    run(&mut f, &["bind-key", "-n", "C-a", "command-prompt 'rename-window A'"]);
+    run(&mut f, &["bind-key", "-n", "z", "rename-window Y"]);
+    assert_eq!(typed(&mut f, b"\x01abc\rz"), "Y");
+    assert!(f.pane_input.try_recv().is_err());
+}
+
+#[test]
+fn a_key_that_ends_a_numeric_prompt_runs_after_its_command() {
+    let mut f = fixture();
+    run(&mut f, &["bind-key", "-n", "l", "rename-window L"]);
+    run(&mut f, &["bind-key", "-n", "C-n", "command-prompt -N 'rename-window \"n%%\"'"]);
+    assert_eq!(typed(&mut f, b"\x0e3l"), "L");
+    run(&mut f, &["bind-key", "-n", "C-g", "command-prompt -P -N 'rename-window \"g%%\"'"]);
+    assert_eq!(typed(&mut f, b"\x073l"), "L");
+    let order = |f: &mut Fixture, key: &str, binding: &str, keys: &[u8]| {
+        run(f, &["set-option", "-g", "@order", ""]);
+        run(f, &["set-option", "-g", "@count", "none"]);
+        run(f, &["bind-key", "-n", key, binding]);
+        f.handle_input(1, keys);
+        f.opts_session.get("@order").unwrap_or_default().to_string()
+    };
+    run(&mut f, &["bind-key", "-n", "l", "set-option -gF @order \"#{@order}[#{@count}]l\""]);
+    run(&mut f, &["bind-key", "-n", "h", "set-option -gF @order \"#{@order}h\""]);
+    assert_eq!(order(&mut f, "C-k", "command-prompt -N 'set-option -g @count \"%%\"'", b"\x0b3lh"), "[3]lh");
+    let binding = "command-prompt -N 'set-option -g @count %%' ; set-option -gF @order \"#{@order}b#{@count}\"";
+    assert_eq!(order(&mut f, "C-w", binding, b"\x173lh"), "b3[3]lh");
+    // the key and those after it reach the pane in order, after the queued commands
+    f.pane_input.try_iter().for_each(drop);
+    order(&mut f, "C-e", "command-prompt -N 'set-option -g @count %%' ; send-keys -l B", b"\x053xy");
+    assert_eq!(f.pane_input.try_iter().flatten().collect::<Vec<u8>>(), b"Bxy");
+}
+
+#[test]
+fn an_unused_mouse_key_neither_loops_nor_overtakes_the_commands_queued() {
+    let mut f = fixture();
+    run(&mut f, &["set-option", "-g", "mouse", "on"]);
+    run(&mut f, &["bind-key", "-n", "C-y", "command-prompt -b 'set-option -g @bg 1'"]);
+    f.handle_input(1, b"\x19\x1b[<0;10;5M");
+    f.handle_input(1, b"\r");
+    assert!(f.clients[&1].prompt.is_none() && f.client_items.is_empty());
+    // a release is not for the status prompt: it waits for the prompt to close
+    let release: &[u8] = b"\x1b[<0;10;5m";
+    run(&mut f, &["set-option", "-g", "@order", ""]);
+    run(&mut f, &["bind-key", "-n", "MouseUp1Pane", "set-option -gF @order \"#{@order}r\""]);
+    run(&mut f, &["bind-key", "-n", "C-r", "command-prompt 'set-option -gF @order \"#{@order}a\"' ; set-option -gF @order '#{@order}b'"]);
+    f.handle_input(1, &[b"\x12", release, b"\r"].concat());
+    assert_eq!(f.opts_session.get("@order"), Some("abr"));
+    run(&mut f, &["set-option", "-g", "@order", ""]);
+    let rebind = "bind-key -n MouseUp1Pane \"set-option -gF @order \\\"#{@order}q\\\"\"";
+    run(&mut f, &["bind-key", "-n", "C-s", &format!("command-prompt '{rebind}'")]);
+    f.handle_input(1, &[b"\x13", release, b"\r"].concat());
+    assert_eq!(f.opts_session.get("@order"), Some("q"));
+}
+
+#[test]
+fn keys_send_keys_k_queued_reach_the_prompt_one_of_them_opens() {
+    // server_client_handle_key0 marks injected keys too (CMDQ_KEY): behind a prompt in
+    // the queue send-keys runs in, they are offered to it
+    let mut f = fixture();
+    let client = f.clients[&1].name();
+    run(&mut f, &["bind-key", "-n", "C-t", "command-prompt -N 'set-option -g @count \"%%\"'"]);
+    run(&mut f, &["send-keys", "-K", "-c", &client, "C-t", "3", "Enter"]);
+    assert_eq!(f.opts_session.get("@count"), Some("3"));
+    assert!(f.prompt_waits.is_empty() && f.key_events.is_empty());
+    // and one the prompt does not use runs after it, ahead of the keys typed since
+    run(&mut f, &["bind-key", "-n", "l", "set-option -ga @count l"]);
+    run(&mut f, &["send-keys", "-K", "-c", &client, "C-t", "4", "l"]);
+    assert_eq!(f.opts_session.get("@count"), Some("4l"));
+    // from a binding of the client itself, and to a menu a binding opens
+    run(&mut f, &["bind-key", "-n", "F5", &format!("send-keys -K -c {client} C-t 5 Enter")]);
+    f.handle_input(1, b"\x1b[15~");
+    assert_eq!(f.opts_session.get("@count"), Some("5"));
+    run(&mut f, &["bind-key", "-n", "C-y", "display-menu -T menu A a 'set-option -g @count menu'"]);
+    run(&mut f, &["send-keys", "-K", "-c", &client, "C-y", "a"]);
+    assert_eq!(f.opts_session.get("@count"), Some("menu"));
+    assert!(f.key_events.is_empty());
+}
+
+#[test]
+fn a_paste_read_with_the_key_that_opens_a_prompt_goes_to_it_in_its_place() {
+    // tmux's pasted keys are keys of their own in the queue (CMDQ_KEY), PasteStart first
+    let mut f = fixture();
+    f.pane_input.try_iter().for_each(drop);
+    assert_eq!(typed(&mut f, b"\x02,-\x1b[200~XY\x1b[201~z\r"), "original-XYz");
+    assert!(f.pane_input.try_recv().is_err());
+    // a pasted Enter answers, and what follows it are plain keys for the pane
+    assert_eq!(typed(&mut f, b"\x02,\x1b[200~P\rQR\x1b[201~s"), "originalP");
+    assert_eq!(f.pane_input.try_iter().flatten().collect::<Vec<u8>>(), b"QRs");
+}
+
+#[test]
+fn a_copy_mode_jump_takes_the_character_read_with_its_key() {
+    // the jump is a command-prompt -1 in tmux's copy-mode bindings
+    let mut f = fixture();
+    let pane = f.pane;
+    let g = f.panes[&pane].generation;
+    f.pane_data(pane, g, b"abcxdef\r");
+    run(&mut f, &["set-window-option", "-g", "mode-keys", "vi"]);
+    run(&mut f, &["copy-mode"]);
+    f.handle_input(1, b"0fx");
+    let Some(PaneMode::Copy(cm)) = f.panes[&pane].mode.as_ref() else { panic!("not in copy mode") };
+    assert!(!cm.waiting_for_key());
+    assert_eq!(f.expand_for_pane(pane, "#{copy_cursor_x}"), "3");
 }
 
 #[test]

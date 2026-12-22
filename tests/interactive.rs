@@ -61,6 +61,17 @@ fn readonly_terminal_blocks_keys_paste_mouse_and_shared_resize() {
 }
 
 #[test]
+fn keys_sent_with_the_key_that_opens_a_prompt_go_to_it() {
+    // regress/key-batch.sh (tmux 3.8a, issue 5782): one write of C-b , text Enter
+    let ctx = Ctx::new("keybatch");
+    let t = start(&ctx, "b");
+    ctx.ok(&["set", "-g", "automatic-rename", "off"]);
+    ctx.ok(&["rename-window", "-t", "b", "original"]);
+    t.send(b"\x02,name\r");
+    wait_for("renamed", || ctx.fmt("b", "#W") == "originalname");
+}
+
+#[test]
 fn prompt_rename_and_status() {
     let ctx = Ctx::new("prompt");
     let t = start(&ctx, "p");
@@ -71,8 +82,6 @@ fn prompt_rename_and_status() {
     wait_for("rename via prompt", || ctx.fmt("p", "#W") == "from-prompt");
     t.wait_screen("status shows name", |s| s.contains("0:from-prompt*"));
     // C-b , prompts with the current name pre-filled; C-u clears it
-    // (keys read with the key that opens a prompt wait behind it until it closes, as in
-    // tmux: each is typed once its prompt shows, so a loaded host cannot join them)
     t.prefix(b",");
     wait_for("rename-window prompt", || t.row(29).starts_with("(rename-window)"));
     t.send(b"\x15renamed\r");
@@ -145,10 +154,8 @@ fn copy_mode_keys_and_paste() {
     t.prefix(b"[");
     wait_for("copy mode", || ctx.fmt("c", "#{pane_in_mode}") == "1");
     t.wait_screen("indicator", |s| s.contains("[0/"));
-    // (tmux queues every key of one read before any of them runs, so the keys typed in
-    // the same read as the key opening a prompt wait behind it: they are typed apart)
-    t.send(b"?");
-    t.send(b"alpha-beta\r");
+    // (the search text typed with the key that opens its prompt goes into it)
+    t.send(b"?alpha-beta\r");
     t.send(b" ");
     t.send(b"e");
     t.send(b"\r");
@@ -865,69 +872,61 @@ fn send_keys_k_waits_for_a_command_prompt_its_keys_open() {
     // tmux 3.8: send-keys -K inserts the key handling after itself in its own queue
     // (server_client_handle_key_after), so the bound commands run in the sending
     // client's queue. C-b : is command-prompt without -b, which waits (CMD_RETURN_WAIT)
-    // until the prompt closes, so the sending command returns only then, and keys after
-    // it wait behind the prompt (they are not typed into it, nor handled before it opens).
-    // Menus and modes do not wait.
+    // until the prompt closes, so the sending command returns only then. The keys after
+    // it are offered to the prompt (tmux 3.8a, CMDQ_PROMPT). Menus and modes do not wait.
     let ctx = Ctx::new("sendk-wait");
     let t = start(&ctx, "w");
     ctx.short_prompt("w");
     let client = ctx.ok(&["list-clients", "-F", "#{client_name}"]).trim().to_string();
     let quiet = || std::process::Stdio::null();
     ctx.ok(&["bind-key", "-n", "F9", "set", "-g", "@after", "yes"]);
+    // F9 is the prompt's too, though it does nothing with it: its binding does not run
     let mut waiting = ctx.command().args(["send-keys", "-K", "-c", &client, "C-b", ":", "F9"]).stdout(quiet()).stderr(quiet()).spawn().unwrap();
     wait_for("prompt open", || t.row(29).starts_with(':'));
     std::thread::sleep(Duration::from_millis(300));
     assert!(waiting.try_wait().unwrap().is_none(), "send-keys -K returned while its prompt was open");
-    assert_eq!(ctx.fmt("w", "[#{@after}]"), "[]");
     // the attached client still types into the prompt; then the queue goes on
     t.send(b"set -g @typed yes\r");
     wait_for("send-keys -K returns", || waiting.try_wait().unwrap().is_some());
     assert!(waiting.wait().unwrap().success());
-    assert_eq!(ctx.fmt("w", "#{@typed} #{@after}"), "yes yes");
-    // closed by another command instead; then the keys behind it reach the pane
+    assert_eq!(ctx.fmt("w", "#{@typed} [#{@after}]"), "yes []");
+    // the keys after the prompt's are typed into it; closed by another command
     let mut waiting = ctx.command().args(["send-keys", "-K", "-c", &client, "C-b", ":", "Q", "Z", "Q"]).stdout(quiet()).stderr(quiet()).spawn().unwrap();
-    wait_for("prompt open", || t.row(29).starts_with(':'));
+    wait_for("keys typed into the prompt", || t.row(29).trim_end() == ":QZQ");
     std::thread::sleep(Duration::from_millis(300));
     assert!(waiting.try_wait().unwrap().is_none(), "send-keys -K returned while its prompt was open");
-    assert!(!ctx.capture("w").contains("QZQ"), "keys after the prompt were typed before it closed");
-    assert_eq!(t.row(29).trim_end(), ":");
     ctx.ok(&["send-keys", "-K", "-c", &client, "Escape"]);
     wait_for("send-keys -K returns", || waiting.try_wait().unwrap().is_some());
     assert!(waiting.wait().unwrap().success());
-    wait_for("keys typed after the prompt", || ctx.capture("w").contains("QZQ"));
     // the window menu does not wait
     ctx.ok(&["send-keys", "-K", "-c", &client, "C-b", "<"]);
     t.wait_screen("window menu", |s| s.contains("Kill"));
     ctx.ok(&["send-keys", "-K", "-c", &client, "Escape"]);
     t.wait_screen("menu closed", |s| !s.contains("Kill"));
+    assert!(!ctx.capture("w").contains("QZQ"), "the prompt's keys reached the pane");
 }
 
 #[test]
-fn send_keys_k_menus_and_prompts_a_binding_opens_do_not_take_the_later_keys() {
-    // tmux 3.8 server_client_handle_key0: an open menu, overlay or prompt takes a key at
-    // send-keys time; other keys wait in the queue and then go only to the key tables
-    // and the pane (server_client_key_callback). So a menu or a command-prompt -b that a
-    // binding in the same send-keys opens does not get the keys after it.
+fn send_keys_k_menus_and_prompts_a_binding_opens_take_the_later_keys() {
+    // tmux 3.8a server_client_key_callback checks again, when the queue reaches a key,
+    // for what takes keys (server_client_handle_key0 with check set). So a menu or a
+    // command-prompt -b that a binding in the same send-keys opens gets the keys after it.
     let ctx = Ctx::new("sendk-later");
     let t = start(&ctx, "w");
     ctx.short_prompt("w");
     let client = ctx.ok(&["list-clients", "-F", "#{client_name}"]).trim().to_string();
     ctx.ok(&["send-keys", "-K", "-c", &client, "C-b", "<", "Q", "Z", "Q"]);
     t.wait_screen("window menu", |s| s.contains("Kill"));
-    wait_for("keys after the menu reach the pane", || ctx.capture("w").contains("QZQ"));
-    t.wait_screen("menu still open", |s| s.contains("Kill"));
-    // the menu is open now, so it takes Escape at once
     ctx.ok(&["send-keys", "-K", "-c", &client, "Escape"]);
     t.wait_screen("menu closed", |s| !s.contains("Kill"));
     ctx.ok(&["bind-key", "-n", "F6", "command-prompt", "-b", "-p", "xx", "set -g @v '%%'"]);
     ctx.ok(&["bind-key", "-n", "F7", "set", "-g", "@f7", "yes"]);
     ctx.ok(&["send-keys", "-K", "-c", &client, "F6", "W", "Y", "E", "F7"]);
-    wait_for("keys after the prompt reach the pane", || ctx.capture("w").contains("WYE"));
-    wait_for("the binding after the prompt runs", || ctx.fmt("w", "#{@f7}") == "yes");
-    assert_eq!(t.row(29).trim_end(), "xx");
-    ctx.ok(&["send-keys", "-K", "-c", &client, "Escape"]);
-    t.wait_screen("prompt closed", |s| !s.lines().nth(29).is_some_and(|l| l.starts_with("xx")));
-    assert_eq!(ctx.fmt("w", "[#{@v}]"), "[]");
+    wait_for("keys after the prompt are typed into it", || t.row(29).trim_end() == "xx WYE");
+    ctx.ok(&["send-keys", "-K", "-c", &client, "Enter"]);
+    wait_for("answered", || ctx.fmt("w", "[#{@v}]") == "[WYE]");
+    assert_eq!(ctx.fmt("w", "[#{@f7}]"), "[]");
+    assert!(!ctx.capture("w").contains("QZQ") && !ctx.capture("w").contains("WYE"));
 }
 
 #[test]
@@ -1256,9 +1255,8 @@ fn display_prompt_label_then_input_and_command_mode_base_style() {
     };
     // tmux 3.8 prompt_layout: message-format is the label, the input follows it
     ctx.ok(&["set", "-t", "s", "message-format", "[#{message}]"]);
-    // (keys read with the key that opens a prompt wait behind it until it closes, as in
-    // tmux: the input is typed once the prompt shows, and the next prompt is opened once
-    // the last has closed, so a loaded host cannot join them)
+    // (the input is typed once the prompt shows, so that the label is seen alone first, and
+    // the next prompt is opened once the last has closed)
     let closed = || t.wait("prompt closed", || { let r = t.row(29); !r.contains("[:]") && !r.starts_with(':') });
     t.prefix(b":");
     t.wait("prompt", || t.row(29).starts_with("[:]"));
@@ -1419,15 +1417,16 @@ fn display_prompt_flags_completion_and_mouse_like_tmux_3_8() {
         ctx.ok(&a);
         std::thread::sleep(Duration::from_millis(150));
     };
-    // (keys this terminal sends and prompts another client opens are not ordered, nor are
-    // keys read with the key that opens a prompt, which wait behind it as in tmux: each
-    // waits for the last to be seen, so a loaded host cannot reorder or join them)
+    // (keys this terminal sends and prompts another client opens are not ordered: each
+    // waits for the last to be seen, so a loaded host cannot reorder them)
     // -N: a key that is not a digit runs the command and then goes to the pane
     t.send(b"echo ");
     wait_for("echo typed", || ctx.capture("s").contains("echo"));
-    prompt(&["-N", "-p", "num:", "display \"got [%%]\""]);
+    // (a message the command showed would be cleared by the z queued behind it, as in
+    // tmux 3.8a, so it sets an option)
+    prompt(&["-N", "-p", "num:", "set -g @num '%%'"]);
     t.send(b"12z");
-    wait_for("numeric done", || t.row(29).starts_with("got [12]"));
+    wait_for("numeric done", || ctx.fmt("s", "#{@num}") == "12");
     wait_for("z typed into the pane", || ctx.capture("s").contains("echo z"));
     let typed = ctx.fmt("s", "#{cursor_x},#{cursor_y}");
     t.send(b"\x15");
@@ -2113,22 +2112,26 @@ fn send_keys_k_keys_after_a_capturing_modal_pane_go_to_it() {
 
 #[test]
 fn send_keys_k_copy_mode_prompts_wait_in_the_queue() {
-    // copy mode's f (jump forward) is command-prompt -1 without -b: it waits, and the
-    // keys sent after it wait behind it instead of being the character to jump to
+    // copy mode's f (jump forward) is command-prompt -1 without -b: it waits, and is
+    // offered the keys sent after it (tmux 3.8a), so the next is the character to jump to
     let ctx = Ctx::new("sendk-copyprompt");
     let t = start(&ctx, "w");
     let client = only_client(&ctx);
     ctx.ok(&["set-option", "-g", "mode-keys", "vi"]);
-    let mut waiting = ctx.command().args(["send-keys", "-K", "-c", &client, "C-b", "[", "0", "f", "a", "j"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    ctx.ok(&["send-keys", "-K", "-c", &client, "C-b", "[", "0"]);
+    wait_for("copy mode", || ctx.fmt("w", "#{pane_in_mode}") == "1");
+    let y = ctx.fmt("w", "#{copy_cursor_y}");
+    ctx.ok(&["send-keys", "-K", "-c", &client, "f", "a", "j"]);
+    assert_ne!(ctx.fmt("w", "#{copy_cursor_y}"), y, "j after the jump did not move");
+    assert!(!t.contents().contains("(jump forward)"));
+    // with nothing after it, send-keys waits for the character, typed by another
+    let mut waiting = ctx.command().args(["send-keys", "-K", "-c", &client, "f"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
     t.wait_screen("jump prompt", |s| s.contains("(jump forward)"));
     std::thread::sleep(Duration::from_millis(300));
     assert!(waiting.try_wait().unwrap().is_none(), "send-keys -K returned while the jump prompt was open");
-    let y = ctx.fmt("w", "#{copy_cursor_y}");
-    // the prompt takes a key sent now; then the keys behind it run (j moves down)
     ctx.ok(&["send-keys", "-K", "-c", &client, "Escape"]);
     wait_for("send-keys -K returns", || waiting.try_wait().unwrap().is_some());
     assert_eq!(ctx.fmt("w", "#{pane_in_mode}"), "1");
-    assert_ne!(ctx.fmt("w", "#{copy_cursor_y}"), y, "j after the prompt did not move");
 }
 
 #[test]

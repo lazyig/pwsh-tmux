@@ -4737,8 +4737,9 @@ impl Server {
                     // (key tables, pane) when the queue reaches it, with its bound commands
                     // after it (they are the sending client's, and their output is its
                     // output). So a binding that waits (command-prompt) holds up the keys
-                    // after it and send-keys' client, and a menu or prompt a binding opens
-                    // does not get the keys after it, as in tmux.
+                    // after it and send-keys' client, while its prompt is offered them
+                    // (offer_keys), and a menu or pane prompt a binding opens takes them
+                    // when the queue reaches them (recheck_key), as in tmux.
                     // (the queue's own client: the one a key group's commands log)
                     let origin = ctx.log_client.or(ctx.client).or(ctx.reply).unwrap_or(cid);
                     let app = self.panes.get(&pane).is_some_and(|p| p.screen().application_cursor());
@@ -4757,7 +4758,7 @@ impl Server {
                                 continue;
                             }
                             self.key_event_seq += 1;
-                            self.key_events.insert(self.key_event_seq, KeyEvent { client: cid, pane, origin, key: key.clone(), mouse: mouse.clone() });
+                            self.key_events.insert(self.key_event_seq, KeyEvent { client: cid, pane, origin, key: key.clone(), mouse: mouse.clone(), offered: false });
                             items.insert(at, vec![KEY_EVENT.clone(), self.key_event_seq.to_string()]);
                             at += 1;
                         }

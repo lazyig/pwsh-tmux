@@ -165,7 +165,7 @@ impl Server {
     }
 
     /// Menus get the raw events (tmux menu_key_cb); true when the event was used.
-    fn mouse_overlay(&mut self, cid: ClientId, m: &Mouse) -> bool {
+    pub(super) fn mouse_overlay(&mut self, cid: ClientId, m: &Mouse) -> bool {
         let Some(c) = self.clients.get(&cid) else { return true };
         // a menu belongs to its window: every client on the window uses it (3.8), with the
         // event in window coordinates (server_client_handle_menu_key)
@@ -464,7 +464,7 @@ impl Server {
         // server_client_handle_key: the key callback is an item of the client's queue
         // (behind a command that waits); with nothing in it, it runs at once
         if self.client_busy(cid) {
-            self.client_append(cid, ClientItem::Mouse(key, ctx));
+            self.client_append(cid, ClientItem::Mouse(key, ctx, false));
         } else {
             self.mouse_key_now(cid, key, ctx);
         }

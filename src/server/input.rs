@@ -789,8 +789,9 @@ impl Server {
             None
         };
         // tty_keys_next takes every key of the read (server_client_handle_key0) before
-        // the client's queue runs them, so a prompt a key's binding opens does not get
-        // the keys after it in the same read: they wait behind the prompt in the queue
+        // the client's queue runs them. A prompt, menu or pane prompt a key's binding
+        // opens still gets the keys after it: they are offered to a waiting prompt
+        // (offer_keys) or rechecked as the queue reaches them (recheck_key)
         let reading = self.reading.replace(cid);
         for i in inputs {
             self.dispatch_input(cid, i);
@@ -857,7 +858,7 @@ impl Server {
                 }
                 // what cannot wait is done now, the rest goes in the client's queue
                 if !self.raw_input_taken_now(cid, &raw) {
-                    self.client_append(cid, ClientItem::Raw(raw));
+                    self.client_append(cid, ClientItem::Raw(raw, false));
                 }
             }
         }
@@ -871,7 +872,7 @@ impl Server {
     /// the queue reaches it, so after a PasteStart something took they are plain keys.
     fn handle_paste(&mut self, cid: ClientId, data: Vec<u8>) {
         if !self.keys_taken_now(cid) {
-            self.client_append(cid, ClientItem::Paste(data));
+            self.client_append(cid, ClientItem::Paste(data, false));
             return;
         }
         // a running popup or a pane capturing all keys takes the whole paste: in one
@@ -888,16 +889,7 @@ impl Server {
             self.send_paste_marker(cid, pane, false);
             return;
         }
-        let mut parser = keys::Parser::new();
-        let mut inputs = parser.feed(&data);
-        inputs.extend(parser.flush_pending());
-        let inputs: Vec<Input> = inputs.into_iter().flat_map(|i| match &i {
-            Input::Unknown(raw) => match unknown_csi_keys(raw) {
-                Some(keys) => keys.into_iter().map(|(k, raw)| Input::Key(k, raw)).collect(),
-                None => vec![i],
-            },
-            _ => vec![i],
-        }).collect();
+        let inputs = paste_inputs(&data);
         let pasting = self.handle_key_now(cid, Key::plain(PASTE_START), Vec::new(), false).is_some();
         let mut pasted = Vec::new();
         for i in inputs {
@@ -910,12 +902,12 @@ impl Server {
             match i {
                 Input::Key(k, raw) => {
                     if let Some((k, raw)) = self.handle_key_now(cid, k, raw, false) {
-                        if pasting { pasted.extend(raw); } else { self.client_append(cid, ClientItem::Key(k, raw)); }
+                        if pasting { pasted.extend(raw); } else { self.client_append(cid, ClientItem::Key(k, raw, false)); }
                     }
                 }
                 Input::Mouse(_, raw) | Input::Unknown(raw) | Input::Paste(raw) => {
                     if !self.raw_input_taken_now(cid, &raw) {
-                        if pasting { pasted.extend(raw); } else { self.client_append(cid, ClientItem::Raw(raw)); }
+                        if pasting { pasted.extend(raw); } else { self.client_append(cid, ClientItem::Raw(raw, false)); }
                     }
                 }
             }
@@ -924,8 +916,168 @@ impl Server {
         // was no paste start for the pane either)
         self.handle_key_now(cid, Key::plain(PASTE_END), Vec::new(), false);
         if pasting {
-            self.client_append(cid, ClientItem::Paste(pasted));
+            self.client_append(cid, ClientItem::Paste(pasted, false));
         }
+    }
+
+    /// A queued paste, which tmux has as keys of its own, PasteStart first: when what is
+    /// open now takes PasteStart, the items that go in the paste's place (its keys, plain
+    /// ones, and PasteEnd); else None and it stays a paste.
+    fn paste_keys(&mut self, cid: ClientId, data: &[u8], offered: bool) -> Option<Vec<ClientItem>> {
+        if self.recheck_key(cid, Key::plain(PASTE_START), Vec::new(), false, offered).is_some() {
+            return None;
+        }
+        let mut items: Vec<ClientItem> = paste_inputs(data).into_iter().map(|i| match i {
+            Input::Key(k, raw) => ClientItem::Key(k, raw, false),
+            Input::Mouse(_, raw) | Input::Unknown(raw) | Input::Paste(raw) => ClientItem::Raw(raw, false),
+        }).collect();
+        items.push(ClientItem::Key(Key::plain(PASTE_END), Vec::new(), false));
+        Some(items)
+    }
+
+    /// server_client_key_callback's check of a key the queue reached: what a command of
+    /// an earlier key opened takes it (server_client_handle_key0 with check set). A key
+    /// a waiting prompt was `offered` and did not use skips the prompts. None when taken.
+    fn recheck_key(&mut self, cid: ClientId, k: Key, raw: Vec<u8>, sent: bool, offered: bool) -> Option<(Key, Vec<u8>)> {
+        // (a read-only client skips all of it)
+        if self.client_is_readonly(Some(cid)) {
+            return Some((k, raw));
+        }
+        self.handle_key_check(cid, k, raw, sent, offered)
+    }
+
+    /// recheck_key for a mouse event: a popup, a menu, the status prompt (a button 1
+    /// press on its line) or a pane prompt (any) takes it. True when taken.
+    fn recheck_mouse(&mut self, cid: ClientId, m: Option<keys::Mouse>, offered: bool) -> bool {
+        let Some(m) = m else { return false };
+        let Some(c) = self.clients.get_mut(&cid) else { return true };
+        if c.is_readonly() { return false; }
+        if c.message.is_some() {
+            if c.message_ignore_keys { return true; }
+            c.message = None;
+            c.dirty = true;
+        }
+        if self.mouse_overlay(cid, &m) { return true; }
+        if offered { return false; }
+        if self.clients.get(&cid).is_some_and(|c| c.prompt.is_some()) && self.prompt_mouse(cid, &m) {
+            return true;
+        }
+        let Some(pane) = self.pane_prompt_target(cid) else { return false };
+        self.pane_prompt_mouse(cid, pane, &m);
+        true
+    }
+
+    /// An item of a client's queue the queue reached.
+    pub(super) fn run_client_item(&mut self, cid: ClientId, item: ClientItem) {
+        match item {
+            ClientItem::Key(k, raw, offered) => {
+                // (a PasteEnd nothing takes is dropped, as in handle_paste)
+                let marker = matches!(&k.code, c if *c == PASTE_START || *c == PASTE_END);
+                if let Some((k, raw)) = self.recheck_key(cid, k, raw, false, offered).filter(|_| !marker) {
+                    let name = keys::key_name(&k);
+                    self.handle_key_queued(cid, Some(k), &name, raw, false);
+                }
+            }
+            ClientItem::Mouse(key, ctx, offered) => {
+                if !self.recheck_mouse(cid, ctx.event, offered) {
+                    self.mouse_key_now(cid, key, ctx);
+                }
+            }
+            ClientItem::Paste(data, offered) => match self.paste_keys(cid, &data, offered) {
+                Some(items) => {
+                    let queue = self.client_items.entry(cid).or_default();
+                    for item in items.into_iter().rev() {
+                        queue.push_front(item);
+                    }
+                }
+                None => self.paste_now(cid, data),
+            },
+            ClientItem::Raw(raw, _) => {
+                if self.client_is_readonly(Some(cid)) || !self.raw_input_taken_now(cid, &raw) {
+                    self.raw_input_now(cid, raw);
+                }
+            }
+            ClientItem::Error(e) => self.set_error(cid, &e),
+            ClientItem::Queue(q) => self.run_queue(q),
+        }
+    }
+
+    /// cmdq_next behind a waiting command-prompt or confirm-before (CMDQ_PROMPT): the
+    /// first key of its queue not offered yet goes to what is open (the prompt, mostly).
+    /// A key that is used leaves the queue; one that is not keeps its place, to run after
+    /// the prompt has closed. The keys send-keys -K left in the waiting queue come first,
+    /// then what waits for the queue's client. One key for each prompt; true if any.
+    pub(super) fn offer_keys(&mut self) -> bool {
+        let waiting: Vec<(u64, Option<ClientId>)> = self.prompt_waits.iter().map(|w| (w.1, self.queue_owner(&w.3.ctx))).collect();
+        let mut any = false;
+        for (epoch, owner) in waiting {
+            if self.prompt_open(epoch) {
+                any |= self.offer_key_event(epoch) || owner.is_some_and(|c| self.offer_client_item(c));
+            }
+        }
+        any
+    }
+
+    /// offer_keys for the send-keys -K keys (KEY_EVENT items) of the queue waiting for
+    /// prompt `epoch`. False when it has none left to offer.
+    fn offer_key_event(&mut self, epoch: u64) -> bool {
+        let Some(q) = self.prompt_waits.iter().find(|w| w.1 == epoch).map(|w| &w.3) else { return false };
+        // (a command-line client that has gone: nothing of its queue runs)
+        if q.ctx.reply.or(q.ctx.client).is_some_and(|c| !self.clients.contains_key(&c)) {
+            return false;
+        }
+        let next = q.cmds.iter().filter(|c| c.first() == Some(&*KEY_EVENT))
+            .filter_map(|c| c.get(1)?.parse::<u64>().ok())
+            .find(|t| self.key_events.get(t).is_some_and(|ev| !ev.offered));
+        let Some(token) = next else { return false };
+        let ev = &self.key_events[&token];
+        let (cid, pane, key, mouse) = (ev.client, ev.pane, ev.key.clone(), ev.mouse.is_some());
+        let used = if !self.clients.contains_key(&cid) {
+            true
+        } else if mouse {
+            !self.client_is_readonly(Some(cid)) && self.handle_mouse_key_check(cid, false)
+        } else {
+            let app = self.panes.get(&pane).is_some_and(|p| p.screen().application_cursor());
+            let raw = keys::encode_key(&key, app);
+            self.recheck_key(cid, key, raw, true, false).is_none()
+        };
+        if used {
+            self.key_events.remove(&token);
+            let token = token.to_string();
+            if let Some(w) = self.prompt_waits.iter_mut().find(|w| w.1 == epoch) {
+                w.3.cmds.retain(|c| c.first() != Some(&*KEY_EVENT) || c.get(1) != Some(&token));
+            }
+        } else if let Some(ev) = self.key_events.get_mut(&token) {
+            ev.offered = true;
+        }
+        true
+    }
+
+    /// offer_keys for what waits in a client's queue: a typed key, mouse event or paste
+    /// (commands are passed over). False when there is none left to offer.
+    fn offer_client_item(&mut self, cid: ClientId) -> bool {
+        if !self.clients.contains_key(&cid) {
+            return false;
+        }
+        let Some(queue) = self.client_items.get_mut(&cid) else { return false };
+        let Some(at) = queue.iter().position(|i| matches!(i, ClientItem::Key(_, _, false) | ClientItem::Mouse(_, _, false) | ClientItem::Paste(_, false) | ClientItem::Raw(_, false))) else { return false };
+        let Some(item) = queue.remove(at) else { return false };
+        // (what using it appends goes to the back of the queue, so `at` stays its place)
+        let left: Vec<ClientItem> = match item {
+            ClientItem::Key(k, raw, _) => self.recheck_key(cid, k, raw, false, false).map(|(k, raw)| ClientItem::Key(k, raw, true)).into_iter().collect(),
+            ClientItem::Mouse(key, ctx, _) => (!self.recheck_mouse(cid, ctx.event, false)).then(|| ClientItem::Mouse(key, ctx, true)).into_iter().collect(),
+            ClientItem::Paste(data, _) => self.paste_keys(cid, &data, false).unwrap_or_else(|| vec![ClientItem::Paste(data, true)]),
+            ClientItem::Raw(raw, _) => (!self.raw_input_taken_now(cid, &raw)).then(|| ClientItem::Raw(raw, true)).into_iter().collect(),
+            other => vec![other],
+        };
+        let queue = self.client_items.entry(cid).or_default();
+        for (i, item) in left.into_iter().enumerate() {
+            queue.insert(at + i, item);
+        }
+        if queue.is_empty() {
+            self.client_items.remove(&cid);
+        }
+        true
     }
 
     /// Whether server_client_handle_key0 could take a key at once: a message, an
@@ -1210,7 +1362,7 @@ impl Server {
     /// in the client's queue (cmdq_append), after any commands of earlier keys.
     pub(super) fn handle_key(&mut self, cid: ClientId, k: Key, raw: Vec<u8>) {
         if let Some((k, raw)) = self.handle_key_now(cid, k, raw, false) {
-            self.client_append(cid, ClientItem::Key(k, raw));
+            self.client_append(cid, ClientItem::Key(k, raw, false));
         }
     }
 
@@ -1218,12 +1370,18 @@ impl Server {
     /// blocked): the message, the overlay, the active pane (dead, modal cancel,
     /// capture-keys), the window's menu, the status prompt and a pane prompt. Returns the
     /// key when none of them took it; it then goes to handle_key_queued
-    /// (server_client_key_callback), which send-keys -K runs only when its queue reaches
-    /// the key, so a menu or prompt a binding opened in between does not get it.
+    /// (server_client_key_callback), which checks all this again when the queue reaches
+    /// the key (recheck_key), for a menu or prompt an earlier command opened.
     /// A key send-keys -K `sent` has KEYC_SENT, so it is never the Escape or C-c that
     /// closes a popup or a modal pane (popup_key_cb and the modal check compare the
     /// whole key): those go to the popup's program or the pane.
     pub(super) fn handle_key_now(&mut self, cid: ClientId, k: Key, raw: Vec<u8>, sent: bool) -> Option<(Key, Vec<u8>)> {
+        self.handle_key_check(cid, k, raw, sent, false)
+    }
+
+    /// handle_key_now, but for a key `offered` to a waiting prompt already, which skips
+    /// the status prompt (a copy-mode jump is one in tmux) and a pane prompt.
+    fn handle_key_check(&mut self, cid: ClientId, k: Key, raw: Vec<u8>, sent: bool, offered: bool) -> Option<(Key, Vec<u8>)> {
         // (the paste start and end keys of handle_paste)
         let marker = match &k.code { c if *c == PASTE_START => Some(true), c if *c == PASTE_END => Some(false), _ => None };
         let name = match marker { Some(true) => "PasteStart".into(), Some(false) => "PasteEnd".into(), None => keys::key_name(&k) };
@@ -1297,21 +1455,21 @@ impl Server {
             self.menu_action(cid, wid, action);
             return None;
         }
-        if self.clients[&cid].prompt.is_some() {
+        if !offered && self.clients[&cid].prompt.is_some() {
             let prompt_key = match k.code { KeyCode::KP('\r') => Key::plain(KeyCode::Enter), KeyCode::KP(ch) => Key::plain(KeyCode::Char(ch)), _ => k.clone() };
             if self.prompt_key(cid, &prompt_key, &name) {
                 return None;
             }
         }
         // a pane prompt in the window; read-only clients skip it (server_client_handle_key)
-        if let Some(pane) = self.pane_prompt_target(cid).filter(|_| !self.client_is_readonly(Some(cid))) {
+        if let Some(pane) = self.pane_prompt_target(cid).filter(|_| !offered && !self.client_is_readonly(Some(cid))) {
             if self.pane_prompt_key(cid, pane, &k, &name) {
                 return None;
             }
         }
         // a copy-mode jump waiting for its character (tmux's command-prompt -1 is a status
         // prompt, which takes the key here)
-        if let Some(pane) = self.client_active_pane(cid) {
+        if let Some(pane) = self.client_active_pane(cid).filter(|_| !offered) {
             if matches!(self.panes.get(&pane).and_then(|p| p.mode.as_ref()), Some(PaneMode::Copy(cm)) if cm.waiting_for_key()) {
                 // (a single key prompt ignores the paste start and end keys)
                 if marker.is_none() {
@@ -1328,6 +1486,12 @@ impl Server {
     /// doing anything, a status prompt does not want it and a pane prompt drops it.
     /// True when the key was taken.
     pub(super) fn handle_mouse_key_now(&mut self, cid: ClientId) -> bool {
+        self.handle_mouse_key_check(cid, false)
+    }
+
+    /// handle_mouse_key_now, but for a key `offered` to a waiting prompt already, which
+    /// skips the pane prompt.
+    fn handle_mouse_key_check(&mut self, cid: ClientId, offered: bool) -> bool {
         let Some(c) = self.clients.get(&cid) else { return true };
         let menu = if c.overlay.is_none() { self.client_window(cid).filter(|w| self.menus.contains_key(w)) } else { None };
         if c.is_readonly() && (c.prompt.is_some() || c.overlay.is_some() || menu.is_some()) { return true; }
@@ -1344,7 +1508,7 @@ impl Server {
             self.menu_action(cid, wid, MenuAction::None);
             return true;
         }
-        self.pane_prompt_target(cid).is_some() && !self.client_is_readonly(Some(cid))
+        !offered && self.pane_prompt_target(cid).is_some() && !self.client_is_readonly(Some(cid))
     }
 
     /// The default key table (server_client_get_key_table): the session's key-table.
@@ -1497,25 +1661,33 @@ impl Server {
         }
     }
 
-    /// A send-keys -K key the queue reached (server_client_key_callback): the key tables
-    /// and the pane, as the client typing it, encoded for its pane as it is now (menus and
-    /// prompts had it at send-keys time, handle_key_now). Returns the commands of the
-    /// binding it ran, which go in the queue after it.
+    /// A send-keys -K key the queue reached (server_client_key_callback): what has opened
+    /// since send-keys takes it (recheck_key; what was open then had it, handle_key_now),
+    /// else the key tables and the pane, as the client typing it, encoded for its pane as
+    /// it is now. Returns the commands of the binding it ran, which go in the queue after
+    /// it.
     pub(super) fn key_event(&mut self, ev: KeyEvent) -> Vec<Vec<String>> {
         if !self.clients.contains_key(&ev.client) {
             return Vec::new();
         }
         let app = self.panes.get(&ev.pane).is_some_and(|p| p.screen().application_cursor());
-        let saved = self.key_origin.replace(ev.origin);
-        let saved_capture = self.key_capture.replace(Vec::new());
-        match ev.mouse {
-            Some(name) => self.handle_key_queued(ev.client, None, &name, Vec::new(), true),
+        let key = match ev.mouse {
+            Some(name) => {
+                if !self.client_is_readonly(Some(ev.client)) && self.handle_mouse_key_check(ev.client, ev.offered) {
+                    return Vec::new();
+                }
+                (None, name, Vec::new())
+            }
             None => {
                 let raw = keys::encode_key(&ev.key, app);
-                let name = keys::key_name(&ev.key);
-                self.handle_key_queued(ev.client, Some(ev.key), &name, raw, true);
+                let Some((k, raw)) = self.recheck_key(ev.client, ev.key, raw, true, ev.offered) else { return Vec::new() };
+                let name = keys::key_name(&k);
+                (Some(k), name, raw)
             }
-        }
+        };
+        let saved = self.key_origin.replace(ev.origin);
+        let saved_capture = self.key_capture.replace(Vec::new());
+        self.handle_key_queued(ev.client, key.0, &key.1, key.2, true);
         self.key_origin = saved;
         std::mem::replace(&mut self.key_capture, saved_capture).unwrap_or_default()
     }
@@ -2363,6 +2535,20 @@ enum PromptOp {
     None, Left, Right, Home, End, Tab, BSpace, Delete, ClearLine, KillLine, DeleteWord,
     ForwardWord, ViForward(bool), ViEnd(bool), BackWord(bool), Up, Down, Yank, Transpose,
     Enter, Cancel, QuoteNext, Insert(char), Page, Search(bool),
+}
+
+/// The keys of a bracketed paste's text (tty_keys_next reads them as any input).
+fn paste_inputs(data: &[u8]) -> Vec<Input> {
+    let mut parser = keys::Parser::new();
+    let mut inputs = parser.feed(data);
+    inputs.extend(parser.flush_pending());
+    inputs.into_iter().flat_map(|i| match &i {
+        Input::Unknown(raw) => match unknown_csi_keys(raw) {
+            Some(keys) => keys.into_iter().map(|(k, raw)| Input::Key(k, raw)).collect(),
+            None => vec![i],
+        },
+        _ => vec![i],
+    }).collect()
 }
 
 /// What a prompt did with a key (enum prompt_key_result).

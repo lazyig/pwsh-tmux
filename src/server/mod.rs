@@ -1796,18 +1796,22 @@ pub struct KeyEvent {
     pub key: keys::Key,
     /// A mouse key sent by name (MouseDown1Pane), in place of `key`.
     pub mouse: Option<String>,
+    /// Offered to a waiting prompt, which did not use it (KEY_EVENT_NOT_CONSUMED).
+    pub offered: bool,
 }
 
 /// An item of an attached client's command queue (c->queue) waiting behind a command
 /// that waits (a prompt, a popup, run-shell): a key it typed, which goes through the key
 /// tables when reached (server_client_key_callback), or commands appended for it
 /// (cmdq_append: a menu item, a mode's choice, a prompt without a waiting command).
+/// The flag of the input items: offered to a waiting prompt, which did not use it
+/// (KEY_EVENT_NOT_CONSUMED; Server::offer_keys).
 pub enum ClientItem {
-    Key(keys::Key, Vec<u8>),
-    Mouse(String, input::MouseCtx),
+    Key(keys::Key, Vec<u8>, bool),
+    Mouse(String, input::MouseCtx, bool),
     /// A bracketed paste, and bytes the key parser did not know (both for the pane).
-    Paste(Vec<u8>),
-    Raw(Vec<u8>),
+    Paste(Vec<u8>, bool),
+    Raw(Vec<u8>, bool),
     Queue(Queue),
     /// A parse error (cmdq_get_error): reported when the queue reaches it.
     Error(String),
@@ -4993,7 +4997,8 @@ impl Server {
     }
 
     /// server_loop's cmdq_next for each client: every client's items in order, each
-    /// until one of its commands waits. (Not while a queue runs or input is read: the
+    /// until one of its commands waits; behind a waiting prompt the keys are offered to
+    /// it (offer_keys). (Not while a queue runs or input is read: the
     /// outermost caller does it, so the items are not handled recursively.)
     pub(crate) fn drain_clients(&mut self) {
         if self.queue_depth > 0 || self.reading.is_some() || self.draining {
@@ -5002,6 +5007,10 @@ impl Server {
         self.draining = true;
         loop {
             self.resume_waits();
+            // (a prompt a key closed: its queue goes on before anything else)
+            if self.offer_keys() {
+                continue;
+            }
             let mut ran = false;
             let cids: Vec<ClientId> = self.client_items.keys().copied().collect();
             for cid in cids {
@@ -5020,17 +5029,7 @@ impl Server {
                 ran = true;
                 // (input can change what change detection reports outside a command)
                 self.ev.unreported = true;
-                match item {
-                    ClientItem::Key(k, raw) => {
-                        let name = keys::key_name(&k);
-                        self.handle_key_queued(cid, Some(k), &name, raw, false);
-                    }
-                    ClientItem::Mouse(key, ctx) => self.mouse_key_now(cid, key, ctx),
-                    ClientItem::Paste(data) => self.paste_now(cid, data),
-                    ClientItem::Raw(raw) => self.raw_input_now(cid, raw),
-                    ClientItem::Error(e) => self.set_error(cid, &e),
-                    ClientItem::Queue(q) => self.run_queue(q),
-                }
+                self.run_client_item(cid, item);
             }
             if !ran {
                 break;
