@@ -199,6 +199,9 @@ pub struct Menu {
     /// -O: releasing the button does not close the menu (MENU_STAYOPEN).
     pub stayopen: bool,
     pub look: OverlayLook,
+    /// A mode's menu: the client that opened it, without which its items do nothing
+    /// (mode_tree_menu_callback, tmux 3.8a).
+    pub opener: Option<ClientId>,
 }
 
 /// Styles and border lines given to display-menu (-s -H -S -b) or display-popup
@@ -253,7 +256,7 @@ impl Menu {
                 }
             })
         };
-        Menu { title, items, sel, x, y, w, h, pane, nomouse, stayopen, look: OverlayLook::default() }
+        Menu { title, items, sel, x, y, w, h, pane, nomouse, stayopen, look: OverlayLook::default(), opener: None }
     }
 
     /// Run the selected item (tmux menu_key_cb "chosen").
@@ -292,7 +295,7 @@ impl Menu {
         let mx = pos(x, cw, w, mouse.map(|m| m.0));
         let my = if y == Some("C") { ((ch.saturating_sub(1)) / 2).saturating_sub(h.div_ceil(2)) } else { pos(y, ch, h, mouse.map(|m| m.1)) };
         let sel = items.iter().position(|i| !i.cmd.is_empty());
-        Menu { title, items, sel, x: mx, y: my, w, h, pane, nomouse: true, stayopen: false, look: OverlayLook::default() }
+        Menu { title, items, sel, x: mx, y: my, w, h, pane, nomouse: true, stayopen: false, look: OverlayLook::default(), opener: None }
     }
 
     fn step(&mut self, dir: isize) {

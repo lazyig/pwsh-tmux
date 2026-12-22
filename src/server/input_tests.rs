@@ -2764,3 +2764,46 @@ fn tab_completes_option_and_layout_names_after_the_first_word() {
     assert_eq!(input, "set main-");
     assert_eq!(list, ["main-horizontal", "main-horizontal-mirrored", "main-pane-height", "main-pane-width", "main-vertical", "main-vertical-mirrored"]);
 }
+
+#[test]
+fn a_tree_menu_does_nothing_once_the_client_that_opened_it_is_gone() {
+    // mode_tree_menu_callback (tmux 3.8a, issue 5801): the menu holds its client, and
+    // an item chosen after that client has gone does nothing
+    let mut f = fixture();
+    let sid = f.sid;
+    let mut c2 = super::security_tests::fixture().0.clients.remove(&1).unwrap();
+    c2.id = 2; c2.readonly = false; c2.acl_readonly = false; c2.closed = Default::default();
+    c2.tx = mpsc::channel().0;
+    f.clients.insert(2, c2);
+    f.attach_client(2, sid);
+    run(&mut f, &["set", "-g", "mouse", "on"]);
+    // (the third line of the tree is a window: a click below the items opens no menu)
+    run(&mut f, &["new-window", "-d"]);
+    let pane = f.pane;
+    let menu_on = |f: &mut Fixture| {
+        if f.panes[&pane].mode.is_none() {
+            f.handle_input(1, b"\x02w");
+        }
+        assert!(matches!(f.panes[&pane].mode, Some(PaneMode::Tree(_))));
+        f.handle_input(1, b"\x1b[<2;5;3M");
+        let wid = f.window_of(pane).unwrap();
+        assert!(f.menus.contains_key(&wid), "the tree's menu is open");
+        wid
+    };
+    // the client that opened it chooses Mark: the item is marked
+    let wid = menu_on(&mut f);
+    f.handle_input(1, b"m");
+    assert!(!f.menus.contains_key(&wid));
+    assert!(f.marked.is_some());
+    f.marked = None;
+    // (the button goes up and the click timer ends, so the next press is not a drag
+    // or a second click)
+    f.handle_input(1, b"\x1b[<2;5;3m");
+    f.mouse_click_timer(1);
+    // after it has gone, another client's choice only closes the menu
+    let wid = menu_on(&mut f);
+    f.client_gone(1);
+    f.handle_input(2, b"m");
+    assert!(!f.menus.contains_key(&wid));
+    assert!(f.marked.is_none());
+}

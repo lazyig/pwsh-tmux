@@ -1652,7 +1652,11 @@ impl Server {
             MenuAction::Cancel => self.set_window_menu(wid, None),
             MenuAction::Run(cmd) => {
                 let pane = self.menus.get(&wid).and_then(|m| m.pane).filter(|p| self.panes.contains_key(p));
+                let gone = self.menus.get(&wid).and_then(|m| m.opener).is_some_and(|o| !self.clients.contains_key(&o));
                 self.set_window_menu(wid, None);
+                if gone {
+                    return;
+                }
                 self.run_string(cid, &cmd, pane.or_else(|| self.client_active_pane(cid)));
             }
         }
@@ -1758,7 +1762,8 @@ impl Server {
                     // menu_prepare: inside the window
                     let (wsx, wsy) = self.windows.get(&wid).map_or((0, 0), |w| (w.sx, w.sy));
                     let fit = |p: u16, size: u16, total: u16| if size >= total { 0 } else if p + size > total { total - size } else { p };
-                    let menu = super::modes::Menu::at(title, items, fit(x, w, wsx), fit(y, h, wsy), Some(pane), false, false, None);
+                    let mut menu = super::modes::Menu::at(title, items, fit(x, w, wsx), fit(y, h, wsy), Some(pane), false, false, None);
+                    menu.opener = client;
                     self.set_window_menu(wid, Some(menu));
                 }
             }
