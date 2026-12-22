@@ -40,6 +40,58 @@ const CONTROL_QUEUE_LIMIT: usize = (CONTROL_MAX_UNWRITTEN + CONTROL_MAX_OUTPUT_U
 /// pane blocks do.
 const CONTROL_WRITE_BATCH: usize = 8192;
 
+/// `data` as text a Windows console takes: what is not UTF-8 becomes U+FFFD, and a
+/// character cut off at the end waits in `tail` for the rest.
+#[cfg(any(windows, test))]
+fn console_text(tail: &mut Vec<u8>, data: &[u8]) -> String {
+    tail.extend_from_slice(data);
+    let mut out = String::with_capacity(tail.len());
+    let mut rest = 0;
+    let mut chunks = tail.utf8_chunks().peekable();
+    while let Some(c) = chunks.next() {
+        out.push_str(c.valid());
+        if c.invalid().is_empty() {
+        } else if chunks.peek().is_none() && std::str::from_utf8(c.invalid()).is_err_and(|e| e.error_len().is_none()) {
+            rest = c.invalid().len();
+        } else {
+            out.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    tail.drain(..tail.len() - rest);
+    out
+}
+
+/// What a control client writes to stdout: the server's bytes as they are (pane output
+/// need not be UTF-8), except to a Windows console, where Rust's stdout fails on bytes
+/// that are not.
+struct ControlText {
+    #[cfg(windows)]
+    console: Option<Vec<u8>>,
+}
+
+impl ControlText {
+    fn new() -> ControlText {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE};
+            let mut mode = 0;
+            // SAFETY: a query of this process's own standard output handle.
+            let console = unsafe { GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mut mode) } != 0;
+            ControlText { console: console.then(Vec::new) }
+        }
+        #[cfg(not(windows))]
+        ControlText {}
+    }
+
+    fn bytes<'a>(&mut self, data: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        #[cfg(windows)]
+        if let Some(tail) = &mut self.console {
+            return console_text(tail, data).into_bytes().into();
+        }
+        data.into()
+    }
+}
+
 #[derive(Default)]
 struct ControlQueue {
     /// Frames to write, whether each is S_OUTPUT (counted by C_ACK), and how much of it
@@ -72,6 +124,7 @@ impl ControlOut {
         post(C_ACK, &done.to_le_bytes());
         thread::spawn(move || {
             let mut batch = Vec::new();
+            let mut text = ControlText::new();
             loop {
                 let counted = {
                     let mut q = writer.queue.lock().unwrap();
@@ -97,7 +150,7 @@ impl ControlOut {
                 // a stdout that is gone takes nothing more: what is left is dropped
                 // as it comes, so the client can still leave
                 let mut stdout = std::io::stdout().lock();
-                let _ = stdout.write_all(&batch).and_then(|_| stdout.flush());
+                let _ = stdout.write_all(&text.bytes(&batch)).and_then(|_| stdout.flush());
                 drop(stdout);
                 let done = {
                     let mut q = writer.queue.lock().unwrap();
@@ -559,6 +612,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn console_text_keeps_a_split_character_for_the_next_write() {
+        let mut tail = Vec::new();
+        let han = "한".as_bytes();
+        assert_eq!(super::console_text(&mut tail, &[b'a', han[0], han[1]]), "a");
+        assert_eq!(super::console_text(&mut tail, &[han[2], b'b', 0xff, b'c']), "한b\u{fffd}c");
+        assert_eq!(super::console_text(&mut tail, &[0xed, b'd']), "\u{fffd}d");
+        assert!(tail.is_empty());
+    }
+
+    #[test]
     fn win_quote_survives_command_line_parsing() {
         assert_eq!(win_quote(r"C:\Users\a b"), r#""C:\Users\a b""#);
         assert_eq!(win_quote(r"C:\"), r#""C:\\""#);
@@ -791,6 +854,8 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
     // control mode with a server that knows CAP_CONTROL_ACK: stdout is written from a
     // queue
     let mut control_out: Option<Arc<ControlOut>> = None;
+    // (control mode without that queue)
+    let mut control_text = (g.control > 0).then(ControlText::new);
     loop {
         let frame = read_frame(&mut reader);
         match frame {
@@ -808,7 +873,10 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
             }
             Ok((S_OUTPUT, p)) => {
                 term::note_focus_mode(&p);
-                let _ = out.write_all(&p);
+                let _ = match &mut control_text {
+                    Some(t) => out.write_all(&t.bytes(&p)),
+                    None => out.write_all(&p),
+                };
                 output_done += p.len() as u64;
                 // A run of output frames that has already arrived reaches the terminal
                 // in one flush, and is acknowledged once the terminal has taken it.

@@ -273,19 +273,18 @@ pub struct Flags {
     pub backlog: std::cell::RefCell<Backlog>,
 }
 
-/// tmux escapes bytes below space and backslash as \ooo in %output.
-pub fn escape_output(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len());
-    let mut bytes = Vec::with_capacity(data.len());
+/// control_append_data: bytes below space and backslash as \ooo, every other byte as it
+/// is (a character may be split between two %output lines, and need not be UTF-8).
+pub fn escape_output(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = Vec::with_capacity(data.len());
     for &b in data {
         if b < b' ' || b == b'\\' {
-            out.push_str(&String::from_utf8_lossy(&std::mem::take(&mut bytes)));
-            out.push_str(&format!("\\{b:03o}"));
+            let _ = write!(out, "\\{b:03o}");
         } else {
-            bytes.push(b);
+            out.push(b);
         }
     }
-    out.push_str(&String::from_utf8_lossy(&bytes));
     out
 }
 
@@ -397,13 +396,16 @@ impl Server {
                 continue;
             }
             let c = self.clients.get_mut(&cid).unwrap();
-            let line = match c.ctl.pause_after {
+            let mut line = match c.ctl.pause_after {
                 Some(_) => {
                     let lag = if c.ctl.ack { c.ctl.backlog.borrow().age(pane, now) } else { c.lag() };
-                    format!("%extended-output %{pane} {} : {escaped}\n", lag.as_millis())
+                    format!("%extended-output %{pane} {} : ", lag.as_millis())
                 }
-                None => format!("%output %{pane} {escaped}\n"),
-            };
+                None => format!("%output %{pane} "),
+            }
+            .into_bytes();
+            line.extend_from_slice(&escaped);
+            line.push(b'\n');
             if c.ctl.ack {
                 // the bound on what the client holds (tmux has none: it stops reading the
                 // pane): a client that pauses has the pane paused, any other is too far
@@ -424,7 +426,7 @@ impl Server {
                     continue;
                 }
             }
-            c.send_pane_output(line.as_bytes());
+            c.send_pane_output(&line);
             if c.ctl.ack {
                 c.ctl.backlog.borrow_mut().stamp(pane, now);
             }
@@ -1350,7 +1352,10 @@ mod tests {
 
     #[test]
     fn output_escaping() {
-        assert_eq!(escape_output(b"a\r\nb\\c\x1b[0m"), "a\\015\\012b\\134c\\033[0m");
-        assert_eq!(escape_output("한글".as_bytes()), "한글");
+        assert_eq!(escape_output(b"a\r\nb\\c\x1b[0m"), b"a\\015\\012b\\134c\\033[0m");
+        assert_eq!(escape_output("한글".as_bytes()), "한글".as_bytes());
+        // a character split between reads and bytes that are not UTF-8 pass unchanged
+        assert_eq!(escape_output(b"\xed\x95"), b"\xed\x95");
+        assert_eq!(escape_output(b"\x9c\xff\x7f\n"), b"\x9c\xff\x7f\\012");
     }
 }
