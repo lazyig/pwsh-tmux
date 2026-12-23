@@ -267,7 +267,8 @@ impl Frame {
                 self.links.remove(&(i - 1));
                 self.cells[i - 1] = Cell { text: " ".into(), style: self.cells[i - 1].style };
             }
-            if !text.is_empty() && x + 1 < self.w && self.cells[i + 1].text.is_empty() && self.cells[i].text.chars().next().and_then(|c| char_width(c)) == Some(2) {
+            // whatever made it wide, as the grid has it: a narrow character with VS16 too
+            if !text.is_empty() && x + 1 < self.w && self.cells[i + 1].text.is_empty() {
                 self.links.remove(&(i + 1));
                 self.cells[i + 1] = Cell { text: " ".into(), style: self.cells[i + 1].style };
             }
@@ -286,7 +287,8 @@ impl Frame {
                 self.links.remove(&(i - 1));
                 self.cells[i - 1] = Cell { text: " ".into(), style: self.cells[i - 1].style };
             }
-            if !cell.text.is_empty() && x + 1 < self.w && self.cells[i + 1].text.is_empty() && self.cells[i].text.chars().next().and_then(|c| char_width(c)) == Some(2) {
+            // whatever made it wide, as the grid has it: a narrow character with VS16 too
+            if !cell.text.is_empty() && x + 1 < self.w && self.cells[i + 1].text.is_empty() {
                 self.links.remove(&(i + 1));
                 self.cells[i + 1] = Cell { text: " ".into(), style: self.cells[i + 1].style };
             }
@@ -2643,6 +2645,28 @@ mod display_tests {
         message_cells(&mut f, 1, "#[fg=default,bg=default,hidden]x", Style::default());
         assert_eq!((f.cells[12].text.as_str(), f.cells[12].style.attrs), ("x", crate::cells::HIDDEN));
     }
+    // tty_check_overlay_range: a wide cell partly under a popup or menu shows neither half
+    #[test]
+    fn overlay_borders_blank_the_other_half_of_any_wide_cell() {
+        // U+2764 alone is one column wide: VS16 makes the cell wide
+        for wide in ["\u{d55c}", "\u{2764}\u{fe0f}"] {
+            let mut f = Frame::new(12, 3);
+            for x in [2, 7] {
+                f.set_parts(x, 1, wide, Style::default());
+                f.set_parts(x + 1, 1, "", Style::default());
+            }
+            // columns 3..=7: the left border on a second half, the right one on a first half
+            draw_box_lines(&mut f, 3, 0, 5, 3, Style::default(), "", "single");
+            let row: Vec<&str> = f.row(1).iter().map(|c| c.text.as_str()).collect();
+            assert_eq!(&row[2..9], [" ", "\u{2502}", " ", " ", " ", "\u{2502}", " "], "{wide}");
+            // Frame::set_parts too
+            f.set_parts(0, 2, wide, Style::default());
+            f.set_parts(1, 2, "", Style::default());
+            f.set_parts(0, 2, "x", Style::default());
+            assert_eq!(f.cells[25].text, " ", "{wide}");
+        }
+    }
+
     #[test]
     fn style_links_are_vis_encoded_and_limited() {
         let uri = |u: &str| style_link(u).map(|l| l.uri.clone());
