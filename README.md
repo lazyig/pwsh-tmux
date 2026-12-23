@@ -69,8 +69,10 @@ builds use link-time optimisation. In the `tmux-ext-*` builds, Claude Code and C
 sessions resumed from the command line are recorded before they write their own records,
 a pane whose Claude Code asks to trust its folder shows as `waiting`, restored `claude rc`
 panes answer that question for the folder they were recorded in (`@ai-claude-rc-trust`,
-on by default) and send `y Enter` to yes/no questions, and the restore message says how
-many resume commands it typed (see EXTENSIONS.md).
+on by default) and send `y Enter` to yes/no questions, restored agents start again with
+the options they were started with (an allowlist per agent, read from the command line on
+Linux and macOS, `#{ai_session_args}`), and the restore message says how many resume
+commands it typed (see EXTENSIONS.md).
 
 Version 0.5.11 follows tmux 3.8a (`#{version}` is `3.8a`): option, hook and layout names
 are completed after a prompt's first word, keys that arrive with the key that opens a
