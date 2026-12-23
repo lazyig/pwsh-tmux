@@ -8,6 +8,7 @@ not part of the build or `cargo test`.
 |---|---|
 | `bench.py` | The benchmark harness. It runs on the benchmark host and starts every implementation the same way. |
 | `render_latency.py` | How long pane output takes to reach an attached client's terminal (a pty it reads, optionally slowly with `READ_RATE`): the last line of a 50 MB `cat` and of `seq`, lines of a flood and of 100 lines/s, and key echo beside a flood. Runs on any Linux host. |
+| `many_panes.py` | Many panes writing at once (`seq` in 20 windows, small writes, one window), and command time beside them: elapsed, server user/system CPU, context switches, RSS and threads. Runs on Linux and macOS; no other files needed. |
 | `summarize.py` | Turns one or more `bench.py` result files into a markdown table and `summary.json`. |
 | `gen_data.py` | Writes the input files `bench.py` reads (`text50`, `colour50`, `text60k`). The output is deterministic; the files are not committed. |
 | `capcmp.sh` | Feeds a file to a fresh pane and prints hashes of what capture-pane returns. Use it to compare two binaries. |
@@ -76,6 +77,19 @@ else the first implementation. Samples from several files are merged.
 throttling than `MS`, and the table shows how many were left out. Use
 `--max-throttled-ms 0` for latency verdicts. The script also writes
 `summary.json` next to the first input.
+
+## many_panes.py
+
+```sh
+tools/perf/many_panes.py [seq,small,one,keys] old=BIN new=BIN [tmux=BIN]
+```
+
+It needs only Python 3 and the binaries. Every server it starts has a private
+socket in a temporary `TMUX_TMPDIR` and is ended with `kill-server` on that
+socket, so a tmux already running is not touched. CPU and context switches come
+from `/proc` on Linux and `proc_pidinfo` on macOS. The implementations take
+turns within one run; `REPS` (7), `PANES` (20), `SEQ_N`, `SMALL_N` and `JSON`
+are in the script's help.
 
 ## capcmp.sh
 

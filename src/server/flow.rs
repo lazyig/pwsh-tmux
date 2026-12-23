@@ -9,7 +9,9 @@
 //!
 //! On Unix one thread ([`Readers`]) polls every pane's terminal, as tmux's event loop
 //! does, and reads each until it has no more for now: a terminal that gives a few hundred
-//! bytes a read (macOS gives at most 1 KiB) does not cost a thread wake-up for each. On
+//! bytes a read (macOS gives at most 1 KiB) does not cost a thread wake-up for each. It
+//! also stops reading while [`BUDGET`] bytes of all panes are queued, so that commands do
+//! not wait behind more the more panes write. On
 //! Windows each pane has a reader thread ([`read_pane`]); both follow the rules here.
 //!
 //! A pane's exit is reported after the output it wrote before exiting has been handled
@@ -182,7 +184,11 @@ impl Flow {
             s.eof |= !got;
             if got && !s.closed {
                 s.in_flight += 1;
-                credit = Some(Credit(self.clone()));
+                credit = Some(Credit {
+                    flow: self.clone(),
+                    #[cfg(unix)]
+                    queued: None,
+                });
             }
         });
         credit
@@ -267,11 +273,20 @@ impl Flow {
 
 /// A chunk in flight: dropping it, once the main loop has handled the chunk or thrown
 /// it away, gives the credit back.
-pub struct Credit(Arc<Flow>);
+pub struct Credit {
+    flow: Arc<Flow>,
+    /// The bytes counted against the Unix reader's [`Budget`].
+    #[cfg(unix)]
+    queued: Option<(Arc<Budget>, usize)>,
+}
 
 impl Drop for Credit {
     fn drop(&mut self) {
-        self.0.update(|s| s.in_flight -= 1);
+        self.flow.update(|s| s.in_flight -= 1);
+        #[cfg(unix)]
+        if let Some((budget, bytes)) = self.queued.take() {
+            budget.handled(bytes);
+        }
     }
 }
 
@@ -398,7 +413,7 @@ pub fn read_pane(mut reader: Box<dyn Read + Send>, more: Pending, flow: Arc<Flow
 /// Dropped with the server; the thread ends once the terminals it reads have closed.
 #[cfg(unix)]
 #[derive(Default)]
-pub struct Readers(Option<(mpsc::Sender<Source>, Arc<std::fs::File>)>);
+pub struct Readers(Option<(mpsc::Sender<Source>, Arc<Budget>)>);
 
 /// A pane the Unix reader thread reads.
 #[cfg(unix)]
@@ -420,19 +435,58 @@ struct Source {
 #[cfg(unix)]
 const COALESCE: usize = 16 * 1024;
 
+/// Bytes of all panes queued to the main loop at which the Unix reader stops reading,
+/// until half have been handled: what a client's input and commands wait behind does not
+/// grow with the number of panes writing, and the output waits in the terminals, which
+/// makes the next reads larger.
+#[cfg(unix)]
+const BUDGET: usize = 64 * 1024;
+
+/// What the Unix reader has queued to the main loop and not seen handled.
+#[cfg(unix)]
+struct Budget {
+    queued: AtomicUsize,
+    /// The reader waits for `queued` to fall.
+    waiting: std::sync::atomic::AtomicBool,
+    waker: Arc<std::fs::File>,
+}
+
+#[cfg(unix)]
+impl Budget {
+    fn handled(&self, bytes: usize) {
+        let left = self.queued.fetch_sub(bytes, Ordering::SeqCst) - bytes;
+        if left <= BUDGET / 2 && self.waiting.swap(false, Ordering::SeqCst) {
+            wake(&self.waker);
+        }
+    }
+
+    /// Whether the reader is to wait (and be woken).
+    fn spent(&self) -> bool {
+        if self.queued.load(Ordering::SeqCst) < BUDGET {
+            return false;
+        }
+        self.waiting.store(true, Ordering::SeqCst);
+        // (handled meanwhile: nothing will wake it)
+        self.queued.load(Ordering::SeqCst) > BUDGET / 2
+    }
+}
+
 #[cfg(unix)]
 impl Readers {
     /// Reads a pane's terminal from now on, sending its output to the main loop.
     pub fn add(&mut self, file: Arc<std::fs::File>, flow: Arc<Flow>, backlog: Backlog, tx: SyncSender<Event>, id: PaneId, generation: u32) -> std::io::Result<()> {
-        let (add, waker) = match &self.0 {
+        let (add, budget) = match &self.0 {
             Some(r) => r,
             None => {
                 let (add, added) = mpsc::channel();
                 let (woken, waker) = wake_pipe()?;
-                std::thread::Builder::new().name("pane-read".into()).spawn(move || read_panes(added, woken))?;
-                self.0.insert((add, Arc::new(waker)))
+                let budget = Arc::new(Budget { queued: AtomicUsize::new(0), waiting: Default::default(), waker: Arc::new(waker) });
+                let b = budget.clone();
+                std::thread::Builder::new().name("pane-read".into()).spawn(move || read_panes(added, woken, b))?;
+                self.0.insert((add, budget))
             }
         };
+        let waker = &budget.waker;
         let _ = flow.wake.set(waker.clone());
         let _ = add.send(Source { file, flow, backlog, tx, id, generation, chunk: None, held: None });
         wake(waker);
@@ -443,9 +497,9 @@ impl Readers {
 #[cfg(unix)]
 impl Drop for Readers {
     fn drop(&mut self) {
-        if let Some((add, waker)) = self.0.take() {
+        if let Some((add, budget)) = self.0.take() {
             drop(add);
-            wake(&waker);
+            wake(&budget.waker);
         }
     }
 }
@@ -486,7 +540,7 @@ fn wake(pipe: &std::fs::File) {
 
 /// The Unix reader thread.
 #[cfg(unix)]
-fn read_panes(added: mpsc::Receiver<Source>, woken: std::fs::File) {
+fn read_panes(added: mpsc::Receiver<Source>, woken: std::fs::File, budget: Arc<Budget>) {
     use std::os::fd::AsRawFd;
     let mut panes: Vec<Source> = Vec::new();
     // one buffer for all panes
@@ -496,6 +550,8 @@ fn read_panes(added: mpsc::Receiver<Source>, woken: std::fs::File) {
     let mut polled: Vec<usize> = Vec::new();
     let poll_for = |fd: std::os::fd::RawFd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     let mut open = true;
+    // where a round of reads begins, so that the budget does not favour the first panes
+    let mut turn = 0;
     loop {
         loop {
             match added.try_recv() {
@@ -522,7 +578,7 @@ fn read_panes(added: mpsc::Receiver<Source>, woken: std::fs::File) {
                     i += 1;
                     continue;
                 }
-                if !p.send() {
+                if !p.send(&budget) {
                     panes.swap_remove(i);
                     continue;
                 }
@@ -538,6 +594,11 @@ fn read_panes(added: mpsc::Receiver<Source>, woken: std::fs::File) {
                 p.held = None;
             }
             i += 1;
+        }
+        // (the panes are left in their terminals while too much is queued)
+        if budget.spent() {
+            fds.truncate(1);
+            polled.clear();
         }
         // Output held on is let go when the reader has to wait for its terminal.
         let mut n = 0;
@@ -566,11 +627,21 @@ fn read_panes(added: mpsc::Receiver<Source>, woken: std::fs::File) {
             while matches!((&woken).read(&mut buf), Ok(n) if n > 0) {}
         }
         let mut gone: Vec<usize> = Vec::new();
-        for (f, &i) in fds[1..].iter().zip(&polled) {
-            if f.revents != 0 && !panes[i].read(&mut buf) {
+        turn += 1;
+        for k in 0..polled.len() {
+            let k = (turn + k) % polled.len();
+            let i = polled[k];
+            if fds[1 + k].revents == 0 {
+                continue;
+            }
+            if budget.queued.load(Ordering::SeqCst) >= BUDGET {
+                break;
+            }
+            if !panes[i].read(&mut buf, &budget) {
                 gone.push(i);
             }
         }
+        gone.sort_unstable();
         // from the last, as swap_remove moves it
         for i in gone.into_iter().rev() {
             panes.swap_remove(i);
@@ -582,15 +653,17 @@ fn read_panes(added: mpsc::Receiver<Source>, woken: std::fs::File) {
 impl Source {
     /// Reads what the terminal has and queues it, or keeps it to wait for a credit.
     /// False once the pane is finished with.
-    fn read(&mut self, buf: &mut [u8]) -> bool {
+    fn read(&mut self, buf: &mut [u8], budget: &Arc<Budget>) -> bool {
         self.flow.set_reading(false);
         let (mut n, mut end) = (0, false);
-        while n < COALESCE {
+        loop {
             match (&*self.file).read(&mut buf[n..]) {
                 Ok(0) => end = true,
                 Ok(got) => {
                     n += got;
-                    continue;
+                    if n < COALESCE {
+                        continue;
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => end = e.kind() != std::io::ErrorKind::WouldBlock,
@@ -607,18 +680,20 @@ impl Source {
         let Some(credit) = self.flow.end_read(true) else { return true };
         self.held.get_or_insert_with(|| self.backlog.hold());
         self.chunk = Some((buf[..n].to_vec(), credit));
-        !self.flow.go_on_or_park(true) || self.send()
+        !self.flow.go_on_or_park(true) || self.send(budget)
     }
 
     /// Queues the chunk kept. False once the main loop has gone.
-    fn send(&mut self) -> bool {
-        let Some((data, credit)) = self.chunk.take() else { return true };
+    fn send(&mut self, budget: &Arc<Budget>) -> bool {
+        let Some((data, mut credit)) = self.chunk.take() else { return true };
         // (a pane that has gone: thrown away)
         if self.flow.lock().closed {
             self.held = None;
             return true;
         }
         let more = Pending { fd: Some(self.file.clone()) }.any();
+        budget.queued.fetch_add(data.len(), Ordering::SeqCst);
+        credit.queued = Some((budget.clone(), data.len()));
         let ev = Event::PaneData(self.id, self.generation, data, credit);
         match queue(&self.tx, ev, self.held.take(), &self.backlog, more) {
             Some(h) => self.held = h,
@@ -992,6 +1067,38 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err(), "a sixth chunk must wait");
         drop((credits, fifth));
         assert_eq!(output(&rx).1, b"sixth");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_unix_reader_stops_while_too_much_is_queued_for_the_main_loop() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1024);
+        let (mut readers, backlog) = (Readers::default(), Backlog::default());
+        const PANES: usize = 8;
+        let each = 2 * COALESCE;
+        let panes: Vec<_> = (0..PANES).map(|id| mux_pane(&mut readers, &backlog, &tx, id as PaneId)).collect();
+        let writers: Vec<_> = panes.into_iter().map(|(mut w, out, _)| {
+            thread::spawn(move || {
+                w.write_all(&vec![b'x'; each]).unwrap();
+                (w, out)
+            })
+        }).collect();
+        // nothing handled: what is queued stays near the budget, whatever the panes write
+        thread::sleep(Duration::from_millis(200));
+        let queued: Vec<_> = rx.try_iter().collect();
+        let bytes = |e: &Event| if let Event::PaneData(_, _, data, _) = e { data.len() } else { 0 };
+        let mut total: usize = queued.iter().map(bytes).sum();
+        // (the chunk that reaches the budget may pass it by one read)
+        assert!(total >= BUDGET / 2 && total < BUDGET + 64 * 1024, "{total} bytes queued");
+        assert!(total < PANES * each);
+        // handled, the reader goes on
+        drop(queued);
+        while total < PANES * each {
+            total += bytes(&rx.recv_timeout(Duration::from_secs(5)).expect("the reader stayed stopped"));
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
     }
 
     #[cfg(unix)]
