@@ -1185,7 +1185,8 @@ fn windows_prompt_hook_keeps_the_last_commands_status() {
     ctx.ok(&["send-keys", "-t", "w", "Enter"]);
     let want = dir.to_string_lossy().trim_end_matches('\\').to_lowercase();
     wait_for("the pane's path", || ctx.fmt("w", "#{pane_current_path}").trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase() == want);
-    assert!(ctx.capture("w").lines().filter(|l| l.contains("Q[True]>")).count() >= 2);
+    // (the hook reports the path before it prints the prompt)
+    wait_for("the prompt after it", || ctx.capture("w").lines().filter(|l| l.contains("Q[True]>")).count() >= 2);
 }
 
 /// Runs a CLI command that should end, or fails the test after 60 seconds (ending it).

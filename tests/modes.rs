@@ -95,7 +95,7 @@ fn display_panes_keeps_copy_mode() {
     let ctx = Ctx::new("panes-copy");
     let t = start(&ctx, "p");
     ctx.ok(&["split-window", "-h", "-t", "p"]);
-    ctx.ok(&["respawn-pane", "-k", "-t", "p.0", "seq 1 200; printf 'COPY-READY\\n'; exec cat"]);
+    ctx.ok(&["respawn-pane", "-k", "-t", "p.0", sh("seq 1 200; printf 'COPY-READY\\n'; exec cat", "1..200; 'COPY-READY'; Start-Sleep 600")]);
     t.wait_screen("history", |s| s.contains("COPY-READY"));
     ctx.ok(&["copy-mode", "-t", "p.0"]);
     for command in ["page-up", "begin-selection", "cursor-up"] {
