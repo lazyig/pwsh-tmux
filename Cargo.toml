@@ -44,3 +44,9 @@ windows-sys = { version = "0.61.2", features = ["Win32_Globalization", "Win32_Sy
 # Bundled with a local change; see vendor/interprocess/PATCHES.md.
 [patch.crates-io]
 interprocess = { path = "vendor/interprocess" }
+
+# The whole program optimised as one: about 20% smaller, and about 10% less server CPU on
+# Linux (PERFORMANCE.md), for a release build twice as long.
+[profile.release]
+lto = "fat"
+codegen-units = 1
