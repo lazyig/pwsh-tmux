@@ -8,7 +8,7 @@
 //! output is still rendered once per burst.
 //!
 //! On Unix one thread ([`Readers`]) polls every pane's terminal, as tmux's event loop
-//! does, and reads each until it has no more for now: a terminal that gives a few hundred
+//! does, and reads each until it has no more for now or a read is short: a terminal that gives a few hundred
 //! bytes a read (macOS gives at most 1 KiB) does not cost a thread wake-up for each. It
 //! also stops reading while [`BUDGET`] bytes of all panes are queued, so that commands do
 //! not wait behind more the more panes write. On
@@ -435,6 +435,13 @@ struct Source {
 #[cfg(unix)]
 const COALESCE: usize = 16 * 1024;
 
+/// A read of fewer bytes than this has caught up with a program that is still writing: the
+/// reader queues what it has and polls again, rather than read on for what little has come
+/// since (a program that writes a line at a time, as `seq` does to a terminal, would cost a
+/// read for every line or so).
+#[cfg(unix)]
+const SHORT_READ: usize = 256;
+
 /// Bytes of all panes queued to the main loop at which the Unix reader stops reading,
 /// until half have been handled: what a client's input and commands wait behind does not
 /// grow with the number of panes writing, and the output waits in the terminals, which
@@ -661,7 +668,7 @@ impl Source {
                 Ok(0) => end = true,
                 Ok(got) => {
                     n += got;
-                    if n < COALESCE {
+                    if got >= SHORT_READ && n < COALESCE {
                         continue;
                     }
                 }
