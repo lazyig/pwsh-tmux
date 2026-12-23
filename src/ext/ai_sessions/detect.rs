@@ -288,6 +288,8 @@ impl Detector {
         self.rollouts.retain(|p, _| seen.contains(p));
         let mut out = Vec::new();
         let mut taken: HashSet<String> = HashSet::new();
+        // (a directory is resolved once a scan, not for every process and rollout)
+        let mut dirs = Resolved::default();
         // newest process first
         let mut order: Vec<&(usize, String, Option<u64>)> = procs.iter().collect();
         order.sort_by_key(|p| std::cmp::Reverse(p.2));
@@ -297,10 +299,10 @@ impl Detector {
                 out.push((k, None));
                 continue;
             };
-            let alone = procs.iter().filter(|p| same_dir(&p.1, cwd)).count() == 1;
+            let alone = procs.iter().filter(|p| dirs.same(&p.1, cwd)).count() == 1;
             let pick = recent
                 .iter()
-                .filter(|(r, modified)| same_dir(&r.cwd, cwd) && modified + SLACK >= start && !taken.contains(&r.id))
+                .filter(|(r, modified)| modified + SLACK >= start && !taken.contains(&r.id) && dirs.same(&r.cwd, cwd))
                 .filter(|(r, _)| alone || r.created + SLACK >= start)
                 .max_by_key(|(r, modified)| if alone { *modified } else { u64::MAX - r.created })
                 .map(|(r, _)| r.id.clone());
@@ -469,18 +471,37 @@ pub(super) fn split_options<'a>(args: &'a [String], takes_value: impl Fn(&str) -
 /// Whether two directories are the same: as written (without a trailing separator; on
 /// Windows either separator and any case), else once resolved.
 pub(super) fn same_dir(a: &str, b: &str) -> bool {
+    Resolved::default().same(a, b)
+}
+
+/// The directories [`Resolved::same`] has resolved (None: it cannot be).
+#[derive(Default)]
+struct Resolved(HashMap<String, Option<PathBuf>>);
+
+impl Resolved {
+    fn resolve(&mut self, dir: &str) -> Option<&PathBuf> {
+        if !self.0.contains_key(dir) {
+            self.0.insert(dir.to_string(), std::fs::canonicalize(dir).ok());
+        }
+        self.0[dir].as_ref()
+    }
+
+    /// [`same_dir`].
+    fn same(&mut self, a: &str, b: &str) -> bool {
+        same_written(a, b) || {
+            let x = self.resolve(a).cloned();
+            x.is_some() && x.as_ref() == self.resolve(b)
+        }
+    }
+}
+
+fn same_written(a: &str, b: &str) -> bool {
     let norm = |s: &str| {
         let s = if cfg!(windows) { s.replace('\\', "/").to_lowercase() } else { s.to_string() };
         let t = s.trim_end_matches('/');
         if t.is_empty() { s } else { t.to_string() }
     };
-    if norm(a) == norm(b) {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => false,
-    }
+    norm(a) == norm(b)
 }
 
 fn secs(t: SystemTime) -> u64 {
@@ -698,6 +719,23 @@ mod tests {
 
     /// A rollout tree with sessions of two codex processes in one directory and one in
     /// another.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_is_the_same_through_a_link_once_resolved() {
+        let base = std::env::temp_dir().join(format!("pwsh-tmux-same-dir-{}", std::process::id()));
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
+        let (real, link) = (real.to_str().unwrap(), format!("{}/link/", base.display()));
+        let mut dirs = Resolved::default();
+        for _ in 0..2 {
+            assert!(dirs.same(real, &link));
+            assert!(!dirs.same(real, "/nonexistent-dir"));
+            assert!(dirs.same("/nonexistent-dir/", "/nonexistent-dir"), "as written");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn codex_sessions_by_directory_and_start() {
         let root = std::env::temp_dir().join(format!("pwsh-tmux-ai-codex-{}", std::process::id()));
