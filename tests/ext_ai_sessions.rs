@@ -341,6 +341,27 @@ fn an_agent_without_a_record_is_known_by_its_command_line() {
     assert!(list.contains(&format!("work:1.0 claude {id} ")) && list.contains("work:4.0 codex c0de-1 "), "{list}");
 }
 
+/// A resumed Claude Code stopped at its folder trust dialog waits for its user (and a
+/// plain claude's dialog is never answered).
+#[cfg(all(unix, feature = "ext-ai-agents"))]
+#[test]
+fn a_claude_at_the_trust_dialog_is_waiting() {
+    let ai = Ai::new("ext-ai-dialog");
+    let claude = fake_rc(&ai);
+    let proj = ai.dir.join("proj");
+    std::fs::write(ai.dir.join("dialog"), proj.to_string_lossy().as_bytes()).unwrap();
+    ai.ok(&["new-session", "-d", "-s", "work", "-c", &proj.to_string_lossy(), &claude, "--resume", "abcd-1"]);
+    ai.ok(&["new-window", "-d", "-t", "work:4"]);
+    let state = || ai.ok(&["display-message", "-p", "-t", "work:1", "#{ai_state} #{ai_waiting}"]);
+    wait_long("waiting", || state() == "waiting 1\n");
+    wait_for("the bell", || ai.ok(&["display-message", "-p", "-t", "work:1", "#{window_bell_flag}"]) == "1\n");
+    assert!(!calls(&ai).contains("enter"), "{}", calls(&ai));
+    // answered: the state is what the screen shows no more
+    ai.ok(&["send-keys", "-t", "work:1", "Down"]);
+    ai.ok(&["send-keys", "-t", "work:1", "Enter"]);
+    wait_for("the answer", || state().ends_with(" 0\n"));
+}
+
 /// The ai-* commands do not take tmux's prefixes: `a` is still attach-session (the only
 /// tmux command starting with it), and `ai-li` is still ai-list (`ai-l` too without
 /// ext-ai-agents, whose ai-ls shares it).
@@ -442,12 +463,57 @@ extern "system" {
 }
 
 fn raw() {
+    // (arrow keys as escape sequences, one key at a time)
     #[cfg(windows)]
     unsafe {
-        SetConsoleMode(GetStdHandle(-10i32 as u32), 0);
+        SetConsoleMode(GetStdHandle(-10i32 as u32), 0x200);
     }
     #[cfg(unix)]
-    let _ = std::process::Command::new("stty").args(["-icanon", "min", "1", "time", "0"]).status();
+    let _ = std::process::Command::new("stty").args(["-icanon", "-echo", "min", "1", "time", "0"]).status();
+}
+
+/// Claude Code's trust dialog for `folder`, the cursor on option `on`.
+fn draw(folder: &str, on: usize) {
+    let mark = |i| if i == on { "\u{276f}" } else { " " };
+    print!(
+        "\x1b[2J\x1b[H Trust this folder?\r\n\r\n {}\r\n\r\n This is your home folder, so Yes lasts for this session only.\r\n\r\n {} No, exit\r\n {} Yes, I trust this folder\r\n\r\n enter to confirm \u{b7} esc to cancel\r\n",
+        folder,
+        mark(0),
+        mark(1)
+    );
+    std::io::stdout().flush().unwrap();
+}
+
+/// The dialog until a key confirms: Down moves to the other option.
+fn trust_dialog(folder: &str, note: &dyn Fn(String)) {
+    raw();
+    let mut on = 0;
+    draw(folder, on);
+    let mut escape = Vec::new();
+    let mut key = [0u8; 1];
+    while std::io::stdin().read(&mut key).unwrap_or(0) == 1 {
+        match key[0] {
+            b'\r' | b'\n' => {
+                note(format!("enter on {}", on));
+                print!("\x1b[2J\x1b[HCHOSEN-{}\r\n", on);
+                std::io::stdout().flush().unwrap();
+                return;
+            }
+            0x1b => escape = vec![0x1b],
+            b if !escape.is_empty() => {
+                escape.push(b);
+                if escape.len() == 3 {
+                    if escape[2] == b'B' {
+                        note("down".to_string());
+                        on = 1 - on;
+                        draw(folder, on);
+                    }
+                    escape.clear();
+                }
+            }
+            b => note(format!("got {}", b as char)),
+        }
+    }
 }
 
 fn json(s: &str) -> String {
@@ -487,6 +553,9 @@ fn main() {
             let pointer = format!("{{\"sessionId\":\"{}\",\"environmentId\":\"env_1\",\"source\":\"standalone\",\"pid\":{},{}\"dir\":\"{}\"}}", id, pid, start, cwd);
             std::fs::write(project.join("bridge-pointer.json"), pointer).unwrap();
             std::process::Command::new(&exe).args(["--print", "--sdk-url", "wss://example.invalid"]).spawn().unwrap();
+        }
+        if let Ok(folder) = std::fs::read_to_string(dir.join("dialog")) {
+            trust_dialog(&folder, &note);
         }
         if dir.join("ask").exists() {
             raw();

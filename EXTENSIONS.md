@@ -497,16 +497,23 @@ by mistake, it is **not a security boundary**.
 1. the pane option `@ai_state` when it is set and not empty: the agent's own hooks say
    what it does (below), and that wins;
 2. else `done` when the pane is dead;
-3. `working` when an agent was found in the pane and it had output in the last 3 seconds
+3. `waiting` when the Claude Code found in the pane shows its "Trust this folder?" dialog
+   at the bottom of the screen (no hook runs before it is answered);
+4. `working` when an agent was found in the pane and it had output in the last 3 seconds
    (an agent's spinner);
-4. `idle` otherwise.
+5. `idle` otherwise.
+
+For 3, the screen of a pane running Claude Code is read after it had output, at most every
+300 ms. The dialog is recognised by its title, its "Yes, I trust this folder" option and
+its "enter to confirm" footer. A claude not found (one started without `--resume` or
+`--session-id`, still at the dialog, has written no record) is not shown.
 
 `#{ai_agents}` is how many live panes have an agent (found, or with `@ai_state` set), and
 `#{ai_working}`, `#{ai_waiting}`, `#{ai_idle}` how many of them have that `#{ai_state}`;
 ext-catppuccin shows them on the status line.
 
-`waiting` comes only from `@ai_state`. When a pane's `@ai_state` becomes `waiting`
-(seen right after the command that sets it) its window gets a bell, once, through
+Otherwise `waiting` comes only from `@ai_state`. When a pane starts waiting (an
+`@ai_state` is seen right after the command that sets it) its window gets a bell, once, through
 tmux's alerts: `monitor-bell`, `bell-action`, `visual-bell`, the `alert-bell` hook and
 `#{window_bell_flag}` apply, and `#{window_flags}` shows `!`. catppuccin's window tabs
 (ext-catppuccin) give every part its own colours, so `window-status-bell-style` does not

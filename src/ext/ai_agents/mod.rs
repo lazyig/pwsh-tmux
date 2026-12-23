@@ -70,8 +70,20 @@ pub struct State {
     next_token: u64,
     /// `ai-read -s`: where each (reader pane, read pane) has read to.
     cursors: HashMap<(Option<PaneId>, PaneId), ReadPos>,
-    /// Panes whose `@ai_state` was `waiting` at the last look (pane, generation).
+    /// Panes that waited for their user at the last look (pane, generation).
     waiting: HashSet<(PaneId, u32)>,
+    /// The screens of the panes running Claude Code, looked at for its trust dialog.
+    dialogs: HashMap<PaneId, Dialog>,
+}
+
+/// What a Claude Code pane's screen was last seen to ask.
+struct Dialog {
+    generation: u32,
+    /// It asks to trust its folder.
+    asks: bool,
+    /// When the screen is to be read (None: no output since it was).
+    due: Option<Instant>,
+    read: Option<Instant>,
 }
 
 /// Where a reader of a pane has read to (`ai-read -s`).
@@ -207,7 +219,8 @@ pub fn client_waits(cmds: &[Vec<String>]) -> bool {
 }
 
 /// `#{ai_state}` of a pane: its `@ai_state` when set (the agent's own hooks say it),
-/// else `done` for a dead pane, `working` when an agent was found in it that had output
+/// else `done` for a dead pane, `waiting` when its Claude Code asks to trust its folder
+/// (no hook runs before that is answered), `working` when an agent was found in it that had output
 /// in the last few seconds, else `idle`.
 fn state(srv: &Server, pane: PaneId) -> Option<String> {
     let p = srv.panes.get(&pane)?;
@@ -216,12 +229,66 @@ fn state(srv: &Server, pane: PaneId) -> Option<String> {
     }
     Some(if p.dead.is_some() {
         "done"
+    } else if asks_trust(srv, pane) {
+        "waiting"
     } else if super::ai_sessions::pane_agent(srv, pane).is_some() && recent(p.last_output) {
         "working"
     } else {
         "idle"
     }
     .into())
+}
+
+/// Whether the Claude Code in `pane` was last seen asking to trust its folder.
+fn asks_trust(srv: &Server, pane: PaneId) -> bool {
+    srv.ext.agents.dialogs.get(&pane).is_some_and(|d| d.asks && srv.panes.get(&pane).is_some_and(|p| p.generation == d.generation))
+}
+
+/// Whether `p` waits for its user: its `@ai_state` says so, or without one its screen
+/// does.
+fn waits(srv: &Server, p: &crate::server::Pane) -> bool {
+    match p.options.get("@ai_state").filter(|v| !v.is_empty()) {
+        Some(v) => v == "waiting",
+        None => p.dead.is_none() && asks_trust(srv, p.id),
+    }
+}
+
+/// Keeps a [`Dialog`] for each pane running Claude Code, and reads the screens that are
+/// due.
+fn read_dialogs(srv: &mut Server, now: Instant) {
+    let claude = |srv: &Server, pane: PaneId| {
+        matches!(super::ai_sessions::pane_agent(srv, pane), Some("claude" | "claude-rc")) && srv.panes.get(&pane).is_some_and(|p| p.dead.is_none())
+    };
+    let new: Vec<(PaneId, u32)> = srv
+        .panes
+        .values()
+        .filter(|p| claude(srv, p.id) && srv.ext.agents.dialogs.get(&p.id).is_none_or(|d| d.generation != p.generation))
+        .map(|p| (p.id, p.generation))
+        .collect();
+    for (pane, generation) in new {
+        srv.ext.agents.dialogs.insert(pane, Dialog { generation, asks: false, due: Some(now), read: None });
+    }
+    let gone: Vec<PaneId> = srv.ext.agents.dialogs.keys().copied().filter(|p| !claude(srv, *p)).collect();
+    for pane in gone {
+        srv.ext.agents.dialogs.remove(&pane);
+    }
+    let due: Vec<PaneId> = srv.ext.agents.dialogs.iter().filter(|(_, d)| d.due.is_some_and(|t| t <= now)).map(|(p, _)| *p).collect();
+    for pane in due {
+        let Some(p) = srv.panes.get(&pane) else { continue };
+        // a frame being drawn: later
+        let asks = (!p.screen().synchronized_output()).then(|| super::ai_sessions::asks_trust(p.screen()));
+        let Some(d) = srv.ext.agents.dialogs.get_mut(&pane) else { continue };
+        let Some(asks) = asks else {
+            d.due = Some(super::ai_sessions::next_read(Some(now), now));
+            continue;
+        };
+        (d.due, d.read) = (None, Some(now));
+        if std::mem::replace(&mut d.asks, asks) != asks
+            && let Some(wid) = srv.window_of(pane)
+        {
+            srv.mark_window_dirty(wid);
+        }
+    }
 }
 
 /// Whether output at `at` is less than WORKING old, by the clock the formats are expanded
@@ -367,7 +434,8 @@ fn wait_deadline(srv: &Server, w: &Wait, now: Instant) -> Option<Instant> {
     [w.deadline, idle].into_iter().flatten().min()
 }
 
-/// When [`tick`] next has work to do: the first wait to end by the clock, or now when a
+/// When [`tick`] next has work to do: the first wait to end by the clock, a screen to
+/// read ([`read_dialogs`]), or now when a
 /// pane's `@ai_state` has become or stopped being `waiting` since the last look (its
 /// bell rings in [`tick`], whatever set the option, even a command run after this turn's
 /// tick).
@@ -376,7 +444,8 @@ pub fn deadline(srv: &Server) -> Option<Instant> {
     if waiting_changed(srv) {
         return Some(now);
     }
-    srv.ext.agents.waits.iter().filter_map(|w| wait_deadline(srv, w, now)).min()
+    let reads = srv.ext.agents.dialogs.values().filter_map(|d| d.due);
+    srv.ext.agents.waits.iter().filter_map(|w| wait_deadline(srv, w, now)).chain(reads).min()
 }
 
 /// Whether wait `w` is over now, looking at the pane's text (`output`) or the clock.
@@ -427,6 +496,9 @@ fn check_all(srv: &mut Server, pane: Option<PaneId>, output: bool, clock: bool) 
 
 /// Output was parsed into `pane`.
 pub fn pane_output(srv: &mut Server, pane: PaneId) {
+    if let Some(d) = srv.ext.agents.dialogs.get_mut(&pane).filter(|d| d.due.is_none()) {
+        d.due = Some(super::ai_sessions::next_read(d.read, Instant::now()));
+    }
     if srv.ext.agents.waits.iter().any(|w| w.pane == pane && matches!(&w.what, What::Wait { re: Some(_), .. })) {
         // (only a match ends a wait here: nothing fails)
         check_all(srv, Some(pane), true, false);
@@ -506,17 +578,18 @@ pub fn tick(srv: &mut Server) {
     for k in stale {
         srv.ext.agents.cursors.remove(&k);
     }
+    read_dialogs(srv, now);
     if waiting_changed(srv) {
         ring_waiting(srv);
     }
 }
 
-/// Whether the panes whose `@ai_state` is `waiting` are not those of the last look
+/// Whether the panes that wait ([`waits`]) are not those of the last look
 /// ([`ring_waiting`]), without making the set.
 fn waiting_changed(srv: &Server) -> bool {
     let last = &srv.ext.agents.waiting;
     let mut n = 0;
-    for p in srv.panes.values().filter(|p| p.options.get("@ai_state") == Some("waiting")) {
+    for p in srv.panes.values().filter(|p| waits(srv, p)) {
         if !last.contains(&(p.id, p.generation)) {
             return true;
         }
@@ -525,11 +598,11 @@ fn waiting_changed(srv: &Server) -> bool {
     n != last.len()
 }
 
-/// Panes whose `@ai_state` became `waiting` since the last look: a bell in their window,
+/// Panes that started waiting ([`waits`]) since the last look: a bell in their window,
 /// through tmux's alerts (monitor-bell, bell-action, visual-bell, the window's bell flag
 /// and style).
 fn ring_waiting(srv: &mut Server) {
-    let now: HashSet<(PaneId, u32)> = srv.panes.values().filter(|p| p.options.get("@ai_state") == Some("waiting")).map(|p| (p.id, p.generation)).collect();
+    let now: HashSet<(PaneId, u32)> = srv.panes.values().filter(|p| waits(srv, p)).map(|p| (p.id, p.generation)).collect();
     let new: Vec<PaneId> = now.difference(&srv.ext.agents.waiting).map(|(p, _)| *p).collect();
     srv.ext.agents.waiting = now;
     for pane in new {
@@ -960,9 +1033,9 @@ ai-help
     This text.
 
 #{ai_state}: the pane's @ai_state if set (an agent's hooks set it: working, waiting,
-idle, ...), else done (the pane is dead), working (an agent found in the pane had
-output in the last 3 seconds) or idle. When a pane's @ai_state becomes \"waiting\" its
-window rings the bell once. #{ai_agent}: claude, claude-rc, codex, agy or empty. #{ai_agents},
+idle, ...), else done (the pane is dead), waiting (Claude Code asks to trust its
+folder), working (an agent found in the pane had output in the last 3 seconds) or
+idle. When a pane starts waiting its window rings the bell once. #{ai_agent}: claude, claude-rc, codex, agy or empty. #{ai_agents},
 #{ai_working}, #{ai_waiting}, #{ai_idle}: how many agents there are, and in each state.
 
 The owner rule only stops an agent from typing into the user's panes by mistake; it is

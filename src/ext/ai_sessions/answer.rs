@@ -43,8 +43,7 @@ impl Watch {
     /// The pane had output.
     pub fn output(&mut self, now: Instant) {
         if self.due.is_none() {
-            let settled = now + SETTLE;
-            self.due = Some(self.read.map_or(settled, |t| settled.max(t + EVERY)));
+            self.due = Some(next_read(self.read, now));
         }
     }
 
@@ -71,6 +70,13 @@ impl Watch {
         self.answers += 1;
         Some(last.clone())
     }
+}
+
+/// When a screen with output at `now`, last read at `read`, is to be read: once the rest
+/// of what is being drawn has come, and at most every [`EVERY`].
+pub(crate) fn next_read(read: Option<Instant>, now: Instant) -> Instant {
+    let settled = now + SETTLE;
+    read.map_or(settled, |t| settled.max(t + EVERY))
 }
 
 /// The yes/no question a line asks: its text up to the `(y/n)`, `[Y/n]`, `y/n?`,
