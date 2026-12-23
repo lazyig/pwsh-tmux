@@ -468,7 +468,7 @@ pub(super) fn split_options<'a>(args: &'a [String], takes_value: impl Fn(&str) -
 
 /// Whether two directories are the same: as written (without a trailing separator; on
 /// Windows either separator and any case), else once resolved.
-fn same_dir(a: &str, b: &str) -> bool {
+pub(super) fn same_dir(a: &str, b: &str) -> bool {
     let norm = |s: &str| {
         let s = if cfg!(windows) { s.replace('\\', "/").to_lowercase() } else { s.to_string() };
         let t = s.trim_end_matches('/');

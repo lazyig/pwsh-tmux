@@ -362,6 +362,60 @@ fn a_claude_at_the_trust_dialog_is_waiting() {
     wait_for("the answer", || state().ends_with(" 0\n"));
 }
 
+/// Restores a claude-rc entry recorded in `proj` whose command asks to trust `folder`
+/// (as `form`: "dialog" or "prompt"), with `set` in the configuration.
+fn restore_asking(name: &str, form: &str, folder: Option<&str>, set: &str) -> Ai {
+    let ai = Ai::new(name);
+    let fake = fake_rc(&ai);
+    let proj = ai.dir.join("proj");
+    std::fs::write(ai.dir.join(form), folder.map_or_else(|| proj.to_string_lossy().into_owned(), str::to_string)).unwrap();
+    write_snapshot(&ai, &[entry("work", 2, "rc", 0, 1, &proj, "claude-rc", Some("session_trust1"))]);
+    let cfg = ai.config(&format!("{}{set}", rc_templates(&fake)));
+    ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "other"]);
+    ai
+}
+
+#[test]
+fn a_claude_rc_trust_dialog_is_answered() {
+    let ai = restore_asking("ext-ai-trust", "dialog", None, "");
+    wait_long("the answer", || calls(&ai).contains("enter on "));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(calls(&ai).ends_with("\ndown\nenter on 1\n") && calls(&ai).matches('\n').count() == 3, "{}", calls(&ai));
+    let messages = ai.ok(&["show-messages"]);
+    assert!(messages.contains("ai-sessions: answered the question to trust ") && messages.contains(" with Enter"), "{messages}");
+}
+
+#[test]
+fn a_claude_rc_trust_line_is_answered() {
+    let ai = restore_asking("ext-ai-trustline", "prompt", None, "");
+    wait_long("the answer", || calls(&ai).contains("line y\n"));
+    let messages = ai.ok(&["show-messages"]);
+    assert!(messages.contains("ai-sessions: answered the question to trust ") && messages.contains(" with y Enter"), "{messages}");
+}
+
+#[test]
+fn a_trust_question_is_left_when_off_or_for_another_folder() {
+    let off = "set -g @ai-claude-rc-trust off\n";
+    let elsewhere = if cfg!(windows) { "C:\\elsewhere" } else { "/elsewhere" };
+    let asking = [
+        restore_asking("ext-ai-trust-off", "dialog", None, off),
+        restore_asking("ext-ai-trust-other", "dialog", Some(elsewhere), ""),
+        restore_asking("ext-ai-trustline-off", "prompt", None, off),
+        restore_asking("ext-ai-trustline-other", "prompt", Some(elsewhere), ""),
+    ];
+    for ai in &asking[..2] {
+        ai.wait_text("work:2.0", "enter to confirm");
+    }
+    for ai in &asking[2..] {
+        ai.wait_text("work:2.0", "? [y/N]");
+    }
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    for ai in &asking {
+        // only the command line: no key
+        assert_eq!(calls(ai).matches('\n').count(), 1, "{}", calls(ai));
+    }
+}
+
 /// The ai-* commands do not take tmux's prefixes: `a` is still attach-session (the only
 /// tmux command starting with it), and `ai-li` is still ai-list (`ai-l` too without
 /// ext-ai-agents, whose ai-ls shares it).
@@ -553,6 +607,13 @@ fn main() {
             let pointer = format!("{{\"sessionId\":\"{}\",\"environmentId\":\"env_1\",\"source\":\"standalone\",\"pid\":{},{}\"dir\":\"{}\"}}", id, pid, start, cwd);
             std::fs::write(project.join("bridge-pointer.json"), pointer).unwrap();
             std::process::Command::new(&exe).args(["--print", "--sdk-url", "wss://example.invalid"]).spawn().unwrap();
+        }
+        if let Ok(folder) = std::fs::read_to_string(dir.join("prompt")) {
+            print!("Trust {}? [y/N] ", folder);
+            std::io::stdout().flush().unwrap();
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            note(format!("line {}", line.trim()));
         }
         if let Ok(folder) = std::fs::read_to_string(dir.join("dialog")) {
             trust_dialog(&folder, &note);

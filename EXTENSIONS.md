@@ -326,7 +326,8 @@ named sessions at login should use `new-session -A -s NAME` or
    every pane of the window was an agent, `tiled` otherwise;
 4. the agent's resume command is typed into the shell, followed by Enter, so the pane
    stays when the agent exits and the command is in the shell's history;
-5. in a `claude-rc` pane, a yes/no question the command asks is answered (below).
+5. in a `claude-rc` pane, a yes/no question the command asks, and its question whether
+   to trust its folder, are answered (below).
 
 Agent sessions already running in this server, or restored by it before, are skipped, so
 running `ai-restore` again adds nothing. Show what happened with `show-messages`
@@ -353,7 +354,8 @@ created new without following links.
 | `@ai-restore` | on; `off` (or `no`, `false`, `0`, `none`) turns off the automatic restore (the snapshot is kept for `ai-restore`) |
 | `@ai-restore-claude-rc` | on; `off` (or `no`, `false`, `0`, `none`) leaves `claude-rc` entries out of the automatic restore and `ai-restore` |
 | `@ai-claude-rc-answer` | on; `off` (or `no`, `false`, `0`, `none`) answers no question |
-| `@ai-claude-rc-answer-keys` | `y` (`send-keys` key names separated by spaces, for example `y Enter`) |
+| `@ai-claude-rc-answer-keys` | `y Enter` (`send-keys` key names separated by spaces) |
+| `@ai-claude-rc-trust` | on; `off` (or `no`, `false`, `0`, `none`) leaves Claude Code's trust question in a restored `claude-rc` pane to you |
 | `@ai-resume-claude-rc` | `claude remote-control --session-id #{ai_session_id}` |
 | `@ai-continue-claude-rc` | `claude remote-control --continue` (when the id is not known) |
 | `@ai-resume-claude` | `claude --resume #{ai_session_id}` |
@@ -376,15 +378,39 @@ Control server runs in its directory.
 
 The command a restore types may ask a yes/no question before it starts. For 60 seconds
 after typing it (less if the server is found running with its session id), the server
-reads the lines around that pane's cursor when the pane has output, and sends
-`@ai-claude-rc-answer-keys` for a question it has not answered: at most 3 answers a pane,
-each in the message log. A question is recognised only by its text, in any case:
+reads that pane's screen when the pane has output. For a yes/no question in the lines
+around the cursor that it has not answered it sends `@ai-claude-rc-answer-keys`. Keys are
+sent at most 3 times a pane (the trust question's included, below), each in the message
+log. A question is recognised only by its text, in any case:
 `(y/n)`, `[y/n]`, `y/n?`, `(yes/no)` or `[yes/no]` (so also `(Y/n)`, `[y/N]`). A menu to
 choose from with the arrow keys is not one. Any such text near the cursor in that time is
-answered, also a question from the shell's start-up files; `set -g @ai-claude-rc-answer
-off` turns answering off, or change the keys if `y` is not what your question takes.
+answered, also a question from the shell's start-up files (but no `[y/n]` question about
+trust); `set -g @ai-claude-rc-answer off` turns answering off, or change the keys if
+`y Enter` is not what your question takes.
 Panes not restored by ai-sessions as `claude-rc` are never typed into, and neither is a
 pane in a mode or a window with `synchronize-panes` on.
+
+#### The folder trust question
+
+**Security:** trusting a folder lets the files in it (settings, hooks and the like) run
+code without asking. `@ai-claude-rc-trust` is on by default and says yes for you, only in
+a pane restored as `claude-rc`, only within the 60 seconds above, and only when the
+question names the directory the Remote Control server was recorded in. Whatever was put
+in that directory since is trusted with it. In your home directory Claude Code asks at
+every start, so there it is answered at every restore. `set -g @ai-claude-rc-trust off`
+leaves the question to you (ext-ai-agents shows the pane as `waiting`). Plain `claude`,
+`codex` and `agy` panes are never answered.
+
+It is recognised in two forms, each only as the last thing on the screen:
+
+- the line `claude remote-control` asks before it starts, `Trust <directory>? [y/N]`
+  (`~` for your home directory and a trailing `/` are understood): answered with `y` and
+  `Enter`;
+- Claude Code's dialog, with the title "Trust this folder?", the directory below it, the
+  option "Yes, I trust this folder" and the footer "enter to confirm": `Down` is sent
+  while the cursor (`❯`) is on another option (twice at most), and `Enter` only once the
+  screen shows the cursor on "Yes, I trust this folder". A directory too long for the
+  pane's width, which the dialog breaks into several lines, is not answered.
 
 ### Commands and formats
 

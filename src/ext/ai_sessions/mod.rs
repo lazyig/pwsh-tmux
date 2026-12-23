@@ -18,7 +18,8 @@
 //!   command typed into them (`@ai-resume-<agent>`, `@ai-continue-<agent>`).
 //! - A pane running Claude Code Remote Control is an agent of its own (`claude-rc`,
 //!   [`claude_rc`]): `@ai-restore-claude-rc off` leaves such panes out of a restore, and
-//!   a yes/no question the restored command asks is answered ([`answer`]).
+//!   a yes/no question the restored command asks, or its question whether to trust the
+//!   folder it was recorded in, is answered ([`answer`], [`trust`]).
 //! - `ai-list`, `ai-save` and `ai-restore` show, write and restore by hand;
 //!   `#{pane_ai_agent}` and `#{pane_ai_session_id}` name a pane's agent.
 
@@ -466,7 +467,7 @@ fn restore(srv: &mut Server, entries: &[Entry], dry_run: bool) -> (Vec<String>, 
                 let until = now + RESTORED_GRACE;
                 for ((e, c), pane) in commands.iter().zip(panes) {
                     if e.agent == snapshot::Agent::ClaudeRc {
-                        answer::watch(srv, pane, now);
+                        answer::watch(srv, pane, &e.cwd, now);
                     }
                     srv.ext.ai.held.retain(|h| h.key() != e.key());
                     srv.ext.ai.restored.insert(e.key());
