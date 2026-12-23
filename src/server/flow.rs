@@ -432,8 +432,14 @@ struct Source {
 
 /// Bytes after which the Unix reader queues what it has read rather than read on: what is
 /// queued before the client's input is handled stays short (a read may still return more).
-#[cfg(unix)]
+/// macOS terminals return at most about 1 KiB a read, and there commands waited behind
+/// larger batches (measured: a command took about 16 ms with 16 KiB batches and a 64 KiB
+/// budget, 6 ms with 1 KiB and 4 KiB, with no loss of throughput); on Linux the smaller
+/// values cost throughput and gained nothing.
+#[cfg(all(unix, not(target_os = "macos")))]
 const COALESCE: usize = 16 * 1024;
+#[cfg(target_os = "macos")]
+const COALESCE: usize = 1024;
 
 /// A read of fewer bytes than this has caught up with a program that is still writing: the
 /// reader queues what it has and polls again, rather than read on for what little has come
@@ -445,9 +451,11 @@ const SHORT_READ: usize = 256;
 /// Bytes of all panes queued to the main loop at which the Unix reader stops reading,
 /// until half have been handled: what a client's input and commands wait behind does not
 /// grow with the number of panes writing, and the output waits in the terminals, which
-/// makes the next reads larger.
-#[cfg(unix)]
+/// makes the next reads larger. Smaller on macOS (see [`COALESCE`]).
+#[cfg(all(unix, not(target_os = "macos")))]
 const BUDGET: usize = 64 * 1024;
+#[cfg(target_os = "macos")]
+const BUDGET: usize = 4 * 1024;
 
 /// What the Unix reader has queued to the main loop and not seen handled.
 #[cfg(unix)]

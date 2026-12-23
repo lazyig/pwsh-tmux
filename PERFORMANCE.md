@@ -193,6 +193,14 @@ tmux's event loop does (`src/server/flow.rs`, `Readers`):
 - Releases are built with fat LTO and one codegen unit: the binary is 7.9 MB
   instead of 10.1 MB and server CPU about 10% lower, for twice the build time.
 
+On macOS the reader queues each read (1 KiB) and stops at 4 KiB queued. With the
+Linux values (16 KiB, 64 KiB) a command waited behind the larger batches: on an
+Apple Silicon Mac, `keys` p50 was 15.9 ms against 12.8 ms for v0.5.11; with 1 KiB
+and 4 KiB it is 6.0 ms, and 20 x `seq` with a client takes as long as v0.5.11
+(2.87 s against 2.85 s), for more CPU than the larger values but no more than
+v0.5.11. On Linux the small values made 20 x `seq` about 15% slower and commands
+no faster, so Linux keeps 16 KiB and 64 KiB.
+
 Windows keeps a reader and a writer thread per pane.
 
 Linux, a shared 8-CPU host, medians of runs that alternated the builds (load
