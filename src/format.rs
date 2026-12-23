@@ -2112,6 +2112,9 @@ const ATTRS: [(&str, u16); 15] = [
 /// Apply one style word. Returns Err for unknown words or bad values. Theme colours are
 /// resolved through `vars` when given.
 fn apply_word(word: &str, st: &mut Style, align: &mut Align, base: Style, vars: Option<&dyn Vars>) -> Result<(), String> {
+    if word.len() > STYLE_WORD_MAX {
+        return Err("style word too long".into());
+    }
     let w = word.to_ascii_lowercase();
     if w.is_empty() {
         return Ok(());
@@ -2195,6 +2198,15 @@ fn parse_dim(val: &str) -> Result<u8, String> {
 /// The words of a style, split at style_parse's delimiters (space, comma and newline).
 pub(crate) fn style_words(s: &str) -> impl Iterator<Item = &str> {
     s.split([',', ' ', '\n']).filter(|w| !w.is_empty())
+}
+
+/// style_parse copies each word into a char[256] and fails the whole style on a longer one.
+const STYLE_WORD_MAX: usize = 255;
+
+/// The style, or an empty one when a word is too long for style_parse to take any of it
+/// (for those that read single words of a style).
+pub(crate) fn parsable_style(s: &str) -> &str {
+    if style_words(s).all(|w| w.len() <= STYLE_WORD_MAX) { s } else { "" }
 }
 
 /// Parse a style string like "fg=red,bg=colour235,bold,noitalics" applying it on top of `base`.
@@ -3871,6 +3883,25 @@ mod tests {
         assert_eq!(x("#{c: red}|#{c:red }", &[]), "|");
         assert_eq!(parse_color(" red"), None);
         assert_eq!(parse_color("colour 300"), None);
+    }
+
+    #[test]
+    fn style_words_over_255_bytes_fail_the_whole_style() {
+        let base = Style::default();
+        // every kind of word, each valid but for its length
+        let word = |head: &str, fill: char, len: usize| format!("{head}{}", fill.to_string().repeat(len - head.len()));
+        for (head, fill) in [("link=", 'a'), ("range=user|", 'a'), ("range=window|", '0'), ("width=", '0'), ("pad=", '0'), ("dim=", '0')] {
+            assert!(parse_style(&word(head, fill, 255), base).is_ok(), "{head}");
+            assert!(parse_style(&format!("fg=red,{}", word(head, fill, 256)), base).is_err(), "{head}");
+        }
+        // the directive is dropped and the text goes on in the style before it
+        let long = word("link=", 'a', 256);
+        let text = format!("#[fg=red]a#[fg=blue,{long}]b");
+        let drawn = spans(&text, base);
+        assert_eq!(drawn.iter().map(|s| s.text.as_str()).collect::<String>(), "ab");
+        assert!(drawn.iter().all(|s| s.style.fg == Color::Idx(1) && s.link.is_none()), "{drawn:?}");
+        assert_eq!(parsable_style(&format!("align=right,{long}")), "");
+        assert_eq!(parsable_style("align=right"), "align=right");
     }
 
     #[test]

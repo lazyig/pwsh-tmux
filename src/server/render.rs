@@ -469,7 +469,7 @@ fn style_value<'a>(word: &'a str, key: &str) -> Option<&'a str> {
 /// The align= of a style, "left" without one; noalign takes it back (style_parse).
 fn style_align(style: &str) -> &'static str {
     let mut align = "left";
-    for word in format::style_words(style) {
+    for word in format::style_words(format::parsable_style(style)) {
         if word.eq_ignore_ascii_case("noalign") { align = "left"; }
         let Some(value) = style_value(word, "align=") else { continue };
         if let Some(a) = ["left", "centre", "right", "absolute-centre"].into_iter().find(|a| value.eq_ignore_ascii_case(a)) { align = a; }
@@ -479,7 +479,7 @@ fn style_align(style: &str) -> &'static str {
 
 /// The fill= colour and align= of a style (tmux keeps both in struct style).
 fn style_fill_align(style: &str) -> (Option<Color>, &'static str) {
-    let fill = format::style_words(style).filter_map(|w| style_value(w, "fill=")).fold(None, |_, v| format::parse_fill(v, None));
+    let fill = format::style_words(format::parsable_style(style)).filter_map(|w| style_value(w, "fill=")).fold(None, |_, v| format::parse_fill(v, None));
     (fill, style_align(style))
 }
 
@@ -519,7 +519,7 @@ pub(crate) struct PromptLayout {
 
 pub(crate) fn message_area(width: u16, style: &str) -> (u16, u16) {
     let mut w = width;
-    for word in format::style_words(style) {
+    for word in format::style_words(format::parsable_style(style)) {
         if let Some(value) = style_value(word, "width=") {
             let n = if let Some(pct) = value.strip_suffix('%') {
                 pct.parse::<u32>().ok().map(|p| (width as u32 * p / 100) as u16)
@@ -824,7 +824,8 @@ fn overlay_style(cell: &mut Style, over: Style) {
 /// A link= of a style as a hyperlink: one for each URI, apart from the panes' links.
 /// As hyperlinks_put, the URI is stored vis-encoded (utf8_stravis with
 /// VIS_OCTAL|VIS_CSTYLE) and one over MAX_HYPERLINK_URI bytes once encoded is no link:
-/// it is written to the client's terminal inside an OSC 8.
+/// it is written to the client's terminal inside an OSC 8. (A style's own link= stays
+/// under that: style_parse takes words of 255 bytes at most.)
 fn style_link(uri: &str) -> Option<std::sync::Arc<vt100::Hyperlink>> {
     use std::hash::{Hash, Hasher};
     use super::cmds::vis;

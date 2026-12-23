@@ -252,7 +252,7 @@ pub fn style_colours(value: &str, vars: &dyn format::Vars) -> (StyleColour, Styl
     let value = format::expand(value, vars);
     let mut fg_name = None;
     let mut bg_name = None;
-    for word in value.split([',', ' ']) {
+    for word in format::parsable_style(&value).split([',', ' ']) {
         if word.eq_ignore_ascii_case("default") { fg_name = None; bg_name = None; }
         if let Some((key, val)) = word.split_once('=') {
             let val = val.to_ascii_lowercase();

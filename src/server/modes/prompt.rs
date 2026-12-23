@@ -276,7 +276,7 @@ impl PanePrompt {
 /// fill= and align= of a style (the rest of it is parsed by parse_style_with).
 fn fill_align(s: &str, vars: &VarCtx) -> (Option<Color>, String) {
     let (mut fill, mut align) = (None, String::from("left"));
-    for word in s.split([',', ' ', '\n']).filter(|w| !w.is_empty()) {
+    for word in crate::format::style_words(crate::format::parsable_style(s)) {
         let lower = word.to_ascii_lowercase();
         if let Some(v) = lower.strip_prefix("fill=") {
             fill = crate::format::parse_fill(v, Some(vars));

@@ -422,7 +422,7 @@ impl Server {
         let show = matches!(self.panes.get(&pane).and_then(|p| p.mode.as_ref()), Some(PaneMode::Copy(cm)) if cm.position_shown());
         let position_text = if show { Some(self.expand(t, cid, self.opt_pane_str(pane, "copy-mode-position-format"))) } else { None };
         // noattr is not kept in a Style: look for it in the expanded option
-        let noattr = self.expand(t, cid, self.opt_window_str(wid, "copy-mode-selection-style")).split([',', ' ']).any(|a| a.trim() == "noattr");
+        let noattr = format::parsable_style(&self.expand(t, cid, self.opt_window_str(wid, "copy-mode-selection-style"))).split([',', ' ']).any(|a| a.trim() == "noattr");
         RenderStyle {
             selection: style("copy-mode-selection-style"),
             selection_noattr: noattr,
