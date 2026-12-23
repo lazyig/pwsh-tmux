@@ -3084,7 +3084,7 @@ fn palettes_stay_over_respawn_and_popups_have_their_own() {
     run(&mut f, &["respawn-pane", "-k"]);
     let (tx, pane_input) = mpsc::channel();
     let pane = f.pane;
-    f.panes.get_mut(&pane).unwrap().input = tx;
+    f.panes.get_mut(&pane).unwrap().input = tx.into();
     f.pane_input = pane_input;
     feed(&mut f, CELLS);
     assert_eq!(drawn_styles(&mut f, 1)[0].fg, rgb(0x12, 0x34, 0x56));
@@ -3093,7 +3093,7 @@ fn palettes_stay_over_respawn_and_popups_have_their_own() {
     run(&mut f, &["display-popup", "-w", "20", "-h", "5", "cat"]);
     let popup = match &f.clients[&1].overlay { Some(Overlay::Popup(p)) => p.pane, _ => panic!("no popup") };
     let (tx, popup_input) = mpsc::channel();
-    f.panes.get_mut(&popup).unwrap().input = tx;
+    f.panes.get_mut(&popup).unwrap().input = tx.into();
     let g = f.panes[&popup].generation;
     f.pane_data(popup, g, b"\x1b]4;1;#010101\x07\x1b[31mA\x1b[32mB\x1b]4;2;?\x07\x1b]4;3;?\x07\x1b[5n");
     // (a popup asks no terminal)
