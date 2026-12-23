@@ -523,8 +523,9 @@ by mistake, it is **not a security boundary**.
 1. the pane option `@ai_state` when it is set and not empty: the agent's own hooks say
    what it does (below), and that wins;
 2. else `done` when the pane is dead;
-3. `waiting` when the Claude Code found in the pane shows its "Trust this folder?" dialog
-   at the bottom of the screen (no hook runs before it is answered);
+3. `waiting` when the Claude Code found in the pane (`claude` or `claude-rc`) asks to
+   trust its folder at the bottom of the screen, with its "Trust this folder?" dialog or
+   its `Trust <directory>? [y/N]` line (no hook runs before it is answered);
 4. `working` when an agent was found in the pane and it had output in the last 3 seconds
    (an agent's spinner);
 5. `idle` otherwise.
