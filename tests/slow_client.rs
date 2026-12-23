@@ -15,7 +15,7 @@ fn a_stopped_client_is_kept_and_redrawn_when_it_continues() {
     let ctx = Ctx::new("slow");
     let go = std::env::temp_dir().join(format!("pwsh-tmux-slow-{}", ctx.socket));
     let _ = std::fs::remove_file(&go);
-    let pane = format!("while [ ! -e '{}' ]; do sleep 0.05; done; seq 1 300000; echo END; exec sleep 1000", go.display());
+    let pane = format!("while [ ! -e '{}' ]; do sleep 0.05; done; seq -f %.0f 1 300000; echo END; exec sleep 1000", go.display());
     ctx.ok(&["-f", "/dev/null", "new-session", "-d", "-s", "s", "-x", "120", "-y", "32", "sh", "-c", &pane]);
     ctx.ok(&["set", "-g", "status", "off"]);
     ctx.ok(&["split-window", "-h", "-t", "s", "sh", "-c", &pane]);
@@ -183,7 +183,7 @@ fn a_control_client_that_reads_slowly_holds_the_pane_back_and_loses_nothing() {
     let go = std::env::temp_dir().join(format!("pwsh-tmux-ctlthrottle-{}", ctx.socket));
     let _ = std::fs::remove_file(&go);
     // 3000000 numbered lines, 23 MB of pane output
-    let pane = format!("while [ ! -e '{}' ]; do sleep 0.05; done; seq 1 3000000; echo END; exec sleep 1000", go.display());
+    let pane = format!("while [ ! -e '{}' ]; do sleep 0.05; done; seq -f %.0f 1 3000000; echo END; exec sleep 1000", go.display());
     ctx.ok(&["-f", "/dev/null", "new-session", "-d", "-s", "s", "-x", "80", "-y", "24", "sh", "-c", &pane]);
     let mut child = ctx.command().args(["-C", "attach", "-t", "s"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -241,7 +241,7 @@ fn a_control_client_with_pause_after_has_the_pane_paused_not_ended() {
     let ctx = Ctx::new("ctlpause");
     let go = std::env::temp_dir().join(format!("pwsh-tmux-ctlpause-{}", ctx.socket));
     let _ = std::fs::remove_file(&go);
-    let pane = format!("while [ ! -e '{}' ]; do sleep 0.05; done; seq 1 100000; echo END; while [ ! -e '{}.2' ]; do sleep 0.05; done; echo AGAIN; exec sleep 1000", go.display(), go.display());
+    let pane = format!("while [ ! -e '{}' ]; do sleep 0.05; done; seq -f %.0f 1 100000; echo END; while [ ! -e '{}.2' ]; do sleep 0.05; done; echo AGAIN; exec sleep 1000", go.display(), go.display());
     ctx.ok(&["-f", "/dev/null", "new-session", "-d", "-s", "s", "-x", "80", "-y", "24", "sh", "-c", &pane]);
     for _ in 0..3 {
         ctx.ok(&["new-window", "-d", "-t", "s:", "sh", "-c", &pane]);
@@ -301,7 +301,7 @@ fn a_pane_held_back_for_a_control_client_still_exits_is_killed_and_respawned() {
     use std::time::Duration;
 
     let ctx = Ctx::new("ctlheld");
-    ctx.ok(&["-f", "/dev/null", "new-session", "-d", "-s", "s", "-x", "80", "-y", "24", "sh", "-c", "seq 1 3000000"]);
+    ctx.ok(&["-f", "/dev/null", "new-session", "-d", "-s", "s", "-x", "80", "-y", "24", "sh", "-c", "seq -f %.0f 1 3000000"]);
     ctx.ok(&["new-window", "-d", "-t", "s:", "sh", "-c", "exec sleep 1000"]);
     let mut child = ctx.command().args(["-C", "attach", "-t", "s"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -325,7 +325,7 @@ fn a_pane_held_back_for_a_control_client_still_exits_is_killed_and_respawned() {
     let _ = writeln!(stdin);
     drain.wait_tail("the exit", 60, |t| t.ends_with("%exit\n"));
     assert_eq!(child.wait().unwrap().code(), Some(0));
-    ctx.ok(&["new-window", "-d", "-t", "s:", "sh", "-c", "seq 1 3000000; exec sleep 1000"]);
+    ctx.ok(&["new-window", "-d", "-t", "s:", "sh", "-c", "seq -f %.0f 1 3000000; exec sleep 1000"]);
     let held = ctx.ok(&["list-windows", "-t", "s", "-F", "#{window_index}"]).lines().last().unwrap().to_string();
     let target = format!("s:{held}");
     let mut second = ctx.command().args(["-C", "attach", "-t", "s"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
@@ -334,7 +334,7 @@ fn a_pane_held_back_for_a_control_client_still_exits_is_killed_and_respawned() {
     wait_for("the second client", || ctx.ok(&["list-clients"]).lines().count() == 1);
     // (a new pane's output may be all read before the client attached: respawn it, which
     // prints again with the client there)
-    ctx.ok(&["respawn-pane", "-k", "-t", &target, "sh", "-c", "seq 1 3000000; exec sleep 1000"]);
+    ctx.ok(&["respawn-pane", "-k", "-t", &target, "sh", "-c", "seq -f %.0f 1 3000000; exec sleep 1000"]);
     std::thread::sleep(Duration::from_secs(4));
     let screen = ctx.capture(&target);
     assert!(!screen.lines().any(|l| l.trim() == "3000000"), "the pane was not held back:\n{screen}");
@@ -369,7 +369,7 @@ fn a_held_back_pane_does_not_stop_panes_the_control_client_has_nothing_of() {
     let _stdin = child.stdin.take().unwrap();
     let _stdout = child.stdout.take().unwrap();
     wait_for("the control client", || ctx.ok(&["list-clients"]).lines().count() == 1);
-    let flood = ctx.ok(&["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "s:", "sh", "-c", "seq 1 3000000; exec sleep 1000"]).trim().to_string();
+    let flood = ctx.ok(&["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "s:", "sh", "-c", "seq -f %.0f 1 3000000; exec sleep 1000"]).trim().to_string();
     let mut last = String::new();
     wait_for("the flooding pane to be held back", || {
         std::thread::sleep(Duration::from_millis(500));
