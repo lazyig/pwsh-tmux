@@ -96,6 +96,22 @@ impl Drain {
         String::from_utf8_lossy(&self.data.lock().unwrap()).into_owned()
     }
 
+    /// wait_for on the last 4 KiB alone, for output too long to look through each time.
+    fn wait_tail(&self, what: &str, secs: u64, f: impl Fn(&str) -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        loop {
+            let tail = {
+                let d = self.data.lock().unwrap();
+                String::from_utf8_lossy(&d[d.len().saturating_sub(4096)..]).into_owned()
+            };
+            if f(&tail) {
+                return;
+            }
+            assert!(std::time::Instant::now() < end, "no {what}; ending {tail:?}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     fn wait_for(&self, what: &str, secs: u64, f: impl Fn(&str) -> bool) {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
         while !f(&self.text()) {
@@ -130,12 +146,31 @@ fn output_text(all: &str, pane: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The pane's screen once it has not changed for half a second.
+#[cfg(unix)]
+fn stopped_screen(ctx: &common::Ctx, target: &str) -> String {
+    let mut last = String::new();
+    common::wait_for("the pane to stop", || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let screen = ctx.capture(target);
+        let stopped = !screen.trim().is_empty() && screen == last;
+        last = screen;
+        stopped
+    });
+    last
+}
+
 /// tmux 3.8 does not end a control client whose stdout is slow but takes what is written:
 /// server_client_check_pane_buffer stops reading the pane while the client has output it
 /// has not written, so the program writing to the pane blocks. Here the client's stdout
 /// is not read at all for a while (the pane stops short of its end, and nothing is
 /// dropped), then read slowly: every line of the pane arrives, in order, and the client
 /// leaves with a plain %exit.
+///
+/// Whether tmux holds a pane at once depends on what is left of its write buffer when
+/// stdout stops taking more (the next test but two); where nothing is left, it queues
+/// what the pane writes, and here the pane is held at half of what a client may hold
+/// (16 MiB). So the pane prints more than that, and stops short of its end either way.
 #[cfg(unix)]
 #[test]
 fn a_control_client_that_reads_slowly_holds_the_pane_back_and_loses_nothing() {
@@ -147,8 +182,8 @@ fn a_control_client_that_reads_slowly_holds_the_pane_back_and_loses_nothing() {
     let ctx = Ctx::new("ctlthrottle");
     let go = std::env::temp_dir().join(format!("pwsh-tmux-ctlthrottle-{}", ctx.socket));
     let _ = std::fs::remove_file(&go);
-    // 300000 numbered lines, 2 MB of pane output
-    let pane = format!("while [ ! -e '{}' ]; do sleep 0.05; done; seq 1 300000; echo END; exec sleep 1000", go.display());
+    // 3000000 numbered lines, 23 MB of pane output
+    let pane = format!("while [ ! -e '{}' ]; do sleep 0.05; done; seq 1 3000000; echo END; exec sleep 1000", go.display());
     ctx.ok(&["-f", "/dev/null", "new-session", "-d", "-s", "s", "-x", "80", "-y", "24", "sh", "-c", &pane]);
     let mut child = ctx.command().args(["-C", "attach", "-t", "s"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -156,15 +191,13 @@ fn a_control_client_that_reads_slowly_holds_the_pane_back_and_loses_nothing() {
     wait_for("the control client", || ctx.ok(&["list-clients"]).lines().count() == 1);
     std::fs::write(&go, b"").unwrap();
 
-    // nobody reads the client's stdout: the pane's program is blocked well before its end
-    // (an unthrottled pane would be done in a moment, its output queued in the client)
-    std::thread::sleep(Duration::from_secs(5));
-    let screen = ctx.capture("s");
+    // nobody reads the client's stdout: the pane's program is blocked before its end
+    std::thread::sleep(Duration::from_secs(1));
+    let screen = stopped_screen(&ctx, "s");
     assert!(!screen.lines().any(|l| l == "END"), "the pane ran to its end with stdout not read:\n{screen}");
-    let last: u32 = screen.lines().rev().find_map(|l| l.trim().parse().ok()).unwrap_or(0);
-    assert!(last < 300000, "the pane printed all of it ({last})");
+    let before: u32 = screen.lines().rev().find_map(|l| l.trim().parse().ok()).unwrap_or(0);
+    assert!(before < 3000000, "the pane printed all of it ({before})");
     assert!(child.try_wait().unwrap().is_none());
-    let before = last;
     std::thread::sleep(Duration::from_secs(1));
     let after: u32 = ctx.capture("s").lines().rev().find_map(|l| l.trim().parse().ok()).unwrap_or(0);
     assert_eq!(before, after, "the pane went on while its output could not be taken");
@@ -172,19 +205,19 @@ fn a_control_client_that_reads_slowly_holds_the_pane_back_and_loses_nothing() {
     // now read it, slowly
     drain.go.store(true, std::sync::atomic::Ordering::SeqCst);
     let start = Instant::now();
-    drain.wait_for("END", 120, |t| t.contains("END"));
+    drain.wait_tail("END", 120, |t| t.contains("END"));
     let text = drain.text();
     assert!(!text.contains("too far behind"), "{:.300}", text);
     let lines = output_text(&text, "%0").replace('\r', "");
     let mut expect = String::new();
-    for n in 1..=300000 {
+    for n in 1..=3000000 {
         expect.push_str(&n.to_string());
         expect.push('\n');
     }
     expect.push_str("END\n");
     assert!(lines.ends_with(&expect), "the pane's output is not whole after {:?}: {} bytes, ends {:?}", start.elapsed(), lines.len(), &lines[lines.len().saturating_sub(60)..]);
     let _ = writeln!(stdin);
-    drain.wait_for("the exit", 60, |t| t.ends_with("%exit\n"));
+    drain.wait_tail("the exit", 60, |t| t.ends_with("%exit\n"));
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(0));
     let _ = std::fs::remove_file(&go);
@@ -268,7 +301,7 @@ fn a_pane_held_back_for_a_control_client_still_exits_is_killed_and_respawned() {
     use std::time::Duration;
 
     let ctx = Ctx::new("ctlheld");
-    ctx.ok(&["-f", "/dev/null", "new-session", "-d", "-s", "s", "-x", "80", "-y", "24", "sh", "-c", "seq 1 300000"]);
+    ctx.ok(&["-f", "/dev/null", "new-session", "-d", "-s", "s", "-x", "80", "-y", "24", "sh", "-c", "seq 1 3000000"]);
     ctx.ok(&["new-window", "-d", "-t", "s:", "sh", "-c", "exec sleep 1000"]);
     let mut child = ctx.command().args(["-C", "attach", "-t", "s"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -280,19 +313,19 @@ fn a_pane_held_back_for_a_control_client_still_exits_is_killed_and_respawned() {
     assert!(child.try_wait().unwrap().is_none());
     // read: all of it, then the window goes
     drain.go.store(true, std::sync::atomic::Ordering::SeqCst);
-    drain.wait_for("the window to go", 120, |t| t.contains("\n%window-close @0\n"));
+    drain.wait_tail("the window to go", 120, |t| t.contains("\n%window-close @0\n"));
     let text = drain.text();
     let lines = output_text(&text, "%0").replace('\r', "");
-    assert!(lines.ends_with("299999\n300000\n"), "ends {:?}", &lines[lines.len().saturating_sub(40)..]);
+    assert!(lines.ends_with("2999999\n3000000\n"), "ends {:?}", &lines[lines.len().saturating_sub(40)..]);
     assert!(text.find("\n%output %0 ").unwrap() < text.find("\n%window-close @0\n").unwrap());
     assert!(!text.contains("too far behind"));
 
     // a held pane: killed and respawned without waiting for the client. (The first client
     // leaves; a second one, whose stdout nobody reads, is the only one the pane shows.)
     let _ = writeln!(stdin);
-    drain.wait_for("the exit", 60, |t| t.ends_with("%exit\n"));
+    drain.wait_tail("the exit", 60, |t| t.ends_with("%exit\n"));
     assert_eq!(child.wait().unwrap().code(), Some(0));
-    ctx.ok(&["new-window", "-d", "-t", "s:", "sh", "-c", "seq 1 300000; exec sleep 1000"]);
+    ctx.ok(&["new-window", "-d", "-t", "s:", "sh", "-c", "seq 1 3000000; exec sleep 1000"]);
     let held = ctx.ok(&["list-windows", "-t", "s", "-F", "#{window_index}"]).lines().last().unwrap().to_string();
     let target = format!("s:{held}");
     let mut second = ctx.command().args(["-C", "attach", "-t", "s"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
@@ -301,10 +334,10 @@ fn a_pane_held_back_for_a_control_client_still_exits_is_killed_and_respawned() {
     wait_for("the second client", || ctx.ok(&["list-clients"]).lines().count() == 1);
     // (a new pane's output may be all read before the client attached: respawn it, which
     // prints again with the client there)
-    ctx.ok(&["respawn-pane", "-k", "-t", &target, "sh", "-c", "seq 1 300000; exec sleep 1000"]);
+    ctx.ok(&["respawn-pane", "-k", "-t", &target, "sh", "-c", "seq 1 3000000; exec sleep 1000"]);
     std::thread::sleep(Duration::from_secs(4));
     let screen = ctx.capture(&target);
-    assert!(!screen.lines().any(|l| l.trim() == "300000"), "the pane was not held back:\n{screen}");
+    assert!(!screen.lines().any(|l| l.trim() == "3000000"), "the pane was not held back:\n{screen}");
     let before = ctx.capture(&target);
     ctx.ok(&["respawn-pane", "-k", "-t", &target, "sh", "-c", "echo RESPAWNED; exec sleep 1000"]);
     wait_for("the respawned pane", || ctx.capture(&target).contains("RESPAWNED"));
@@ -355,6 +388,45 @@ fn a_held_back_pane_does_not_stop_panes_the_control_client_has_nothing_of() {
     ctx.ok(&["send-keys", "-t", &second, "-l", "SECONDWORDS"]);
     wait_for("a third pane's output", || ctx.capture(&second).contains("SECONDWORDS"));
     wait_for("the respawned pane", || ctx.capture(&flood).contains("RESPAWNED"));
+    assert!(child.try_wait().unwrap().is_none());
+    child.kill().unwrap();
+    let _ = child.wait();
+}
+
+/// control_pane_offset: tmux reads no pane while CONTROL_BUFFER_LOW (512) bytes or more of
+/// the client's write buffer are left, and fills the buffer only when no more than that
+/// are. Short lines some time apart are each written on their own, so when the pipe to
+/// stdout is full less than that is left, and tmux 3.8a never holds the panes: the pane
+/// runs to its end however long stdout is not read, and a pane the client has had output
+/// of goes on showing what it prints. (More is printed here than the pipe and
+/// CONTROL_THROTTLE hold together.)
+#[cfg(unix)]
+#[test]
+fn a_control_client_whose_stdout_leaves_less_than_the_low_mark_holds_nothing_back() {
+    use common::*;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let ctx = Ctx::new("ctlshort");
+    ctx.ok(&["-f", "/dev/null", "new-session", "-d", "-s", "s", "-x", "120", "-y", "24", "sh", "-c", "exec cat"]);
+    let warm = ctx.ok(&["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "s:", "sh", "-c", "exec cat"]).trim().to_string();
+    let mut child = ctx.command().args(["-C", "attach", "-t", "s"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let _stdin = child.stdin.take().unwrap();
+    let _stdout = child.stdout.take().unwrap();
+    wait_for("the control client", || ctx.ok(&["list-clients"]).lines().count() == 1);
+    // the client has output of this pane (a pane it has none of is never held)
+    ctx.ok(&["send-keys", "-t", &warm, "-l", "w"]);
+    wait_for("the first output", || ctx.capture(&warm).contains('w'));
+
+    let lines = "i=0; while [ $i -lt 2000 ]; do printf '%0100d\\n' $i; i=$((i+1)); sleep 0.005; done; echo END; exec sleep 1000";
+    let pane = ctx.ok(&["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "s:", "sh", "-c", lines]).trim().to_string();
+    let end = std::time::Instant::now() + Duration::from_secs(90);
+    while !ctx.capture(&pane).lines().any(|l| l == "END") {
+        assert!(std::time::Instant::now() < end, "the pane was held back:\n{}", ctx.capture(&pane));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    ctx.ok(&["send-keys", "-t", &warm, "-l", "ARMWORDS"]);
+    wait_for("the warm pane's output", || ctx.capture(&warm).contains("wARMWORDS"));
     assert!(child.try_wait().unwrap().is_none());
     child.kill().unwrap();
     let _ = child.wait();

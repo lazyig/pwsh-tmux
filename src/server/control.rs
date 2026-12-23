@@ -12,14 +12,15 @@ const MAX_SUBS_BYTES: usize = 1 << 20;
 /// not yet written is this old is too far behind.
 pub const CONTROL_MAXIMUM_AGE: Duration = Duration::from_secs(300);
 
-/// CONTROL_BUFFER_LOW in tmux (512): a control client with this much output in its write
-/// buffer cannot take more of a pane's output, and tmux stops reading the pane until it
-/// can (server_client_check_pane_buffer, control_pane_offset). tmux's buffer is the
-/// server's own. Here the output not written to the client's stdout is also in transit
-/// to the client, and what it has written reaches the server as an acknowledgement, a
-/// round trip later: with 512 bytes the pane would be read in lockstep with them (about a
-/// third less throughput in a debug build), so the limit is this much; what a pane's
-/// reader and the client's queue hold stays bounded by it and the reader's credits.
+/// tmux stops reading a pane while the client has CONTROL_BUFFER_LOW (512) bytes or more
+/// in its write buffer (server_client_check_pane_buffer, control_pane_offset): that is,
+/// while stdout takes nothing and that much of the buffer is left (C_STDOUT says so). A
+/// client whose stdout takes what is written has its output on the way to it, which tmux,
+/// writing to stdout itself, has not: what is not acknowledged is held to this much, so
+/// that what a pane's reader and the client's queue hold stays bounded (with 512 bytes
+/// the pane would be read in lockstep with the acknowledgements, about a third less
+/// throughput in a debug build). A client that says nothing of its stdout (Windows, an
+/// older release) is held by this alone.
 pub const CONTROL_THROTTLE: u64 = 64 * 1024;
 
 /// Blocks of one pane queued within this long of the last one share its entry (and
@@ -1202,6 +1203,41 @@ mod tests {
         srv.control_throttle();
         assert!(paused(&srv, pane));
         srv.clients.remove(&1);
+        srv.control_throttle();
+        assert!(!paused(&srv, pane));
+    }
+
+    #[test]
+    fn a_pane_is_held_by_what_stdout_leaves_in_the_write_buffer() {
+        let (mut srv, _events, output, pane) = control_fixture(true);
+        frames(&output);
+        let t0 = Instant::now();
+        let stdout = |srv: &Server, state| srv.clients[&1].io.stdout.store(state, Ordering::SeqCst);
+        srv.control_output_at(pane, b"one", t0);
+        srv.control_throttle();
+        assert!(!paused(&srv, pane));
+        // stdout takes no more with CONTROL_BUFFER_LOW bytes or more left: held, however
+        // little is not written
+        stdout(&srv, STDOUT_FULL);
+        srv.control_throttle();
+        assert!(paused(&srv, pane));
+        // with less than that left, tmux reads on: nothing holds the pane, far past
+        // CONTROL_THROTTLE
+        stdout(&srv, STDOUT_STUCK);
+        srv.control_output_at(pane, &[b'a'; 1 << 20], t0);
+        srv.control_throttle();
+        assert!(!paused(&srv, pane));
+        // ...until what the client holds nears the size at which it would be ended
+        for _ in 0..16 {
+            srv.clients[&1].queued_bytes.store(0, Ordering::SeqCst);
+            srv.control_output_at(pane, &[b'a'; 1 << 20], t0);
+        }
+        srv.control_throttle();
+        assert!(paused(&srv, pane));
+        assert!(srv.clients[&1].ctl.deferred_exit.borrow().is_none());
+        // stdout takes output again: what is on its way decides
+        stdout(&srv, STDOUT_WRITING);
+        written(&srv);
         srv.control_throttle();
         assert!(!paused(&srv, pane));
     }

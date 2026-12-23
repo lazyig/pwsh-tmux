@@ -48,7 +48,9 @@ client has been sent and has not written (it acknowledges what it writes) and en
 as "too far behind", as tmux does, when 64 MiB of replies and notifications are not
 written or its oldest pane output is 300 seconds old (without pause-after), and sends
 it nothing more. A pane whose control clients cannot take more is not read (the
-program blocks, as in tmux), so a slow stdout does not make the server hold output;
+program blocks, as in tmux), so a slow stdout does not make the server hold output.
+Where tmux reads on although stdout takes nothing (less than 512 bytes of its write
+buffer left), the client queues up to 16 MiB of pane output before the panes are held;
 for the cases where the pane is read anyway (a terminal client shows it too) the
 client holds at most 32 MiB of pane output (past it the pane is paused, with
 pause-after, or the client is ended), and the server's record of it is bounded (1024

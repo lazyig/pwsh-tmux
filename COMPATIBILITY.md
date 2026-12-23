@@ -200,11 +200,24 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
       every control client (`refresh-client -A %N:off`) is not read either, as in tmux.
       A pane that has exited keeps its window until the output it wrote has been read
       (as tmux looks at what the terminal still holds before it destroys the pane);
-      killing or respawning a held pane does not wait. tmux's limit is 512 bytes in its
-      own write buffer (CONTROL_BUFFER_LOW); here the count includes what is on its way
-      to the client and what the client has not acknowledged yet, so the limit is 64 KiB,
-      which keeps the pane from being read in lockstep with the acknowledgements. A
-      control client of an older release, which does not acknowledge, takes what is sent
+      killing or respawning a held pane does not wait.
+    - As in tmux, a client whose stdout takes nothing cannot take more while 512 bytes
+      (CONTROL_BUFFER_LOW) or more of its write buffer are left. The buffer is filled
+      only when no more than that is left of it and stdout takes more, so where the
+      last write left less, the panes are read on and the client queues their output:
+      whether a stdout that nobody reads holds a pane depends on where the pipe fills,
+      in tmux as here (short lines some time apart never do). The client reports which
+      it is (on Unix). A pane's output comes here in larger chunks than tmux's (one read
+      of at most 4095 bytes at a time), so a client that is not behind with its output
+      has its buffer filled only while stdout takes more, or a chunk's remainder would
+      hold the panes far more often than in tmux. Here the queue is bounded: the panes are held once 16 MiB are
+      not written, where tmux's memory grows until the client is 300 seconds behind.
+      While stdout takes output, what is on its way to the client and not acknowledged
+      yet is held to 64 KiB, which keeps the pane from being read in lockstep with the
+      acknowledgements (tmux, writing to stdout itself, has no such stretch). A client
+      on Windows, which cannot tell what stdout has taken, is held by that 64 KiB
+      alone. A control client of an older release, which does not acknowledge, takes
+      what is sent
       and holds nothing back. On Windows a held pane that exits is reported after a
       wait of up to 5 seconds, as ConPTY's pipe cannot be asked whether it holds output.
     - Without pause-after, a client whose oldest pane output not yet written is 300

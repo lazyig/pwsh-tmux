@@ -56,6 +56,20 @@ pub const C_CONTROL_LINE: u8 = 7;
 /// a server that does not know it ignores it. A control client sends it for what it has
 /// written to its stdout (CAP_CONTROL_ACK).
 pub const C_ACK: u8 = 8;
+/// A control client that queues its output, on Unix: what has become of its stdout, one
+/// byte, STDOUT_WRITING, STDOUT_FULL or STDOUT_STUCK (tmux's server writes to that
+/// stdout itself and sees it). A server that does not know it ignores it.
+pub const C_STDOUT: u8 = 9;
+/// stdout takes what is written (again).
+pub const STDOUT_WRITING: u8 = 0;
+/// stdout takes no more, with CONTROL_BUFFER_LOW bytes or more of the write buffer left:
+/// tmux reads none of the panes the client has output of.
+pub const STDOUT_FULL: u8 = 1;
+/// stdout takes no more, with less than that left: tmux reads the panes on, and nothing
+/// more is moved to the write buffer until stdout takes it.
+pub const STDOUT_STUCK: u8 = 2;
+/// CONTROL_BUFFER_LOW: the write buffer is filled when no more than this is left of it.
+pub const CONTROL_BUFFER_LOW: usize = 512;
 
 // server -> client
 pub const S_OUTPUT: u8 = 10;

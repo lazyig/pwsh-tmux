@@ -1393,6 +1393,9 @@ pub struct ClientIo {
     /// A control client that queues its output (CAP_CONTROL_ACK): its C_ACK goes to the
     /// main loop too, which looks at how far behind it is.
     pub control_ack: std::sync::atomic::AtomicBool,
+    /// What such a client last said of its stdout (C_STDOUT): STDOUT_WRITING until it
+    /// says otherwise, which one on Windows never does.
+    pub stdout: std::sync::atomic::AtomicU8,
 }
 
 impl ClientIo {
@@ -1637,16 +1640,27 @@ impl Client {
         }
     }
 
-    /// Whether a control client has output it cannot take more of: CONTROL_BUFFER_LOW
-    /// bytes or more not written to its stdout (control_pane_offset). Only a client that
-    /// acknowledges what it writes (CAP_CONTROL_ACK) reports it: the server does not know
-    /// what the stdout of another has taken.
+    /// Whether a control client has output it cannot take more of (control_pane_offset:
+    /// CONTROL_BUFFER_LOW bytes or more in the write buffer, which only stays so while
+    /// stdout takes nothing). Only a client that acknowledges what it writes
+    /// (CAP_CONTROL_ACK) reports it: the server does not know what the stdout of another
+    /// has taken. While its stdout takes what is written, what is not written yet is on
+    /// its way and is held to CONTROL_THROTTLE; once it takes nothing (C_STDOUT), its
+    /// write buffer decides, as in tmux.
     pub fn control_full(&self) -> bool {
         if !self.ctl.ack {
             return false;
         }
         self.backlog_sync(Instant::now());
-        self.ctl.backlog.borrow().unwritten() >= control::CONTROL_THROTTLE
+        let unwritten = self.ctl.backlog.borrow().unwritten();
+        match self.io.stdout.load(std::sync::atomic::Ordering::SeqCst) {
+            STDOUT_FULL => true,
+            // tmux queues what the panes write until the client is too old; here it is
+            // the client that holds it, so the panes stop well short of the size at
+            // which it would be ended (CONTROL_MAX_OUTPUT_UNWRITTEN)
+            STDOUT_STUCK => unwritten >= CONTROL_MAX_OUTPUT_UNWRITTEN / 2,
+            _ => unwritten >= control::CONTROL_THROTTLE,
+        }
     }
 
     /// Applies what the client has written (its C_ACKs, counted by the connection's reader)
@@ -2133,7 +2147,7 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
         let mut output_only = true;
         match rx.recv_timeout(timeout) {
             Ok(ev) => {
-                output_only &= matches!(ev, Event::PaneData(..) | Event::Drained | Event::ClientMsg(_, C_ACK, _));
+                output_only &= matches!(ev, Event::PaneData(..) | Event::Drained | Event::ClientMsg(_, C_ACK | C_STDOUT, _));
                 srv.echo.start_turn();
                 srv.handle(ev);
                 // Coalesce bursts of output into one render; the echo of typed input
@@ -2153,7 +2167,7 @@ pub fn run(config: Option<String>, cwd: Option<String>) -> io::Result<()> {
                     // which time the command has started (names.c:54-105). Checking only
                     // once after the burst would see the shell and drop the change.
                     burst_renamed |= srv.rename_between_reads();
-                    output_only &= matches!(ev, Event::PaneData(..) | Event::Drained | Event::ClientMsg(_, C_ACK, _));
+                    output_only &= matches!(ev, Event::PaneData(..) | Event::Drained | Event::ClientMsg(_, C_ACK | C_STDOUT, _));
                     srv.handle(ev);
                     if Instant::now() > deadline {
                         break;
@@ -2795,6 +2809,10 @@ impl Server {
                     if !reader_io.control_ack.load(std::sync::atomic::Ordering::SeqCst) {
                         continue;
                     }
+                }
+                if kind == C_STDOUT {
+                    reader_io.stdout.store(payload.first().copied().unwrap_or(STDOUT_WRITING), std::sync::atomic::Ordering::SeqCst);
+                    // (on to the main loop, which looks at what it holds back)
                 }
                 if etx.send(Event::ClientMsg(cid, kind, payload)).is_err() {
                     return;
