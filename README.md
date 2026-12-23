@@ -57,6 +57,21 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.5.12 closes more of the differences from tmux 3.8a: lines are rewrapped on
+resize as tmux's grid_reflow does (the cursor follows, and padding after wide characters
+and tabs is kept as tmux keeps it); `pane-colours` and OSC 4/104 give each pane its own
+palette, kept over `respawn-pane`, with queries answered from it; closing a pane gives its
+space to its neighbours as tmux does; a style word over 255 bytes is refused; and popup and
+menu borders blank the rest of a wide character they cover. On Unix one thread now reads
+all panes and input is written without a thread while the program takes it, which uses
+less CPU and answers commands faster while many panes write (see PERFORMANCE.md); release
+builds use link-time optimisation. In the `tmux-ext-*` builds, Claude Code and Codex
+sessions resumed from the command line are recorded before they write their own records,
+a pane whose Claude Code asks to trust its folder shows as `waiting`, restored `claude rc`
+panes answer that question for the folder they were recorded in (`@ai-claude-rc-trust`,
+on by default) and send `y Enter` to yes/no questions, and the restore message says how
+many resume commands it typed (see EXTENSIONS.md).
+
 Version 0.5.11 follows tmux 3.8a (`#{version}` is `3.8a`): option, hook and layout names
 are completed after a prompt's first word, keys that arrive with the key that opens a
 prompt or menu go to it, `new-pane -Z` zooms a new floating pane, `select-layout -E`
