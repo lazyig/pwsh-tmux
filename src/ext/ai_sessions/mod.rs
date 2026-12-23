@@ -15,18 +15,21 @@
 //!   [`RESTORED_GRACE`] has passed, so a server that goes before its agents start (one
 //!   started while the machine shuts down) does not use the snapshot up. Each window gets back its session, index
 //!   and name; its agent panes start the default shell and have the agent's resume
-//!   command typed into them (`@ai-resume-<agent>`, `@ai-continue-<agent>`).
+//!   command typed into them (`@ai-resume-<agent>`, `@ai-continue-<agent>`), with the
+//!   options the agent was started with ([`launch`]).
 //! - A pane running Claude Code Remote Control is an agent of its own (`claude-rc`,
 //!   [`claude_rc`]): `@ai-restore-claude-rc off` leaves such panes out of a restore, and
 //!   a yes/no question the restored command asks, or its question whether to trust the
 //!   folder it was recorded in, is answered ([`answer`], [`trust`]).
 //! - `ai-list`, `ai-save` and `ai-restore` show, write and restore by hand;
-//!   `#{pane_ai_agent}` and `#{pane_ai_session_id}` name a pane's agent.
+//!   `#{pane_ai_agent}`, `#{pane_ai_session_id}` and `#{pane_ai_args}` tell of a pane's
+//!   agent.
 
 mod answer;
 mod claude_rc;
 mod detect;
 mod json;
+mod launch;
 mod procs;
 mod snapshot;
 mod trust;
@@ -251,6 +254,7 @@ fn entries(srv: &Server) -> Vec<Entry> {
             cwd: f.cwd.clone(),
             agent: f.agent,
             session_id: f.session_id.clone(),
+            args: f.args.clone(),
         });
     }
     out.sort_by(|a, b| (&a.session, a.window_index, a.pane_index).cmp(&(&b.session, b.window_index, b.pane_index)));
@@ -452,7 +456,7 @@ fn restore(srv: &mut Server, entries: &[Entry], dry_run: bool) -> (Vec<String>, 
     for (_, mut group) in windows {
         group.sort_by_key(|e| e.pane_index);
         let option = |name: &str| srv.opts_session.get(name).map(str::to_string);
-        let commands: Vec<(&Entry, String)> = group.iter().filter_map(|e| Some((*e, snapshot::resume_command(e.agent, e.session_id.as_deref(), option)?))).collect();
+        let commands: Vec<(&Entry, String)> = group.iter().filter_map(|e| Some((*e, snapshot::resume_command(e.agent, e.session_id.as_deref(), &e.args, option)?))).collect();
         if commands.is_empty() {
             continue;
         }
@@ -577,7 +581,12 @@ pub fn command(srv: &mut Server, name: &str, o: &Opts, ctx: &mut Ctx) -> Option<
         "ai-list" => {
             let mut out = format!("snapshot: {shown}\n");
             for e in entries(srv) {
-                out.push_str(&format!("{}:{}.{} {} {} {}\n", e.session, e.window_index, e.pane_index, e.agent.name(), e.session_id.as_deref().unwrap_or("-"), e.cwd));
+                out.push_str(&format!("{}:{}.{} {} {} {}", e.session, e.window_index, e.pane_index, e.agent.name(), e.session_id.as_deref().unwrap_or("-"), e.cwd));
+                for word in &e.args {
+                    out.push(' ');
+                    out.push_str(word);
+                }
+                out.push('\n');
             }
             ctx.out.push_str(&out);
             Ok(Flow::Next)
@@ -644,12 +653,14 @@ pub(crate) fn json_string(s: &str) -> String {
     json::string(s)
 }
 
-/// `#{pane_ai_agent}` (claude, claude-rc, codex, agy or empty) and `#{pane_ai_session_id}`.
+/// `#{pane_ai_agent}` (claude, claude-rc, codex, agy or empty), `#{pane_ai_session_id}` and
+/// `#{pane_ai_args}` (the options kept of its command line).
 pub fn format_var(srv: &Server, name: &str, pane: Option<PaneId>) -> Option<String> {
     let found = || pane.and_then(|p| srv.ext.ai.found.get(&p)).filter(|f| srv.panes.get(&f.pane).is_some_and(|p| p.generation == f.generation));
     match name {
         "pane_ai_agent" => Some(found().map(|f| f.agent.name().to_string()).unwrap_or_default()),
         "pane_ai_session_id" => Some(found().and_then(|f| f.session_id.clone()).unwrap_or_default()),
+        "pane_ai_args" => Some(found().map(|f| f.args.join(" ")).unwrap_or_default()),
         _ => None,
     }
 }
@@ -679,6 +690,7 @@ mod tests {
             cwd: "/p".into(),
             agent: snapshot::Agent::Claude,
             session_id: Some(id.into()),
+            args: Vec::new(),
         };
         let now = Instant::now();
         let later = now + RESTORED_GRACE;
@@ -706,6 +718,7 @@ mod tests {
             cwd: cwd.into(),
             agent,
             session_id: Some(id.into()),
+            args: Vec::new(),
         };
         use snapshot::Agent::{Claude, ClaudeRc};
         let mut held = vec![e(ClaudeRc, "/p", "session_1")];

@@ -2,6 +2,7 @@
 //! location, (de)serialization, and how an entry becomes the command that resumes it.
 
 use super::json::{self, Json};
+use super::launch;
 use std::path::{Path, PathBuf};
 
 /// The snapshot format's version (the `version` member). A file of another version is
@@ -41,13 +42,13 @@ impl Agent {
     }
 
     /// The user option with the command that resumes a session of this agent by its id
-    /// (`#{ai_session_id}` in it is replaced), and its default.
+    /// (`#{ai_session_id}` and `#{ai_session_args}` in it are replaced), and its default.
     pub fn resume_option(self) -> (String, &'static str) {
         let default = match self {
-            Agent::ClaudeRc => "claude remote-control --session-id #{ai_session_id}",
-            Agent::Claude => "claude --resume #{ai_session_id}",
-            Agent::Codex => "codex resume #{ai_session_id}",
-            Agent::Agy => "agy --conversation #{ai_session_id}",
+            Agent::ClaudeRc => "claude remote-control --session-id #{ai_session_id} #{ai_session_args}",
+            Agent::Claude => "claude --resume #{ai_session_id} #{ai_session_args}",
+            Agent::Codex => "codex resume #{ai_session_id} #{ai_session_args}",
+            Agent::Agy => "agy --conversation #{ai_session_id} #{ai_session_args}",
         };
         (format!("@ai-resume-{}", self.name()), default)
     }
@@ -56,10 +57,10 @@ impl Agent {
     /// directory, used when the session's id is not known, and its default.
     pub fn continue_option(self) -> (String, &'static str) {
         let default = match self {
-            Agent::ClaudeRc => "claude remote-control --continue",
-            Agent::Claude => "claude --continue",
-            Agent::Codex => "codex resume --last",
-            Agent::Agy => "agy --continue",
+            Agent::ClaudeRc => "claude remote-control --continue #{ai_session_args}",
+            Agent::Claude => "claude --continue #{ai_session_args}",
+            Agent::Codex => "codex resume --last #{ai_session_args}",
+            Agent::Agy => "agy --continue #{ai_session_args}",
         };
         (format!("@ai-continue-{}", self.name()), default)
     }
@@ -86,6 +87,9 @@ pub struct Entry {
     pub agent: Agent,
     /// The agent's session (conversation) id, None when it could not be found.
     pub session_id: Option<String>,
+    /// The options it was started with that a restore gives it again
+    /// ([`launch::options`]).
+    pub args: Vec<String>,
 }
 
 impl Entry {
@@ -107,22 +111,24 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 /// The command typed into a restored pane: the agent's resume template with the id, or
-/// its continue template without one. `option` looks up a user option (None when unset).
+/// its continue template without one, with the options kept (`#{ai_session_args}`; a
+/// template without it gets none). `option` looks up a user option (None when unset).
 /// None when the id is not a [`valid_id`].
-pub fn resume_command(agent: Agent, id: Option<&str>, option: impl Fn(&str) -> Option<String>) -> Option<String> {
-    match id {
-        Some(id) => {
-            if !valid_id(id) {
-                return None;
-            }
-            let (name, default) = agent.resume_option();
-            Some(option(&name).unwrap_or_else(|| default.to_string()).replace("#{ai_session_id}", id))
-        }
-        None => {
-            let (name, default) = agent.continue_option();
-            Some(option(&name).unwrap_or_else(|| default.to_string()))
-        }
+pub fn resume_command(agent: Agent, id: Option<&str>, args: &[String], option: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if id.is_some_and(|id| !valid_id(id)) {
+        return None;
     }
+    let (name, default) = if id.is_some() { agent.resume_option() } else { agent.continue_option() };
+    let mut command = option(&name).unwrap_or_else(|| default.to_string());
+    if let Some(id) = id {
+        command = command.replace("#{ai_session_id}", id);
+    }
+    let args = launch::expansion(agent, &command, args);
+    if args.is_empty() {
+        // (with the space before it)
+        command = command.replace(" #{ai_session_args}", "");
+    }
+    Some(command.replace("#{ai_session_args}", &args))
 }
 
 /// The snapshot as JSON (an entry per line, so a person can read it).
@@ -131,8 +137,12 @@ pub fn to_json(entries: &[Entry], saved_at: u64) -> String {
     let mut out = format!("{{\n  \"version\": {VERSION},\n  \"saved_at\": {saved_at},\n  \"entries\": [");
     for (i, e) in entries.iter().enumerate() {
         out.push_str(if i == 0 { "\n    " } else { ",\n    " });
+        let args = match e.args.as_slice() {
+            [] => String::new(),
+            words => format!(", \"args\": [{}]", words.iter().map(|w| s(w)).collect::<Vec<_>>().join(", ")),
+        };
         out.push_str(&format!(
-            "{{\"session\": {}, \"window_index\": {}, \"window_name\": {}, \"automatic_rename\": {}, \"pane_index\": {}, \"window_layout\": {}, \"window_panes\": {}, \"cwd\": {}, \"agent\": {}, \"session_id\": {}}}",
+            "{{\"session\": {}, \"window_index\": {}, \"window_name\": {}, \"automatic_rename\": {}, \"pane_index\": {}, \"window_layout\": {}, \"window_panes\": {}, \"cwd\": {}, \"agent\": {}, \"session_id\": {}{args}}}",
             s(&e.session),
             e.window_index,
             s(&e.window_name),
@@ -184,6 +194,10 @@ fn entry(e: &Json) -> Option<Entry> {
     if session.is_empty() || [&session, &cwd].iter().any(|s| s.chars().any(char::is_control)) {
         return None;
     }
+    let agent = Agent::from_name(&text("agent")?)?;
+    // (checked again, as the file may have been changed)
+    let words: Option<Vec<String>> = e.get("args").and_then(Json::as_array).and_then(|a| a.iter().map(|w| w.as_str().map(str::to_string)).collect());
+    let args = launch::options(agent, &words.unwrap_or_default());
     Some(Entry {
         session,
         window_index: num("window_index")?,
@@ -193,8 +207,9 @@ fn entry(e: &Json) -> Option<Entry> {
         window_layout: text("window_layout").unwrap_or_default(),
         window_panes: num("window_panes").unwrap_or(0),
         cwd,
-        agent: Agent::from_name(&text("agent")?)?,
+        agent,
         session_id,
+        args,
     })
 }
 
@@ -378,6 +393,7 @@ mod tests {
                 cwd: "/home/u/proj dir/한글".into(),
                 agent: Agent::Claude,
                 session_id: Some("7c4f0b9e-1d2a-4c3b-9e8f-0a1b2c3d4e5f".into()),
+                args: vec!["--permission-mode".into(), "auto".into()],
             },
             Entry {
                 session: "w2".into(),
@@ -390,6 +406,7 @@ mod tests {
                 cwd: r"C:\Users\u\src".into(),
                 agent: Agent::Codex,
                 session_id: None,
+                args: Vec::new(),
             },
         ]
     }
@@ -428,6 +445,21 @@ mod tests {
     }
 
     #[test]
+    fn options_are_saved_and_checked_again() {
+        let snap = |extra: &str| format!("{{\"version\":1,\"entries\":[{{\"session\":\"s\",\"window_index\":1,\"cwd\":\"/\",\"agent\":\"claude\"{extra}}}]}}");
+        let args = |extra: &str| from_json(&snap(extra)).unwrap().0[0].args.join(" ");
+        // a file written before options were kept
+        assert_eq!(args(""), "");
+        assert_eq!(args(r#","args":["--model","opus"]"#), "--model opus");
+        // a changed file: what would not have been kept is dropped
+        assert_eq!(args(r#","args":["--model","x; rm -rf ~","--resume","a","$(id)","--verbose"]"#), "--verbose");
+        assert_eq!(args(r#","args":["--verbose",5]"#), "");
+        assert_eq!(args(r#","args":"--verbose""#), "");
+        // no member without options
+        assert!(!to_json(&from_json(&snap("")).unwrap().0, 0).contains("args"));
+    }
+
+    #[test]
     fn ids_are_checked() {
         for ok in ["7c4f0b9e-1d2a-4c3b-9e8f-0a1b2c3d4e5f", "a", "A.b_c-9", &"x".repeat(128)] {
             assert!(valid_id(ok), "{ok}");
@@ -441,23 +473,43 @@ mod tests {
     fn resume_commands_come_from_templates() {
         let none = |_: &str| None;
         let id = "0123-abcd";
-        assert_eq!(resume_command(Agent::Claude, Some(id), none).as_deref(), Some("claude --resume 0123-abcd"));
-        assert_eq!(resume_command(Agent::Codex, Some(id), none).as_deref(), Some("codex resume 0123-abcd"));
-        assert_eq!(resume_command(Agent::Agy, Some(id), none).as_deref(), Some("agy --conversation 0123-abcd"));
-        assert_eq!(resume_command(Agent::Claude, None, none).as_deref(), Some("claude --continue"));
-        assert_eq!(resume_command(Agent::Codex, None, none).as_deref(), Some("codex resume --last"));
-        assert_eq!(resume_command(Agent::Agy, None, none).as_deref(), Some("agy --continue"));
+        assert_eq!(resume_command(Agent::Claude, Some(id), &[], none).as_deref(), Some("claude --resume 0123-abcd"));
+        assert_eq!(resume_command(Agent::Codex, Some(id), &[], none).as_deref(), Some("codex resume 0123-abcd"));
+        assert_eq!(resume_command(Agent::Agy, Some(id), &[], none).as_deref(), Some("agy --conversation 0123-abcd"));
+        assert_eq!(resume_command(Agent::Claude, None, &[], none).as_deref(), Some("claude --continue"));
+        assert_eq!(resume_command(Agent::Codex, None, &[], none).as_deref(), Some("codex resume --last"));
+        assert_eq!(resume_command(Agent::Agy, None, &[], none).as_deref(), Some("agy --continue"));
         let mine = |n: &str| (n == "@ai-resume-claude").then(|| "my-claude -r #{ai_session_id} # #{ai_session_id}".to_string());
-        assert_eq!(resume_command(Agent::Claude, Some(id), mine).as_deref(), Some("my-claude -r 0123-abcd # 0123-abcd"));
-        assert_eq!(resume_command(Agent::Claude, Some("a;b"), none), None);
-        assert_eq!(resume_command(Agent::ClaudeRc, Some("session_0aB"), none).as_deref(), Some("claude remote-control --session-id session_0aB"));
-        assert_eq!(resume_command(Agent::ClaudeRc, None, none).as_deref(), Some("claude remote-control --continue"));
+        assert_eq!(resume_command(Agent::Claude, Some(id), &[], mine).as_deref(), Some("my-claude -r 0123-abcd # 0123-abcd"));
+        assert_eq!(resume_command(Agent::Claude, Some("a;b"), &[], none), None);
+        assert_eq!(resume_command(Agent::ClaudeRc, Some("session_0aB"), &[], none).as_deref(), Some("claude remote-control --session-id session_0aB"));
+        assert_eq!(resume_command(Agent::ClaudeRc, None, &[], none).as_deref(), Some("claude remote-control --continue"));
         assert_eq!(Agent::ClaudeRc.resume_option().0, "@ai-resume-claude-rc");
         assert_eq!(Agent::ClaudeRc.continue_option().0, "@ai-continue-claude-rc");
         assert_eq!(Agent::from_name("claude-rc"), Some(Agent::ClaudeRc));
         assert_eq!(Agent::from_name("claude"), Some(Agent::Claude));
         assert_eq!(Agent::Claude.resume_option().0, "@ai-resume-claude");
         assert_eq!(Agent::Agy.continue_option().0, "@ai-continue-agy");
+    }
+
+    #[test]
+    fn templates_get_the_kept_options() {
+        let none = |_: &str| None;
+        let args: Vec<String> = ["--model", "m"].map(String::from).to_vec();
+        for (agent, resumed, continued) in [
+            (Agent::ClaudeRc, "claude remote-control --session-id i1 --model m", "claude remote-control --continue --model m"),
+            (Agent::Claude, "claude --resume i1 --model m", "claude --continue --model m"),
+            (Agent::Codex, "codex resume i1 --model m", "codex resume --last --model m"),
+            (Agent::Agy, "agy --conversation i1 --model m", "agy --continue --model m"),
+        ] {
+            assert_eq!(resume_command(agent, Some("i1"), &args, none).as_deref(), Some(resumed));
+            assert_eq!(resume_command(agent, None, &args, none).as_deref(), Some(continued));
+        }
+        let mine = |_: &str| Some("x #{ai_session_args} -- #{ai_session_id}".to_string());
+        assert_eq!(resume_command(Agent::Claude, Some("i1"), &args, mine).as_deref(), Some("x --model m -- i1"));
+        assert_eq!(resume_command(Agent::Claude, Some("i1"), &[], mine).as_deref(), Some("x -- i1"));
+        let without = |_: &str| Some("x #{ai_session_id}".to_string());
+        assert_eq!(resume_command(Agent::Claude, Some("i1"), &args, without).as_deref(), Some("x i1"));
     }
 
     #[test]

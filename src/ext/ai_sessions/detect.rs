@@ -31,6 +31,7 @@
 
 use super::claude_rc::{self, Pointers};
 use super::json::{self, Json};
+use super::launch;
 use super::procs;
 use super::snapshot::{valid_id, Agent};
 use crate::server::PaneId;
@@ -56,6 +57,8 @@ pub struct Found {
     pub agent: Agent,
     pub session_id: Option<String>,
     pub cwd: String,
+    /// The options it was started with that are kept ([`launch::options`]).
+    pub args: Vec<String>,
 }
 
 /// Where the agents keep their state.
@@ -215,7 +218,8 @@ impl Detector {
                 Agent::Agy => agy.push((found.len(), cwd.clone(), procs::start_time(pid))),
                 Agent::Claude | Agent::ClaudeRc => {}
             }
-            found.push(Found { pane: pane.id, generation: pane.generation, agent, session_id, cwd });
+            let args = table.get(&pid).and_then(|p| Some(launch_options(agent, &p.name, &procs::args(pid)?))).unwrap_or_default();
+            found.push(Found { pane: pane.id, generation: pane.generation, agent, session_id, cwd, args });
         }
         if !codex.is_empty() {
             for (k, id) in self.codex_sessions(&codex, secs(SystemTime::now())) {
@@ -379,6 +383,15 @@ pub(super) fn same_process(_v: &Json, _pid: u32) -> bool {
         }
     }
     true
+}
+
+/// The options kept of the command line `args` of an agent's process named `name`.
+fn launch_options(agent: Agent, name: &str, args: &[String]) -> Vec<String> {
+    let rest = match agent {
+        Agent::Claude | Agent::ClaudeRc => claude_rc::claude_args(name, args),
+        Agent::Codex | Agent::Agy => args.get(1..),
+    };
+    launch::options(agent, rest.unwrap_or_default())
 }
 
 /// Whether an agent process with these arguments (None: not known) is an interactive

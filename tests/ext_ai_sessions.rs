@@ -790,3 +790,50 @@ fn claude_rc_answer_off_leaves_the_question() {
     std::thread::sleep(std::time::Duration::from_secs(2));
     assert!(!calls(&ai).contains("got"), "{}", calls(&ai));
 }
+
+/// The options each agent was started with are saved (but not those that pick the
+/// session) and given to it again, and are still there once it runs again. (Command
+/// lines are not read on Windows.)
+#[cfg(unix)]
+#[test]
+fn agents_come_back_with_the_options_they_were_started_with() {
+    let ai = Ai::new("ext-ai-args");
+    let claude = fake_rc(&ai);
+    let codex = ai.dir.join("bin/codex").to_string_lossy().into_owned();
+    assert!(Command::new("cp").args(["-p", &claude, &codex]).status().unwrap().success());
+    let cfg = ai.config(&format!(
+        "{}set -g @ai-resume-claude \"'{claude}' --resume #{{ai_session_id}} #{{ai_session_args}}\"\nset -g @ai-resume-codex \"'{codex}' resume #{{ai_session_id}} #{{ai_session_args}}\"\n\
+         set -g @ai-resume-claude-rc \"'{claude}' remote-control --session-id #{{ai_session_id}} #{{ai_session_args}}\"\n",
+        rc_templates(&claude)
+    ));
+    let id = "5e5510a1-0000-4000-8000-000000000003";
+    ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "work", &claude, "--resume", id, "--permission-mode", "auto", "--model", "opus", "fix it"]);
+    ai.ok(&["new-window", "-d", "-t", "work:4", &codex, "resume", "c0de-2", "-s", "read-only", "-m", "gpt-5", "-C", "/"]);
+    ai.ok(&["new-window", "-d", "-t", "work:6", "-e", "FAKE_ID=session_args1", &claude, "rc", "--permission-mode", "plan", "--spawn", "worktree"]);
+    let args = |window: &str| ai.ok(&["display-message", "-p", "-t", window, "#{pane_ai_agent} #{pane_ai_args}"]);
+    let all = || {
+        args("work:1") == "claude --permission-mode auto --model opus\n"
+            && args("work:4") == "codex -s read-only -m gpt-5\n"
+            && args("work:6") == "claude-rc --permission-mode plan --spawn worktree\n"
+    };
+    wait_long("the options", all);
+    ai.ok(&["ai-save"]);
+    let text = std::fs::read_to_string(ai.snapshot()).unwrap();
+    assert!(text.contains(r#""args": ["--permission-mode", "auto", "--model", "opus"]"#) && text.contains(r#""args": ["-s", "read-only", "-m", "gpt-5"]"#), "{text}");
+    assert!(ai.ok(&["ai-list"]).contains(" --permission-mode auto --model opus\n"));
+
+    ai.ok(&["kill-server"]);
+    wait_for("the server to go", || !ai.cmd(&["list-sessions"]).0);
+    std::fs::remove_file(ai.dir.join("calls")).unwrap();
+    ai.ok(&["-f", &cfg, "new-session", "-d", "-s", "other"]);
+    for line in [
+        format!("--resume {id} --permission-mode auto --model opus\n"),
+        "resume c0de-2 -s read-only -m gpt-5\n".to_string(),
+        // (a session named by its id takes no --spawn)
+        "remote-control --session-id session_args1 --permission-mode plan\n".to_string(),
+    ] {
+        wait_long(&line, || calls(&ai).contains(&line));
+    }
+    // and running again, they are found with the same options
+    wait_long("the options again", || args("work:1") == "claude --permission-mode auto --model opus\n" && args("work:4") == "codex -s read-only -m gpt-5\n");
+}
