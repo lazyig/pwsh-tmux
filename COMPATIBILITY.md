@@ -57,9 +57,11 @@ no columns when lines are rewrapped (`capture-pane -R` shows it as `(0,0,)`).
 Not applicable: the window size query timeout (pwsh-tmux sends no `18t`/`14t`), crashes
 in menus over dead panes and in tree mode kills (not possible in this design), wide
 characters and deferred redraws around popups and menu overlap (frames are composed
-whole), and the bold bright palette (pane-colours and OSC 4 palettes are not
-implemented). In a pane narrower than one tab the text after the tab is off the screen,
-behind the tab's padding cells, until the pane is widened, as in tmux.
+whole). Also followed: bold takes a palette's bright entry. Pane palettes are tmux's: the
+`pane-colours` option, OSC 4 (set, and query, asking the client's terminal for an entry
+the pane does not have) and OSC 104; popups use the global window options' `pane-colours`
+and their own OSC 4. In a pane narrower than one tab the text after the tab is off the
+screen, behind the tab's padding cells, until the pane is widened, as in tmux.
 
 ## What tmux 3.7 and 3.8 added, now supported
 
