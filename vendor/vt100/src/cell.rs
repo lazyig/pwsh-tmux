@@ -6,6 +6,8 @@ const CONTENT_BYTES: usize = 23;
 
 const IS_WIDE: u8 = 0b1000_0000;
 const IS_WIDE_CONTINUATION: u8 = 0b0100_0000;
+/// A padding cell with no character before it in its row (GRID_FLAG_PADDING).
+const IS_PADDING: u8 = 0b0010_0000;
 const LEN_BITS: u8 = 0b0001_1111;
 
 /// Represents a single terminal cell.
@@ -166,7 +168,22 @@ impl Cell {
     /// `grid_empty_line`: no text, nothing but a background colour). tmux never counts
     /// such cells in a line's `gl->cellused`; written cells, spaces included, it does.
     pub(crate) fn is_blank(&self) -> bool {
-        !self.has_contents() && !self.is_wide_continuation() && self.attrs == self.attrs.blank()
+        !self.has_contents() && !self.is_wide_continuation() && !self.is_padding() && self.attrs == self.attrs.blank()
+    }
+
+    /// Whether the cell is padding that a rewrap moved off the row of its tab or wide
+    /// character (GRID_FLAG_PADDING): it takes a cell but no columns when lines are
+    /// rewrapped, is drawn blank and is not captured.
+    #[must_use]
+    pub fn is_padding(&self) -> bool {
+        self.len & IS_PADDING != 0
+    }
+
+    /// Makes the cell such padding, with the background `bg`.
+    pub(crate) fn set_padding(&mut self, bg: crate::Color) {
+        self.len = IS_PADDING;
+        self.attrs = crate::attrs::Attrs::new();
+        self.attrs.bgcolor = bg;
     }
 
     /// Returns whether the text data in the cell represents a wide character.

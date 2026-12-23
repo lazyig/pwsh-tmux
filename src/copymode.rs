@@ -3691,15 +3691,38 @@ fn reflow_width(l: &Line, x: usize) -> usize {
     if l.is_padding(x) {
         return 0;
     }
-    match l.tab_at(x) {
-        Some((_, width)) => width,
+    match u16::try_from(x).ok().and_then(|x| l.metadata.get(&x)).filter(|m| m.tab_width > 0) {
+        Some(m) => usize::from(m.tab_width),
         None => crate::width::str_width(&l.cells[x].text).max(1),
     }
 }
 
-/// A row as grid_reflow works on it: its cells with their widths, whether it wraps and
-/// its gl->cellsize.
-type ReflowRow = (Vec<(Cell, usize)>, bool, u16);
+/// A cell as grid_reflow works on it: with its width and its metadata, which are
+/// part of the cell in tmux and go wherever it does.
+#[derive(Clone)]
+struct ReflowCell {
+    cell: Cell,
+    width: usize,
+    meta: Option<vt100::CellMetadata>,
+}
+
+/// A row as grid_reflow works on it: its cells, whether it wraps, its gl->cellsize,
+/// and its flags and time.
+#[derive(Default)]
+struct ReflowRow {
+    cells: Vec<ReflowCell>,
+    wrapped: bool,
+    cellsize: u16,
+    flags: u8,
+    time: u64,
+}
+
+/// GRID_LINE_EXTENDED if one of `cells` needs an extended cell (grid_need_extended_cell:
+/// a multi-byte or wide character or an RGB colour; tabs and links set it themselves).
+fn extended_flag<'a>(mut cells: impl Iterator<Item = &'a Cell>) -> u8 {
+    let extended = cells.any(|c| c.text.len() > 1 || [c.style.fg, c.style.bg].iter().any(|c| matches!(c, vt100::Color::Rgb(..))));
+    if extended { vt100::ROW_EXTENDED } else { 0 }
+}
 
 /// gl->cellsize of a reflowed row of `sx` columns once cells `from..to` are written to it
 /// one at a time (grid_set_cell).
@@ -3713,13 +3736,23 @@ fn reflow_grow(cellsize: u16, from: usize, to: usize, sx: usize) -> u16 {
 /// gl->cellsize goes as tmux's does: a row moved across keeps its own, the first part
 /// of a split row has exactly its cells, the other parts and the cells joined onto a
 /// row are written a cell at a time, and the rest of a row a join took part of has
-/// exactly what is left.
+/// exactly what is left. A line's flags and time stay with the row they are on
+/// (grid_reflow_move/_split copy the line; rows joined onto another lose theirs).
 fn reflow(lines: &[Line], sx: usize) -> Vec<Line> {
-    // each cell with its width: padding cells are 0, so a split puts those of a tab wider
-    // than the row on the next one, where they take cells but no columns
+    // padding cells are 0 wide, so a split puts those of a tab wider than the row on
+    // the next one, where they take cells but no columns
     let mut src: Vec<ReflowRow> = lines.iter().map(|l| {
-        let cells = l.cells[..cells_used(l).min(l.cells.len())].iter().enumerate();
-        (cells.map(|(x, c)| (c.clone(), reflow_width(l, x))).collect(), l.wrapped, l.cellsize)
+        let cells = l.cells[..cells_used(l).min(l.cells.len())].iter().enumerate().map(|(x, c)| {
+            let (width, mut cell) = (reflow_width(l, x), c.clone());
+            // a tab's padding shows nothing on a row without its tab
+            if width == 0 {
+                cell.text.clear();
+            }
+            ReflowCell { cell, width, meta: u16::try_from(x).ok().and_then(|x| l.metadata.get(&x).cloned()) }
+        });
+        let cells: Vec<ReflowCell> = cells.collect();
+        let flags = l.flags | extended_flag(cells.iter().map(|c| &c.cell));
+        ReflowRow { cells, wrapped: l.wrapped, cellsize: l.cellsize, flags, time: l.time }
     }).collect();
     let mut dead = vec![false; src.len()];
     let mut target: Vec<ReflowRow> = Vec::with_capacity(src.len());
@@ -3727,108 +3760,84 @@ fn reflow(lines: &[Line], sx: usize) -> Vec<Line> {
         if dead[yy] {
             continue;
         }
+        // a line without GRID_LINE_EXTENDED counts its cells, padding included
+        let extended = src[yy].flags & vt100::ROW_EXTENDED != 0;
         let (mut width, mut at) = (0, 0);
-        for (i, (_, w)) in src[yy].0.iter().enumerate() {
-            if at == 0 && width + w > sx {
-                at = i;
+        if extended {
+            for (i, c) in src[yy].cells.iter().enumerate() {
+                if at == 0 && width + c.width > sx {
+                    at = i;
+                }
+                width += c.width;
             }
-            width += w;
+        } else {
+            width = src[yy].cells.len();
+            at = width.min(sx);
         }
         if width > sx {
-            // grid_reflow_split
-            let (cells, wrapped, _) = std::mem::take(&mut src[yy]);
+            // grid_reflow_split: such a line gets the rows its cells would fill, and
+            // padding can leave some of them empty
+            let counted = if extended { 0 } else { 1 + (src[yy].cells.len() - 1) / sx };
+            let ReflowRow { mut cells, wrapped, flags, time, .. } = std::mem::take(&mut src[yy]);
             dead[yy] = true;
-            target.push((cells[..at].to_vec(), true, u16::try_from(at).unwrap_or(u16::MAX)));
-            let (mut line, mut width): (ReflowRow, usize) = ((Vec::new(), false, 0), 0);
-            for c in &cells[at..] {
-                if width + c.1 > sx {
-                    line.1 = true;
-                    line.2 = reflow_grow(0, 0, line.0.len(), sx);
+            let rest = cells.split_off(at);
+            target.push(ReflowRow { cells, wrapped: true, cellsize: u16::try_from(at).unwrap_or(u16::MAX), flags, time });
+            let (mut line, mut width, mut parts) = (ReflowRow::default(), 0, 2);
+            for c in rest {
+                if width + c.width > sx {
+                    line.wrapped = true;
+                    line.cellsize = reflow_grow(0, 0, line.cells.len(), sx);
                     target.push(std::mem::take(&mut line));
                     width = 0;
+                    parts += 1;
                 }
-                width += c.1;
-                line.0.push(c.clone());
+                width += c.width;
+                line.cells.push(c);
             }
-            line.1 |= wrapped;
-            line.2 = reflow_grow(0, 0, line.0.len(), sx);
+            line.wrapped |= wrapped;
+            line.cellsize = reflow_grow(0, 0, line.cells.len(), sx);
             target.push(line);
+            target.extend((parts..counted).map(|_| ReflowRow::default()));
             if width < sx && wrapped {
                 reflow_join(&mut target, &mut src, &mut dead, sx, yy, width);
             }
         } else {
             target.push(std::mem::take(&mut src[yy]));
             dead[yy] = true;
-            if width < sx && target.last().unwrap().1 {
+            if width < sx && target.last().unwrap().wrapped {
                 reflow_join(&mut target, &mut src, &mut dead, sx, yy, width);
             }
         }
     }
-    let mut output: Vec<Line> = target.into_iter().map(|(cells, wrapped, cellsize)| {
-        let mut cells: Vec<Cell> = cells.into_iter().map(|(c, _)| c).collect();
-        if !wrapped {
-            cells.resize(sx.max(cells.len()), Cell::default());
-        }
-        Line { cells, wrapped, cellsize, ..Default::default() }
-    }).collect();
-    // Line flags and times stay on the row a line starts (grid_reflow_move/_split
-    // copy the line, rows joined onto another lose theirs); cell metadata follows its
-    // cell, and a tab's padding moved past the tab's row is padding there (shows
-    // nothing, as tmux's). One pass, rows moving on, except that a tab split by an
-    // earlier reflow keeps its metadata on the row of its own cell while its padding
-    // is on the rows after: placing that padding goes past where the next row starts,
-    // so a position before the current output row is looked for again from the
-    // start of its line.
-    let (mut cy, mut base, mut offset, mut start) = (0, 0, 0, 0);
-    let place = |output: &[Line], cy: &mut usize, base: &mut usize, start: usize, wx: usize| -> (usize, usize) {
-        if wx < *base {
-            (*cy, *base) = (start, 0);
-        }
-        while *cy + 1 < output.len() && output[*cy].wrapped && wx >= *base + cells_used(&output[*cy]) {
-            *base += cells_used(&output[*cy]);
-            *cy += 1;
-        }
-        (wx - *base, *cy)
-    };
-    for line in lines {
-        if cy >= output.len() {
-            break;
-        }
-        let (x, y) = place(&output, &mut cy, &mut base, start, offset);
-        if x == 0 {
-            output[y].flags = line.flags;
-            output[y].time = line.time;
-        }
-        for (&col, m) in &line.metadata {
-            let (x, y) = place(&output, &mut cy, &mut base, start, offset + usize::from(col));
-            let m = m.clone();
-            for pad in 1..usize::from(m.tab_width) {
-                let (px, py) = place(&output, &mut cy, &mut base, start, offset + usize::from(col) + pad);
-                if py != y {
-                    if let Some(c) = output[py].cells.get_mut(px) {
-                        c.text.clear();
+    target.into_iter().map(|row| {
+        let ReflowRow { mut cells, wrapped, cellsize, mut flags, time } = row;
+        let mut metadata = std::collections::BTreeMap::new();
+        for x in 0..cells.len() {
+            let Some(mut m) = cells[x].meta.take() else { continue };
+            if m.tab_width > 0 {
+                // the tab covers cells again when all its padding follows it
+                let n = usize::from(m.tab_width - 1);
+                m.split = cells[x + 1..].iter().take(n).filter(|c| c.width == 0 && c.cell.text.is_empty()).count() < n;
+                if !m.split {
+                    let style = cells[x].cell.style;
+                    for c in &mut cells[x + 1..=x + n] {
+                        c.cell = Cell { text: " ".into(), style };
                     }
                 }
             }
-            if x < output[y].cells.len() {
-                // grid_set_cell marks the line the cell lands on
-                output[y].flags |= vt100::ROW_EXTENDED | if m.hyperlink.is_some() { vt100::ROW_HYPERLINK } else { 0 };
-                if m != vt100::CellMetadata::default() {
-                    output[y].metadata.insert(x as u16, m);
-                }
+            // grid_set_cell marks the line the cell lands on
+            flags |= vt100::ROW_EXTENDED | if m.hyperlink.is_some() { vt100::ROW_HYPERLINK } else { 0 };
+            if let Ok(x) = u16::try_from(x) {
+                metadata.insert(x, m);
             }
         }
-        if line.wrapped {
-            offset += cells_used(line);
-        } else {
-            while cy + 1 < output.len() && output[cy].wrapped {
-                cy += 1;
-            }
-            (cy, base, offset) = (cy + 1, 0, 0);
-            start = cy;
+        let mut cells: Vec<Cell> = cells.into_iter().map(|c| c.cell).collect();
+        flags |= extended_flag(cells.iter());
+        if !wrapped {
+            cells.resize(sx.max(cells.len()), Cell::default());
         }
-    }
-    output
+        Line { cells, wrapped, cellsize, flags, time, metadata }
+    }).collect()
 }
 
 /// grid_reflow_join: the rows after `yy` are joined onto the last target row while they
@@ -3836,53 +3845,53 @@ fn reflow(lines: &[Line], sx: usize) -> Vec<Line> {
 fn reflow_join(target: &mut [ReflowRow], src: &mut [ReflowRow], dead: &mut [bool], sx: usize, yy: usize, mut width: usize) {
     let to = target.len() - 1;
     // the joined cells are written after the row's own, a cell at a time
-    let at = target[to].0.len();
+    let at = target[to].cells.len();
     let (mut lines, mut wrapped, mut from, mut want) = (0, true, None, 0);
     loop {
         let line = yy + 1 + lines;
         if line >= src.len() {
             break;
         }
-        if !src[line].1 {
+        if !src[line].wrapped {
             wrapped = false;
         }
-        if src[line].0.is_empty() {
+        if src[line].cells.is_empty() {
             if !wrapped {
                 break;
             }
             lines += 1;
             continue;
         }
-        let w = src[line].0[0].1;
+        let w = src[line].cells[0].width;
         if width + w > sx {
             break;
         }
         width += w;
-        target[to].0.push(src[line].0[0].clone());
+        target[to].cells.push(src[line].cells[0].clone());
         from = Some(line);
         want = 1;
-        while want < src[line].0.len() {
-            let w = src[line].0[want].1;
+        while want < src[line].cells.len() {
+            let w = src[line].cells[want].width;
             if width + w > sx {
                 break;
             }
             width += w;
-            target[to].0.push(src[line].0[want].clone());
+            target[to].cells.push(src[line].cells[want].clone());
             want += 1;
         }
         lines += 1;
-        if !wrapped || want != src[line].0.len() || width == sx {
+        if !wrapped || want != src[line].cells.len() || width == sx {
             break;
         }
     }
     let Some(from) = from.filter(|_| lines > 0) else { return };
-    target[to].2 = reflow_grow(target[to].2, at, target[to].0.len(), sx);
-    if want < src[from].0.len() {
-        src[from].0.drain(..want);
-        src[from].2 = u16::try_from(src[from].0.len()).unwrap_or(u16::MAX);
+    target[to].cellsize = reflow_grow(target[to].cellsize, at, target[to].cells.len(), sx);
+    if want < src[from].cells.len() {
+        src[from].cells.drain(..want);
+        src[from].cellsize = u16::try_from(src[from].cells.len()).unwrap_or(u16::MAX);
         lines -= 1;
     } else if !wrapped {
-        target[to].1 = false;
+        target[to].wrapped = false;
     }
     for d in &mut dead[yy + 1..yy + 1 + lines] {
         *d = true;
@@ -5046,8 +5055,36 @@ mod tests {
         assert_eq!(both("abcde\tf", 7), [("abcde".into(), true), ("\tf".into(), false)]);
         // every width, tabs wider than it too
         let mixed = format!("abcde\tf\r\nab\tcd\r\n\tx\t\ty\r\nzz\t\r\n{cjk}a{cjk}\t{cjk}\r\n{}\tend\r\n\t\r\nq", "\u{4e2d}b".repeat(20));
-        for width in 2..=40 {
+        for width in 1..=40 {
             both(&mixed, width);
+        }
+        // a tab wider than the screen leaves its padding, and what follows it, on the
+        // next row, past the edge (grid_reflow_split)
+        assert_eq!(both("ab\tcd", 5), [("ab".into(), true), (String::new(), true), ("\t".into(), true), ("cd".into(), false)]);
+        // rewrapped again: both rows cell for cell, the cursor, and the blank rows that
+        // splitting the row of a split tab again adds
+        let cells = |l: &Line| (0..l.cells.len()).map(|x| if l.is_padding(x) { '_' } else { l.cell_text(x).chars().next().unwrap_or(' ') }).collect::<String>().trim_end().to_string();
+        let many = "q\r\nab\tcd\r\n\tx\t\ty\r\nzz\t\r\n0123456789\t\t\u{4e2d}\tend";
+        let mut rng = crate::cells::TestRng(7);
+        for input in [mixed.as_str(), many, "ab\tcd"] {
+            for _ in 0..60 {
+                let mut p = vt100::Parser::new(nz(40), nz(40), 500);
+                p.process(input.as_bytes());
+                let mut cm = CopyMode::new(crate::cells::snapshot(p.screen()), 40, 40, (0, 0), true);
+                let mut widths = Vec::new();
+                for _ in 0..5 {
+                    let width = 1 + rng.below(30) as u16;
+                    widths.push(width);
+                    cm.resize(width, 40);
+                    p.set_size(nz(40), nz(width));
+                    let rows = |lines: Vec<Line>| {
+                        let mut rows: Vec<(String, bool)> = lines.iter().map(|l| (cells(l), l.wrapped)).collect();
+                        rows.truncate(rows.iter().rposition(|r| !r.0.is_empty() || r.1).map_or(0, |i| i + 1));
+                        rows
+                    };
+                    assert_eq!(rows(cm.lines.to_vec()), rows(crate::cells::snapshot(p.screen())), "{input:?} at {widths:?}");
+                }
+            }
         }
     }
 

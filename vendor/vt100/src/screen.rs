@@ -1330,7 +1330,7 @@ impl Screen {
             cell
         };
         // the cell must be as wide as the distance to the cursor
-        if cell.is_wide_continuation() || cell.is_wide() != (pos.col - col == 2) {
+        if cell.is_padding() || cell.is_wide_continuation() || cell.is_wide() != (pos.col - col == 2) {
             return None;
         }
         let text = cell.contents();
@@ -1376,7 +1376,7 @@ impl Screen {
                 // valid row value. size.cols - 1 is also always a valid
                 // column.
                 .unwrap();
-            if last_cell.has_contents() || last_cell.is_wide_continuation() {
+            if last_cell.has_contents() || last_cell.is_wide_continuation() || last_cell.is_padding() {
                 wrap = true;
             }
         }
@@ -1535,6 +1535,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 row.insert(base_pos.col, width);
                 row.wrap(wrapped);
             }
+            screen.grid_mut().drawing_row_mut(base_pos.row).unwrap().overwrite_padding(base_pos.col, width);
             cell_was_wide =
                 screen.grid().drawing_cell(base_pos).unwrap().is_wide();
 
@@ -1575,7 +1576,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             // the cursor, so nothing joins a wide cell from its second half or
             // from beyond a wide cell in the last column
             let base = screen.grid().drawing_cell(base_pos).unwrap();
-            if base.is_wide_continuation() || base.is_wide() != (pos.col - base_pos.col == 2) {
+            if base.is_padding() || base.is_wide_continuation() || base.is_wide() != (pos.col - base_pos.col == 2) {
                 return;
             }
             cell_was_wide =
@@ -1621,7 +1622,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             row.set_flags(row.flags() | crate::ROW_EXTENDED);
         }
         if hyperlink.is_some() {
-            row.set_metadata(base_pos.col, crate::CellMetadata { hyperlink, tab_width: 0 });
+            row.set_metadata(base_pos.col, crate::CellMetadata { hyperlink, ..Default::default() });
         }
     }
 
@@ -1651,6 +1652,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         let mut base = None;
         let row = screen.grid_mut().drawing_row_mut(pos.row).unwrap();
         let size = row.cellsize();
+        row.overwrite_padding(pos.col, 1);
         let cell = row.get_mut(pos.col).unwrap();
         let cell_was_wide = cell.is_wide();
         // Cell::set clears the wide flags of a one column character
@@ -1674,7 +1676,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             row.set_flags(row.flags() | crate::ROW_EXTENDED);
         }
         if hyperlink.is_some() {
-            row.set_metadata(pos.col, crate::CellMetadata { hyperlink, tab_width: 0 });
+            row.set_metadata(pos.col, crate::CellMetadata { hyperlink, ..Default::default() });
         }
         screen.print_run_size = size;
         if let Some(base) = base {
@@ -1702,8 +1704,8 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         let link = |x: u16| row.cell_metadata(x).and_then(crate::CellMetadata::link).map(|l| l.inner);
         // a tab's own cell (its width is its size) and padding are content, except that a
         // one-column tab looks like the one-column tab it is compared with
-        let tab = |x: u16| row.metadata().take_while(|&(at, _)| at <= x).filter(|(at, m)| x < at.saturating_add(m.tab_width)).map(|(at, m)| (at, m.tab_width)).last();
-        let blank = |x: u16| row.get(x).is_some_and(|c| (!c.has_contents() || c.contents() == " ") && !c.is_wide_continuation() && c.attrs() == first.attrs() && link(x) == link(col))
+        let tab = |x: u16| row.metadata().take_while(|&(at, _)| at <= x).filter(|(at, m)| x < at.saturating_add(m.cells())).map(|(at, m)| (at, m.cells())).last();
+        let blank = |x: u16| row.get(x).is_some_and(|c| (!c.has_contents() || c.contents() == " ") && !c.is_wide_continuation() && !c.is_padding() && c.attrs() == first.attrs() && link(x) == link(col))
             && match (tab(col), tab(x)) { (None, None) => true, (Some((at, 1)), Some(t)) => at == col && t == (col, 1) && next == col + 1, _ => false };
         if next - col <= 32 && (col..next).all(blank) {
             let hyperlink = row.cell_metadata(col).and_then(|m| m.hyperlink.clone());
@@ -1718,7 +1720,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             // then the tab's own cell
             row.expand_cells(col + 1, next);
             row.expand(col + 1);
-            row.set_metadata(col, crate::CellMetadata { tab_width: next - col, hyperlink });
+            row.set_metadata(col, crate::CellMetadata { tab_width: next - col, hyperlink, split: false });
         }
         self.screen.grid_mut().col_set(next);
     }

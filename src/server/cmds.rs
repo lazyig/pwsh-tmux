@@ -6703,7 +6703,7 @@ fn glob_walk(dir: &str, pat: &str) -> Vec<String> {
 
 /// A history row as cells (see cells::line_at).
 fn row_line(row: &vt100::capture::RowContents, cols: u16) -> crate::cells::Line {
-    crate::cells::Line { cells: (0..cols).map(|c| row.cell(c).map(crate::cells::cell_from_vt).unwrap_or_default()).collect(), wrapped: row.wrapped(), flags: row.flags(), time: row.time(), metadata: row.metadata().map(|(x,m)| (x,m.clone())).collect(), cellsize: row.cellsize() }
+    crate::cells::Line { cells: (0..cols).map(|c| row.cell(c).map(crate::cells::line_cell_from_vt).unwrap_or_default()).collect(), wrapped: row.wrapped(), flags: row.flags(), time: row.time(), metadata: row.metadata().map(|(x,m)| (x,m.clone())).collect(), cellsize: row.cellsize() }
 }
 
 /// One captured line: -e adds attribute sequences, `keep` (-N) keeps trailing spaces (up to
@@ -6762,8 +6762,9 @@ fn capture_grid(screen: &vt100::Screen, limit: usize) -> String {
         let Some(row) = screen.history_row(yy) else { continue };
         let p = if yy < hsize { "-".to_string() } else { (yy - hsize).to_string() };
         let cells: Vec<Option<&vt100::Cell>> = (0..sx).map(|x| row.cell(x)).collect();
-        // gl->cellused: a wide character's padding cell is written too
-        let used = cells.iter().rposition(|c| c.is_some_and(|c| c.has_contents() || c.is_wide_continuation())).map_or(0, |i| i + 1);
+        // gl->cellused: padding cells are written too, and a rewrap can leave cells
+        // past the width
+        let used = (0..row.used_len().max(sx)).rposition(|x| row.cell(x).is_some_and(|c| c.has_contents() || c.is_wide_continuation() || c.is_padding())).map_or(0, |i| i + 1);
         // GRID_LINE_* from the row's flags (the OSC 133 columns are not kept)
         let (marks, extended) = screen.history_row_flags(yy);
         let lflags = row.wrapped() as u32 | (extended as u32) << 1
@@ -6776,10 +6777,10 @@ fn capture_grid(screen: &vt100::Screen, limit: usize) -> String {
             let tab = meta.map_or(0, |m| usize::from(m.tab_width));
             let (data, width, padding) = match c {
                 // a tab is one cell of its width, its other cells padding
-                _ if tab > 0 => { tab_end = xx + tab; (" ".repeat(tab), tab, false) }
+                _ if tab > 0 => { tab_end = xx + meta.map_or(0, |m| usize::from(m.cells())); (" ".repeat(tab), tab, false) }
                 // padding has no data and no width (grid_get_cell1)
                 _ if xx < tab_end => (String::new(), 0, true),
-                Some(c) if c.is_wide_continuation() => (String::new(), 0, true),
+                Some(c) if c.is_wide_continuation() || c.is_padding() => (String::new(), 0, true),
                 Some(c) if c.has_contents() => (c.contents().to_string(), if c.is_wide() { 2 } else { 1 }, false),
                 _ => (" ".to_string(), 1, false),
             };

@@ -60,6 +60,7 @@ mod grid;
 mod hyperlinks;
 mod parser;
 mod perform;
+mod reflow;
 mod row;
 mod row_cells;
 mod screen;
@@ -98,9 +99,18 @@ pub struct CellMetadata {
     pub hyperlink: Option<LinkRef>,
     /// Number of columns occupied by an original horizontal tab, or zero.
     pub tab_width: u16,
+    /// A rewrap moved the tab's padding cells to a later row (it is wider than the
+    /// screen), so its own cell is all the tab has in this row.
+    pub split: bool,
 }
 
 impl CellMetadata {
+    /// The cells of its row that a tab covers, its own included (0 for no tab).
+    #[must_use]
+    pub fn cells(&self) -> u16 {
+        if self.split { self.tab_width.min(1) } else { self.tab_width }
+    }
+
     /// The cell's link, if it has one that the list still holds.
     #[must_use]
     pub fn link(&self) -> Option<alloc::sync::Arc<Hyperlink>> {
@@ -280,11 +290,13 @@ mod metadata_tests {
         assert_eq!((tabs(&p, 0), tabs(&p, 1)), (alloc::vec![(5, 3)], alloc::vec![(2, 6)]));
         // at 5 the second tab (6) is wider than the row: grid_reflow_split moves it to a
         // new line, leaving that one empty (0 + 6 > 5), and its padding to the one after
-        // (6 + 0 > 5), where "cd" follows at width 0. tmux keeps "cd" after the five
-        // padding cells, off the screen; with no padding cells here it is at column 0
+        // (6 + 0 > 5), where "cd" follows at width 0: after the five padding cells, off
+        // the screen
         width(&mut p, 5);
         let r = rows(&p, 5);
-        assert_eq!(r.iter().map(|(t, w)| (t.as_str(), *w)).take(6).collect::<alloc::vec::Vec<_>>(), [("abcde", true), ("   f", false), ("ab", true), ("", true), ("", true), ("cd", false)]);
+        assert_eq!(r.iter().map(|(t, w)| (t.as_str(), *w)).take(6).collect::<alloc::vec::Vec<_>>(), [("abcde", true), ("   f", false), ("ab", true), ("", true), ("", true), ("", false)]);
+        let past = |p: &Parser, y: usize| -> alloc::string::String { let r = p.screen().history_row(y).unwrap(); (0..r.used_len()).map(|x| r.cell(x).map_or("", |c| if c.is_padding() { "_" } else { c.contents() })).collect() };
+        assert_eq!(past(&p, 5), "_____cd");
         assert_eq!((tabs(&p, 1), tabs(&p, 4)), (alloc::vec![(0, 3)], alloc::vec![(0, 6)]));
         width(&mut p, 20);
         assert_eq!(rows(&p, 20)[..2], [("abcde   f".into(), false), ("ab      cd".into(), false)]);
@@ -297,7 +309,8 @@ mod metadata_tests {
         p.set_size(NonZeroU16::new(8).unwrap(), NonZeroU16::new(5).unwrap());
         let r = rows(&p, 5);
         assert_eq!(r.iter().map(|(t, w)| (t.as_str(), *w)).take(11).collect::<alloc::vec::Vec<_>>(),
-            [("", true), ("x", false), ("", true), ("", true), ("", true), ("y", false), ("zz", true), ("", true), ("", true), ("", false), ("q", false)]);
+            [("", true), ("", false), ("", true), ("", true), ("", true), ("", false), ("zz", true), ("", true), ("", true), ("", false), ("q", false)]);
+        assert_eq!((past(&p, 1), past(&p, 5), past(&p, 9)), ("_______x".into(), "_______y".into(), "_____".into()));
         p.set_size(NonZeroU16::new(8).unwrap(), NonZeroU16::new(20).unwrap());
         assert_eq!(rows(&p, 20)[..4], [("        x".into(), false), ("                y".into(), false), ("zz".into(), false), ("q".into(), false)]);
         // wide characters exactly filling the row, and one column short of it
@@ -307,12 +320,13 @@ mod metadata_tests {
         assert_eq!(rows(&p, 8)[0], ("\u{4e2d}\u{4e2d}\u{4e2d}\u{4e2d}".into(), false));
         width(&mut p, 7);
         assert_eq!(rows(&p, 7)[..2], [("\u{4e2d}\u{4e2d}\u{4e2d}".into(), true), ("\u{4e2d}".into(), false)]);
-        // in one column the character (not kept) has its row and its padding, width 0,
-        // starts the next, where what follows goes
+        // in one column the character has its row and its padding, width 0, starts the
+        // next, where what follows goes, past the edge
         let mut p = parser(3, 20);
         p.process("\u{4e2d}x".as_bytes());
         width(&mut p, 1);
-        assert_eq!(rows(&p, 1)[..2], [("".into(), true), ("x".into(), false)]);
+        assert_eq!(rows(&p, 1)[..2], [("\u{4e2d}".into(), true), ("".into(), false)]);
+        assert_eq!(past(&p, 1), "_x");
         // DECRC restores the saved link, SGR 0 keeps it
         let mut p = parser(3, 20);
         p.process(b"\x1b]8;;http://s\x07\x1b7\x1b]8;;\x07A\x1b8B\x1b[0mC\x1b]8;;\x07D");

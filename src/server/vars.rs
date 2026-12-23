@@ -696,7 +696,7 @@ impl Vars for VarCtx<'_> {
             "cursor_character" => pane.and_then(|p| {
                 let (y, x) = p.screen().cursor_position();
                 match p.screen().cell(y, x) {
-                    Some(c) if c.is_wide_continuation() => None,
+                    Some(c) if c.is_wide_continuation() || c.is_padding() => None,
                     Some(c) if c.has_contents() => Some(c.contents().to_string()),
                     _ => Some(" ".into()),
                 }

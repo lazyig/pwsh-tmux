@@ -94,7 +94,7 @@ impl Line {
     pub fn tab_at(&self, x: usize) -> Option<(usize, usize)> {
         let (&at, m) = self.metadata.range(..=u16::try_from(x).ok()?).next_back()?;
         let (at, w) = (usize::from(at), usize::from(m.tab_width));
-        (x < at + w).then_some((at, w))
+        (x < at + usize::from(m.cells())).then_some((at, w))
     }
 
     /// GRID_FLAG_PADDING: the right half of a wide character or the rest of a tab.
@@ -114,7 +114,7 @@ impl Line {
     /// Columns up to the end of the last tab (a tab is not a trailing blank; one wider
     /// than the row, kept by a reflow, ends with it).
     pub fn tabs_end(&self) -> usize {
-        self.metadata.iter().filter(|(_, m)| m.tab_width > 0).map(|(&x, m)| usize::from(x) + usize::from(m.tab_width)).max().unwrap_or(0).min(self.cells.len())
+        self.metadata.iter().filter(|(_, m)| m.tab_width > 0).map(|(&x, m)| usize::from(x) + usize::from(m.cells())).max().unwrap_or(0).min(self.cells.len())
     }
 
     /// format_grid_hyperlink: the link of the cell at `x`, from the start of a wide
@@ -171,6 +171,17 @@ pub fn cell_parts_from_vt(c: &vt100::Cell) -> (&str, Style) {
     (text, Style { fg: c.fgcolor(), bg: c.bgcolor(), us: c.underline_color(), attrs })
 }
 
+/// [`cell_from_vt`] for a cell of a [`Line`]: padding that a rewrap left without its
+/// character (drawn blank) is padding there.
+pub fn line_cell_from_vt(c: &vt100::Cell) -> Cell {
+    let mut cell = cell_from_vt(c);
+    if c.is_padding() {
+        cell.text.clear();
+    }
+    cell
+}
+
+/// The cell as it is drawn.
 pub fn cell_from_vt(c: &vt100::Cell) -> Cell {
     let mut attrs = 0;
     for (on, bit) in [
@@ -204,7 +215,7 @@ pub fn cell_from_vt(c: &vt100::Cell) -> Cell {
 #[cfg(test)]
 pub fn snapshot(screen: &vt100::Screen) -> Vec<Line> {
     (0..screen.history_rows_len()).map(|i| {
-        let mut line = line_at(screen, i);
+        let mut line = whole_line(screen, i);
         // a row that wrapped early (a wide character or tab moved on) ends at its last
         // used cell, so rejoining it in copy mode adds no blanks (grid_reflow reads cellused)
         if line.wrapped {
@@ -216,10 +227,20 @@ pub fn snapshot(screen: &vt100::Screen) -> Vec<Line> {
     }).collect()
 }
 
+/// [`line_at`] with the cells a rewrap left past the screen's width.
+fn whole_line(screen: &vt100::Screen, index: usize) -> Line {
+    let mut line = line_at(screen, index);
+    if let Some(row) = screen.history_row(index) {
+        let cols = screen.size().1.get();
+        line.cells.extend((cols..row.used_len()).filter_map(|c| row.cell(c)).map(line_cell_from_vt));
+    }
+    line
+}
+
 /// Row `index` of [`snapshot`]: [`line_at`], a row that wrapped early ending at its last
 /// used cell.
 pub fn snapshot_line(screen: &vt100::Screen, index: usize) -> Line {
-    let mut line = line_at(screen, index);
+    let mut line = whole_line(screen, index);
     if line.wrapped {
         if let Some(row) = screen.history_row(index) {
             line.cells.truncate(usize::from(row.used_len()));
@@ -231,7 +252,7 @@ pub fn snapshot_line(screen: &vt100::Screen, index: usize) -> Line {
 /// The text [`cell_from_vt`] gives a cell (a cell past the stored row is blank).
 fn vt_cell_text(c: Option<&vt100::Cell>) -> &str {
     match c {
-        Some(c) if c.is_wide_continuation() => "",
+        Some(c) if c.is_wide_continuation() || c.is_padding() => "",
         Some(c) if c.has_contents() => c.contents(),
         _ => " ",
     }
@@ -241,8 +262,9 @@ fn vt_cell_text(c: Option<&vt100::Cell>) -> &str {
 /// it, which is blank).
 fn row_cells_len(row: Option<&vt100::capture::RowContents<'_>>, cols: usize) -> usize {
     match row {
-        Some(row) if row.wrapped() => cols.min(usize::from(row.used_len())),
-        _ => cols,
+        Some(row) if row.wrapped() => usize::from(row.used_len()),
+        Some(row) => cols.max(usize::from(row.used_len())),
+        None => cols,
     }
 }
 
@@ -260,7 +282,7 @@ pub fn snapshot_text_len(screen: &vt100::Screen, index: usize) -> usize {
     let Some(row) = screen.history_row(index) else { return 0 };
     let n = row_cells_len(Some(&row), cols_of(screen));
     let used = (0..n).rposition(|x| vt_cell_text(row.cell(x as u16)) != " ").map_or(0, |x| x + 1);
-    let tabs = row.metadata().filter(|(_, m)| m.tab_width > 0).map(|(x, m)| usize::from(x) + usize::from(m.tab_width)).max().unwrap_or(0).min(n);
+    let tabs = row.metadata().filter(|(_, m)| m.tab_width > 0).map(|(x, m)| usize::from(x) + usize::from(m.cells())).max().unwrap_or(0).min(n);
     used.max(tabs)
 }
 
@@ -269,7 +291,7 @@ fn row_tab_at(row: &vt100::capture::RowContents<'_>, x: usize) -> Option<(usize,
     let x16 = u16::try_from(x).ok()?;
     let (at, m) = row.metadata().take_while(|&(at, _)| at <= x16).last()?;
     let (at, w) = (usize::from(at), usize::from(m.tab_width));
-    (x < at + w).then_some((at, w))
+    (x < at + usize::from(m.cells())).then_some((at, w))
 }
 
 /// The text of cell `x` of [`snapshot_line`] for a row (its [`Cell::text`], None past its
@@ -327,7 +349,7 @@ pub fn snapshot_texts(screen: &vt100::Screen, index: usize, width: usize, mut f:
 pub fn line_at(screen: &vt100::Screen, index: usize) -> Line {
     let cols = screen.size().1.get();
     match screen.history_row(index) {
-        Some(row) => Line { cells: (0..cols).map(|c| row.cell(c).map(cell_from_vt).unwrap_or_default()).collect(), wrapped: row.wrapped(), flags: row.flags(), time: row.time(), metadata: row.metadata().map(|(x,m)| (x,m.clone())).collect(), cellsize: row.cellsize() },
+        Some(row) => Line { cells: (0..cols).map(|c| row.cell(c).map(line_cell_from_vt).unwrap_or_default()).collect(), wrapped: row.wrapped(), flags: row.flags(), time: row.time(), metadata: row.metadata().map(|(x,m)| (x,m.clone())).collect(), cellsize: row.cellsize() },
         None => Line { cells: vec![Cell::default(); cols as usize], wrapped: false, ..Default::default() },
     }
 }

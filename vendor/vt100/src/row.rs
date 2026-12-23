@@ -16,6 +16,10 @@ pub struct Row {
     /// cell is written, then a quarter, half or all of the width (grid_expand_line),
     /// never fewer until the whole line is cleared (`expand`, `clear`, `reset`).
     cellsize: u16,
+    /// The cells past the screen's width: a rewrap leaves them behind the padding of
+    /// a tab wider than the screen, where they are not drawn or captured until the
+    /// line is rewrapped onto a wider row. Only a row as wide as the screen has any.
+    tail: Option<alloc::boxed::Box<alloc::vec::Vec<crate::Cell>>>,
 }
 
 /// The line has the start of a shell prompt (OSC 133;A, N or P).
@@ -64,6 +68,56 @@ impl Row {
             flags: 0,
             metadata: None,
             cellsize: 0,
+            tail: None,
+        }
+    }
+
+    /// Cell `col` of the line, past the screen's width too.
+    pub(crate) fn line_cell(&self, col: u16) -> Option<&crate::Cell> {
+        let col = usize::from(col);
+        self.cells.get(col).or_else(|| self.tail.as_ref()?.get(col.checked_sub(self.cells.len())?))
+    }
+
+    /// Writes cell `col` of a row being built, whose cells are written in order.
+    pub(crate) fn put(&mut self, col: u16, cell: crate::Cell) {
+        match self.cells.get_mut(usize::from(col)) {
+            Some(c) => *c = cell,
+            None => self.tail.get_or_insert_with(Default::default).push(cell),
+        }
+    }
+
+    pub(crate) fn has_tail(&self) -> bool {
+        self.tail.is_some()
+    }
+
+    /// screen_write_overwrite and screen_write_collect_end, for padding left without
+    /// its character: writing over it clears the padding before and the cell it
+    /// followed, and the padding after what is written (`width` cells from `col`)
+    /// goes too, each keeping its background.
+    pub(crate) fn overwrite_padding(&mut self, col: u16, width: u16) {
+        let padding = |row: &Self, x: u16| row.get(x).is_some_and(crate::Cell::is_padding);
+        let clear = |row: &mut Self, x: u16| {
+            if let Some(c) = row.get_mut(x) {
+                let mut attrs = crate::attrs::Attrs::new();
+                attrs.bgcolor = c.bgcolor();
+                c.clear(attrs);
+            }
+        };
+        if padding(self, col) {
+            let mut x = col;
+            while x > 0 && padding(self, x) {
+                clear(self, x);
+                x -= 1;
+            }
+            // the cell before goes if it is what the padding belonged to
+            if padding(self, x) || self.get(x).is_some_and(crate::Cell::is_wide) || self.cell_metadata(x).is_some_and(|m| m.tab_width > 1) {
+                clear(self, x);
+            }
+        }
+        let mut x = col.saturating_add(width);
+        while padding(self, x) {
+            clear(self, x);
+            x += 1;
         }
     }
 
@@ -100,7 +154,7 @@ impl Row {
     /// Whether a cell needs more than tmux's compact cell entry (multi-byte or
     /// wide characters, RGB colours, hyperlinks and tabs: GRID_LINE_EXTENDED).
     pub fn extended(&self) -> bool {
-        self.flags & ROW_EXTENDED != 0 || self.cells().any(|c| {
+        self.flags & ROW_EXTENDED != 0 || self.cells().chain(self.tail.iter().flat_map(|t| t.iter())).any(|c| {
             c.contents().len() > 1
                 || c.is_wide()
                 || matches!(c.fgcolor(), crate::Color::Rgb(..))
@@ -135,6 +189,7 @@ impl Row {
         self.wrapped = false;
         self.flags = 0;
         self.metadata = None;
+        self.tail = None;
         // grid_empty_line: a line cleared with a background colour has all its cells
         self.cellsize = if attrs.bgcolor == crate::Color::Default { 0 } else { self.cols() };
     }
@@ -146,6 +201,7 @@ impl Row {
         self.flags = 0;
         self.metadata = None;
         self.cellsize = 0;
+        self.tail = None;
     }
 
     fn cells(&self) -> impl Iterator<Item = &crate::Cell> {
@@ -176,7 +232,7 @@ impl Row {
     /// The link of the cell at `col` or of the tab covering it.
     pub fn hyperlink_at(&self, col: u16) -> Option<alloc::sync::Arc<crate::Hyperlink>> {
         let (&x, m) = self.metadata.as_ref()?.range(..=col).next_back()?;
-        (x == col || col < x.saturating_add(m.tab_width)).then(|| m.link()).flatten()
+        (x == col || col < x.saturating_add(m.cells())).then(|| m.link()).flatten()
     }
 
     /// Drops the hyperlinks of every cell (screen_reset_hyperlinks leaves the
@@ -194,7 +250,7 @@ impl Row {
         let Some(m) = &mut self.metadata else { return };
         m.remove(&col);
         if let Some((&x, v)) = m.range_mut(..col).next_back() {
-            if col < x.saturating_add(v.tab_width) {
+            if col < x.saturating_add(v.cells()) {
                 v.tab_width = 0;
                 if v.hyperlink.is_none() { m.remove(&x); }
             }
@@ -235,9 +291,13 @@ impl Row {
 
         if let Some(m) = self.metadata.take() {
             for (x, mut v) in *m {
+                if x >= self.cols() {
+                    self.set_metadata(x, v);
+                    continue;
+                }
                 // a tab cut by the insert keeps the cells before it (the rest of its
                 // padding moves on as blanks, as tmux's moved padding cells print nothing)
-                if x < i && x.saturating_add(v.tab_width) > i { v.tab_width = i - x; }
+                if x < i && x.saturating_add(v.cells()) > i { v.tab_width = i - x; }
                 let x = if x >= i { x.saturating_add(count as u16) } else { x };
                 if x < self.cols() { self.set_metadata(x, v); }
             }
@@ -278,7 +338,11 @@ impl Row {
 
         if let Some(m) = self.metadata.take() {
             for (x, mut v) in *m {
-                if x < range.start && x.saturating_add(v.tab_width) > range.start { v.tab_width = range.start - x; }
+                if x >= self.cols() {
+                    self.set_metadata(x, v);
+                    continue;
+                }
+                if x < range.start && x.saturating_add(v.cells()) > range.start { v.tab_width = range.start - x; }
                 if range.contains(&x) { continue; }
                 let x = if x >= range.end { x - (range.end - range.start) } else { x };
                 self.set_metadata(x, v);
@@ -322,7 +386,8 @@ impl Row {
     }
 
     pub fn truncate(&mut self, len: u16) {
-        if let Some(m) = &mut self.metadata { m.retain(|&x, v| { if x.saturating_add(v.tab_width) > len { v.tab_width = 0; } x < len }); }
+        if let Some(m) = &mut self.metadata { m.retain(|&x, v| { if x.saturating_add(v.cells()) > len { v.tab_width = 0; } x < len }); }
+        self.tail = None;
         self.cells.truncate(usize::from(len));
         self.set_truncated();
     }
@@ -375,8 +440,11 @@ impl Row {
     /// a row wrapped early, before a wide character or tab that did not fit, ends there).
     /// Blanks a clear or a scroll left, with a background colour or not, are not used.
     pub fn used_len(&self) -> u16 {
+        if let Some(tail) = &self.tail {
+            return self.cols().saturating_add(tail.len() as u16);
+        }
         let cells = self.cells.iter().rposition(|c| !c.is_blank()).map_or(0, |i| i + 1);
-        let tabs = self.metadata().map(|(x, m)| x.saturating_add(m.tab_width)).max().unwrap_or(0);
+        let tabs = self.metadata().map(|(x, m)| x.saturating_add(m.cells())).max().unwrap_or(0);
         (cells as u16).max(tabs.min(self.cols()))
     }
 
@@ -387,6 +455,10 @@ impl Row {
     }
 
     fn trim_cells(&mut self) {
+        // the cells past the width follow these
+        if self.tail.is_some() {
+            return;
+        }
         let excess = self.cells.trailing_default();
         if excess > 0 {
             let len = self.cells.len() - excess;
@@ -486,7 +558,8 @@ impl Row {
 
             // we limit the number of cols to a u16 (see Size)
             let col: u16 = col.try_into().unwrap();
-            if cell.has_contents() {
+            // padding gives nothing, not even a blank (grid_string_cells)
+            if cell.has_contents() || cell.is_padding() {
                 for _ in 0..(col - prev_col) {
                     contents.push(' ');
                 }

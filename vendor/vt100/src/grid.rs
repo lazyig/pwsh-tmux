@@ -27,6 +27,10 @@ pub struct Grid {
     /// (tty_redraw_region with tty_large_region). Line feeds, RI, SU and SD
     /// (`.0`) can use margins; IL and DL (`.1`) need the full width.
     large_scrolls: (u32, u32),
+    /// Where the last rewrap put the cursor when that is past the width (behind the
+    /// padding of a tab wider than the screen), and the used cells of its row: the
+    /// next rewrap goes from there while the cursor has not moved.
+    past: Option<(u16, u16)>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +74,7 @@ impl Grid {
             lines_dropped: 0,
             now: 0,
             large_scrolls: (0, 0),
+            past: None,
         }
     }
 
@@ -209,7 +214,7 @@ impl Grid {
         }
 
         if reflow { self.reflow(size); self.history_counters.2 += 1; }
-        self.pos.col = self.pos.col.min(size.cols() - 1);
+        if !reflow && (size.cols() != self.size.cols() || self.past.is_none()) { self.pos.col = self.pos.col.min(size.cols() - 1); }
         self.saved_pos.col = self.saved_pos.col.min(size.cols() - 1);
         if height_changed {
             self.scroll_bottom = size.rows() - 1;
@@ -220,12 +225,13 @@ impl Grid {
             debug_assert_eq!(self.rows.len(), usize::from(self.size.rows()));
         }
         debug_assert!(self.pos.row < self.size.rows());
-        debug_assert!(self.pos.col < self.size.cols());
+        debug_assert!(self.pos.col <= self.size.cols());
         debug_assert!(self.saved_pos.row < self.size.rows());
         debug_assert!(self.saved_pos.col < self.size.cols());
     }
 
-    /// Rewrap complete logical lines without losing their cells or attributes.
+    /// Rewrap complete logical lines without losing their cells or attributes
+    /// (screen_reflow: grid_wrap_position, grid_reflow, grid_unwrap_position).
     /// The output is bounded by the configured history plus the visible rows,
     /// including when a very wide screen is resized to a single column.
     fn reflow(&mut self, size: Size) {
@@ -236,159 +242,51 @@ impl Grid {
         let saved_row = old_history + usize::from(self.saved_pos.row);
         let old_scrolled = history.unbounded_len;
         let limit = history.capacity.saturating_add(usize::from(size.rows()));
+        // the cursor past the screen's width, which `pos` cannot hold
+        let past = self.past.take().filter(|&(_, used)| self.pos.col >= self.size.cols() && history.rows.iter().chain(&self.rows).nth(cursor_row).is_some_and(|r| r.used_len() == used));
+        let cursor_col = past.map_or(self.pos.col, |p| p.0);
+        let rows = || history.rows.iter().chain(&self.rows);
+        let mut cursor = crate::reflow::Position::wrap(rows(), cursor_col, cursor_row, true);
+        let mut saved = crate::reflow::Position::wrap(rows(), self.saved_pos.col, saved_row, false);
         let source = core::mem::take(&mut history.rows).into_iter().chain(core::mem::take(&mut self.rows));
-        let mut out = VecDeque::new();
+        let mut out: VecDeque<crate::row::Row> = VecDeque::new();
         let mut produced = 0usize;
-        let mut row = crate::row::Row::new(size.cols());
-        // `col` is the next cell of the new row, which is also grid_reflow's width count
-        // for it: a tab is one cell of its width and its padding cells are width 0
-        // (grid_get_cell1), as a wide character's are. A tab wider than the row is the
-        // exception: the split loop puts its padding, which takes no columns, on the row
-        // after it. A tab's padding has no cells here, so `pads` says that the row holds
-        // some (tmux's line is not empty) and what follows them starts at column 0; tmux
-        // keeps it past the padding cells, off the screen until the pane is widened
-        let mut col = 0u16;
-        let mut pads = false;
-        let cols = size.cols();
-        let mut cursor = (0usize, 0u16);
-        let mut saved = (0usize, 0u16);
         let mut lines_dropped = 0u64;
-        let mut emit = |row: crate::row::Row, out: &mut VecDeque<crate::row::Row>, produced: &mut usize| {
+        crate::reflow::rows(source, self.size.cols(), size.cols(), !slow_reflow(), |row| {
+            cursor.row(&row, produced);
+            saved.row(&row, produced);
             if out.len() == limit && out.pop_front().is_some_and(|r| !r.wrapped()) { lines_dropped += 1; }
             out.push_back(row);
-            *produced += 1;
-        };
-        // grid_reflow splits the row a line starts on and joins the rows after it until
-        // one does not fit, whose rest is then a line of its own (`line_row`); a split
-        // whose first cell is wider than the row leaves an empty row before it
-        let (mut line_row, mut split) = (0usize, false);
-        // gl->cellsize of the row being built (grid_reflow): a line moved across keeps
-        // its own (`base`), one others are joined onto grows from it a cell at a time
-        // (grid_set_cell), the first part of a split line has exactly its cells and the
-        // rest of a line a join consumed part of exactly what was left; the other parts
-        // of a split line are written a cell at a time into new lines (`first` false)
-        let (mut base, mut first, mut joined, mut start) = (0u16, true, false, 0usize);
-        macro_rules! cellsize {
-            ($split:expr) => {
-                if $split && first { col } else if first && !joined { base } else { crate::row::grown_cellsize(base, 0, col, cols) }
-            };
-        }
-        // ends the row, `$split` if the line it is part of goes on in the next one, which
-        // starts with cellsize `$base` (`$first` if it is a line of its own)
-        macro_rules! wrap {
-            ($split:expr, $base:expr, $first:expr, $start:expr) => {{
-                row.wrap(true);
-                row.set_cellsize(cellsize!($split));
-                emit(row, &mut out, &mut produced);
-                row = crate::row::Row::new(cols);
-                col = 0;
-                (base, first, joined, start) = ($base, $first, false, $start);
-            }};
-        }
-        for (index, mut old) in source.enumerate() {
-            let wrapped = old.wrapped();
-            if !wrapped { old.trim(); }
-            // grid_reflow_move: a whole line that fits, with nothing the loop below would
-            // change (cursor, tabs, links, unpaired wide cells), is the row it would build
-            if !wrapped && col == 0 && !pads && old.cols() <= cols && index != cursor_row && index != saved_row
-                && !old.has_metadata() && old.wide_pairs_ok() && !slow_reflow() {
-                emit(old, &mut out, &mut produced);
-                (line_row, split) = (index + 1, false);
-                continue;
-            }
-            let end = if wrapped { old.used_len() } else { old.cols() };
-            // rewrapped rows keep the time their line entered the history
-            if col == 0 && !pads {
-                row.set_time(old.time());
-                row.set_flags(old.flags());
-                (base, first, joined, start) = (old.cellsize(), true, false, index);
-            }
-            let mut x = 0u16;
-            while x < end {
-                let Some(cell) = old.get(x) else { break };
-                if cell.is_wide_continuation() { x += 1; continue; }
-                let metadata = old.cell_metadata(x).cloned();
-                let tab = metadata.as_ref().map_or(0, |m| m.tab_width);
-                // columns taken (a tab wider than the row is kept, clipped to it) and the
-                // cells it has here
-                // a wide cell in the last column has no continuation cell (its second
-                // half was off the screen, screen_write_combine): it gets one here, and a
-                // cursor after it keeps its offset, on the second half (grid_unwrap_position)
-                let next = old.get(x + 1);
-                let half = next.is_some_and(crate::Cell::is_wide_continuation);
-                let (width, span) = if tab > 0 { (tab, tab.min(end - x)) } else if cell.is_wide() { (2, if next.is_some() && !half { 1 } else { 2 }) } else { (1, 1) };
-                if (col > 0 || pads) && col.saturating_add(width) > cols {
-                    if index != line_row {
-                        // the rest of a row a join stopped in keeps its line (flags, time)
-                        (line_row, split) = (index, false);
-                        // a row none of which was joined is its own line still
-                        wrap!(false, if x == 0 { old.cellsize() } else { end - x }, true, index);
-                        row.set_time(old.time());
-                        row.set_flags(old.flags());
-                    } else {
-                        let first_part = !split;
-                        split = true;
-                        wrap!(true, 0, false, index);
-                        if first_part && width > cols { wrap!(true, 0, false, index); }
-                    }
-                    pads = false;
-                }
-                // a cursor inside a tab keeps its offset, on a wide character its first half
-                let within = |c: u16| if tab > 0 { (col + c - x).min(cols - 1) } else if next.is_none() && c > x { col + 1 } else { col };
-                let cover = if tab > 0 { span } else { width };
-                if index == cursor_row && self.pos.col >= x && self.pos.col < x + cover { cursor = (produced, within(self.pos.col)); }
-                if index == saved_row && self.saved_pos.col >= x && self.saved_pos.col < x + cover { saved = (produced, within(self.saved_pos.col)); }
-                // A two-column glyph cannot fit in a one-column terminal.
-                if tab > 0 || width <= cols {
-                    for i in 0..width.min(cols - col) {
-                        // a tab's cells cut off by an earlier, narrower row are its blanks again
-                        let c = if i < span { old.get(x + i).cloned() } else { None }.filter(|c| tab > 0 || i == 0 || c.is_wide_continuation())
-                            .unwrap_or_else(|| if tab > 0 { cell.clone() } else { let mut c = crate::Cell::new(); c.set_wide_continuation(true); c });
-                        *row.get_mut_untracked(col + i).unwrap() = c;
-                    }
-                    if index != start { joined = true; }
-                    if let Some(m) = metadata { row.set_metadata(col, m); }
-                    col += width.min(cols - col);
-                }
-                // the padding of a tab, or of a wide character in one column, wider than
-                // the row starts the next one (width + 0 > sx)
-                if width > cols && (tab > 0 || half) {
-                    let part = index == line_row;
-                    if !part { (line_row, split) = (index, false); } else { split = true; }
-                    wrap!(part, 0, false, index);
-                    pads = true;
-                }
-                x += span;
-            }
-            if index == cursor_row && self.pos.col >= x { cursor = (produced,col.saturating_add(self.pos.col-x).min(cols-1)); }
-            if index == saved_row && self.saved_pos.col >= x { saved = (produced,col.saturating_add(self.saved_pos.col-x).min(cols-1)); }
-            if !wrapped {
-                row.set_cellsize(cellsize!(false));
-                emit(row, &mut out, &mut produced);
-                row = crate::row::Row::new(cols);
-                (col, pads) = (0, false);
-                (line_row, split) = (index + 1, false);
-            }
-        }
-        if col > 0 || pads { row.set_cellsize(cellsize!(false)); emit(row, &mut out, &mut produced); }
+            produced += 1;
+        });
         while out.len() < usize::from(size.rows()) {
-            emit(crate::row::Row::new(size.cols()), &mut out, &mut produced);
+            let row = crate::row::Row::new(size.cols());
+            if out.len() == limit && out.pop_front().is_some_and(|r| !r.wrapped()) { lines_dropped += 1; }
+            out.push_back(row);
+            produced += 1;
         }
         self.lines_dropped += lines_dropped;
         let discarded = produced - out.len();
         let new_history = out.len() - usize::from(size.rows());
         self.rows = out.drain(new_history..).collect();
         // rows moved as they were are no wider than the screen, and are trimmed
-        for row in &mut self.rows { row.widen_sparse(cols); }
+        for row in &mut self.rows { row.widen_sparse(size.cols()); }
         history.rows = out;
         // like rows that scroll into the history; a wrapped row keeps its width
         for row in &mut history.rows { if !row.wrapped() { row.trim(); } row.compact(); }
         history.unbounded_len = old_scrolled.min(new_history);
         history.offset = 0;
-        self.pos.row = cursor.0.saturating_sub(discarded + new_history).min(usize::from(size.rows()-1)) as u16;
-        self.pos.col = cursor.1;
-        self.saved_pos.row = saved.0.saturating_sub(discarded + new_history).min(usize::from(size.rows()-1)) as u16;
-        self.saved_pos.col = saved.1;
+        // screen_resize_cursor: a cursor that ends up in the history goes to the top left
+        let place = |p: &crate::reflow::Position| {
+            let (x, y) = p.found(produced);
+            y.checked_sub(discarded + new_history).map_or((0, 0), |y| (x, y.min(usize::from(size.rows() - 1)) as u16))
+        };
+        let (x, y) = place(&cursor);
+        // at the width itself the next character wraps, as past it
+        self.pos = Pos { row: y, col: x.min(size.cols()) };
+        self.past = (x > size.cols()).then(|| (x, self.rows[usize::from(y)].used_len()));
+        let (x, y) = place(&saved);
+        self.saved_pos = Pos { row: y, col: x.min(size.cols() - 1) };
     }
 
     pub fn history_counters(&self) -> (u64, u64, u64) {

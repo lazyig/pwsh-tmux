@@ -70,10 +70,11 @@ impl RowContents<'_> {
     pub fn time(&self) -> u64 { self.0.time() }
 
     /// The cell at `col`, or `None` past the stored row width (history rows
-    /// may be narrower than the screen).
+    /// may be narrower than the screen). A rewrap can leave cells past the screen's
+    /// width (up to `used_len`), which are not on the screen.
     #[must_use]
     pub fn cell(&self, col: u16) -> Option<&crate::Cell> {
-        self.0.get(col)
+        self.0.line_cell(col)
     }
 
     /// Whether this row soft-wraps onto the next one.

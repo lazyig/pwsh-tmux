@@ -241,15 +241,77 @@ fn tabs_rewrap_at_their_width_and_stay_tabs() {
     let narrow = ["X abcde\tf", "WX ab\tc", "- d", "WX \tx", "X \tq", "X zz\t", "X \tB"];
     wait_for("rewrap 9", || cap(&ctx, &["-F", "-S", "-"]).starts_with(&narrow.map(String::from)));
     // a tab wider than the pane: the next row starts with its padding, which takes no
-    // columns; what follows it there is past the edge in tmux, at column 0 here
+    // columns, so what follows it there is past the edge
     ctx.ok(&["resize-window", "-t", "m", "-x", "5"]);
     wait_for("rewrap 5", || cap(&ctx, &["-F", "-S", "-"])[0] == "WX abcde");
-    assert_eq!(cap(&ctx, &["-F", "-S", "-"])[..16], ["WX abcde", "X \tf", "WX ab", "W ", "WX \t", "- cd", "WX \t", "W x", "WX \t", "- q", "WX zz", "W ", "WX \t", "- ", "WX \t", "- B"]);
+    assert_eq!(cap(&ctx, &["-F", "-S", "-"])[..16], ["WX abcde", "X \tf", "WX ab", "W ", "WX \t", "- ", "WX \t", "W ", "WX \t", "- ", "WX zz", "W ", "WX \t", "- ", "WX \t", "- "]);
     ctx.ok(&["resize-window", "-t", "m", "-x", "20"]);
     // an HT over a tab's cells only moves the cursor (B replaces A after the tab)
     wait_for("unwrap", || cap(&ctx, &["-F", "-S", "-"])[..5] == ["X abcde\tf", "X ab\tcd", "X \tx\tq", "X zz\t", "X \tB"]);
     ctx.ok(&["resize-window", "-t", "m", "-x", "30"]);
     wait_for("unwrap 30", || cap(&ctx, &["-S", "-"])[..4] == ["abcde\tf", "ab\tcd", "\tx\tq", "zz\t"]);
+}
+
+#[test]
+fn text_after_a_tab_wider_than_the_pane_is_off_the_screen_until_it_widens() {
+    // grid_reflow_split: "ab", an empty row, the tab's row, then a row of its five
+    // padding cells and "cd" after them, past the width (tmux 3.8a)
+    let ctx = Ctx::new("grid-tabpast");
+    let flag = std::env::temp_dir().join(format!("{}.over", ctx.socket));
+    ctx.ok(&["new", "-d", "-s", "m", "-x", "20", "-y", "6", &format!("printf 'ab\\tcd'; while [ ! -e '{0}' ]; do sleep 0.05; done; printf '\\r\\033[2Cz'; sleep 100", flag.display())]);
+    wait_for("tab output", || ctx.capture("m").contains("cd"));
+    let all = |flags: &[&str]| cap(&ctx, &[&["-S", "-"][..], flags].concat());
+    let resize = |w: &str| ctx.ok(&["resize-window", "-t", "m", "-x", w]);
+    resize("5");
+    wait_for("narrow", || all(&[])[0] == "ab" && all(&[])[2] == "\t");
+    for flags in [&[][..], &["-e"], &["-T"]] {
+        assert_eq!(all(flags)[..5], ["ab", "", "\t", "", ""], "{flags:?}");
+    }
+    // -N goes on to the cells the tab's row has (a half of the width)
+    assert_eq!(all(&["-N"])[..5], ["ab", "", "\t ", "", ""]);
+    assert_eq!(all(&["-J"])[0], "ab\t");
+    // the padding row has its seven cells (-R lists those within the width)
+    let grid = ctx.ok(&["capture-pane", "-p", "-R", "-S", "-", "-t", "m"]);
+    let row: Vec<&str> = grid.lines().skip_while(|l| !l.starts_with("\tL 3 ")).take(6).collect();
+    assert!(row[0].contains(" 7/") && row[1..].iter().all(|l| l.contains("data=(0,0,) flags=PADDING[4] ")), "{grid}");
+    // the cursor stays after "cd" (cursor_x is at most the width here, 7 in tmux)
+    assert_eq!(ctx.fmt("m", "#{cursor_x}"), "5");
+    // rewrapped again: splitting the tab's row again adds blank rows, and the padding
+    // row, which has no extended cell, counts its cells: "cd" is back on the screen
+    resize("4");
+    wait_for("narrower", || all(&[]).get(4).is_some_and(|l| l == "\t"));
+    assert_eq!(all(&[])[..7], ["ab", "", "", "", "\t", "", "cd"]);
+    assert_eq!(ctx.fmt("m", "#{cursor_x}"), "3");
+    resize("20");
+    wait_for("wide", || all(&[])[0] == "ab\tcd");
+    assert_eq!(ctx.fmt("m", "#{cursor_x},#{cursor_y}"), "10,0");
+    // writing over the padding clears it (screen_write_collect_end); "cd" stays past it
+    resize("5");
+    wait_for("narrow again", || all(&[])[0] == "ab" && all(&[])[2] == "\t");
+    std::fs::write(&flag, "").unwrap();
+    wait_for("overwrite", || all(&[]).iter().any(|l| l == "  z"));
+    resize("20");
+    wait_for("wide again", || all(&[])[0] == "ab\t  z  cd");
+}
+
+#[test]
+fn rewrapping_puts_the_cursor_where_tmux_does() {
+    // grid_wrap_position and grid_unwrap_position: past the used cells the cursor is
+    // at the end of its line, which on a full row is the column after it
+    let ctx = Ctx::new("grid-reflowcursor");
+    ctx.ok(&["new", "-d", "-s", "m", "-x", "40", "-y", "6", "printf 'abcdefghij'; sleep 100"]);
+    wait_for("output", || ctx.capture("m").contains("abcdefghij"));
+    ctx.ok(&["resize-window", "-t", "m", "-x", "5"]);
+    wait_for("narrow", || ctx.fmt("m", "#{pane_width}") == "5");
+    assert_eq!(ctx.fmt("m", "#{cursor_x}"), "5");
+    ctx.ok(&["resize-window", "-t", "m", "-x", "40"]);
+    wait_for("wide", || ctx.fmt("m", "#{pane_width}") == "40");
+    assert_eq!(ctx.fmt("m", "#{cursor_x},#{cursor_y}"), "10,0");
+    ctx.ok(&["new-window", "-d", "-t", "m:1", "printf 'ab\\033[1;30H'; sleep 100"]);
+    wait_for("cursor moved", || ctx.fmt("m:1", "#{cursor_x}") == "29");
+    ctx.ok(&["resize-window", "-t", "m:1", "-x", "35"]);
+    wait_for("rewrap", || ctx.fmt("m:1", "#{pane_width}") == "35");
+    assert_eq!(ctx.fmt("m:1", "#{cursor_x},#{cursor_y}"), "2,0");
 }
 
 #[test]
