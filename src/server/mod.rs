@@ -32,6 +32,7 @@ mod vars;
 mod transport;
 mod output;
 mod theme;
+mod palette;
 
 use crate::cells::Line;
 use crate::copymode::CopyMode;
@@ -161,6 +162,10 @@ const SCREEN_REINIT: &[u8] = b"\x18\x1b[?1049l\x1b[r\x1b[?6l\x1b[4l\x1b[?1l\x1b>
 #[derive(Default)]
 pub struct PaneCb {
     pub colours: theme::PaneColours,
+    /// OSC 4 entries, and the pane-colours ones queries are answered from.
+    pub palette: palette::Palette,
+    /// OSC 4 queries of this read that a client's terminal has to answer.
+    pub asked: Vec<palette::Asked>,
     pub replies: Vec<u8>,
     pub bell: bool,
     pub title: Option<String>,
@@ -451,8 +456,26 @@ impl vt100::Callbacks for PaneCb {
     fn reset(&mut self, _: &mut vt100::Screen) {
         // screen_write_reset: extended-keys always puts the pane back in mode 1
         self.ext_keys = (self.ext_option == 2) as u8;
-        // colour_palette_clear: the pane's OSC 10/11 colours go back to the default
+        // colour_palette_clear: the pane's OSC 4, 10 and 11 colours go back to the default
         self.colours.reset();
+        self.palette.clear();
+    }
+    fn palette_osc(&mut self, _: &mut vt100::Screen, number: &[u8], arg: &[u8], bel: bool) {
+        // input_osc_4 and input_osc_104, each followed by screen_write_fullredraw
+        self.redraw |= if number == b"104" {
+            if arg.is_empty() {
+                self.colours.reset();
+            }
+            self.palette.osc_104(arg)
+        } else {
+            let asked = &mut self.asked;
+            let popup = self.colours.is_popup();
+            self.palette.osc_4(arg, bel, &mut self.replies, |idx, at| {
+                if !popup && asked.len() < 256 {
+                    asked.push(palette::Asked { idx, bel, at });
+                }
+            })
+        };
     }
     fn theme_subscription(&mut self, _: &mut vt100::Screen) { self.colours.subscribe(); }
     fn rename_window(&mut self, _: &mut vt100::Screen, name: &[u8]) {
@@ -716,6 +739,8 @@ pub struct Pane {
 /// Pane state tmux keeps for format variables.
 #[derive(Default)]
 pub struct PaneTrack {
+    /// Palette queries waiting for a terminal, and the replies behind them.
+    pub requests: Vec<palette::PaneRequest>,
     /// The command as given (tmux's argv), for pane_start_command_list.
     pub argv: Vec<String>,
     /// The shell it was started with (wp->shell), which a respawn keeps.
@@ -3103,6 +3128,7 @@ impl Server {
         let input_limit = self.opt_server_num("input-buffer-size") as usize;
         let ext_option = ext_keys_option(self.opt_server_str("extended-keys"));
         let colours = self.pane_colours(id);
+        let palette_defaults = self.pane_colour_defaults(id, None);
         let allow_title = options::is_on(self.opt_pane_str(id, "allow-set-title"));
         // the DECSCUSR number of the cursor-style choice
         let cursor_option = self.opt_pane_str(id, "cursor-style");
@@ -3115,6 +3141,7 @@ impl Server {
         p.parser.screen_mut().set_alternate_screen_allowed(alternate);
         p.parser.screen_mut().set_codepoint_widths(widths, variation_wide);
         p.parser.callbacks_mut().colours.update(colours);
+        p.parser.callbacks_mut().palette.defaults = palette_defaults;
         let was_alternate = (p.screen().alternate_screen(), p.screen().alternate_switches());
         let scrolls = p.screen().large_scrolls();
         p.parser.screen_mut().set_scroll_on_clear(scroll_on_clear);
@@ -3148,6 +3175,7 @@ impl Server {
         let cb = p.parser.callbacks_mut();
         cb.colours.notify(enabled, &mut cb.replies);
         let replies = std::mem::take(&mut cb.replies);
+        let asked = std::mem::take(&mut cb.asked);
         let bell = std::mem::take(&mut cb.bell);
         let title = cb.title.take();
         let title_set = title.is_some();
@@ -3161,7 +3189,7 @@ impl Server {
             *p.current_path.get_mut() = cwd;
             p.cwd_seq += 1;
         }
-        p.send(replies);
+        self.pane_replies(id, replies, asked);
         let clip_set = self.pane_input_requests(id, queries, sets, passthrough);
         // allow-set-title already kept OSC and APC titles out (suppress_title); CSI 23 t
         // pops the title whatever it is (input.c:2198-2211)
@@ -3601,7 +3629,7 @@ impl Server {
         for d in [self.status_deadline(), self.clock_deadline(wall_now())].into_iter().flatten() {
             t = t.min(d);
         }
-        for d in [self.cfg_jobs_until, self.input_deadline(), crate::ext::deadline(self)].into_iter().flatten() {
+        for d in [self.cfg_jobs_until, self.input_deadline(), self.request_deadline(), crate::ext::deadline(self)].into_iter().flatten() {
             t = t.min(d.saturating_duration_since(now));
         }
         if let Some(secs) = self.lock_deadline() {
@@ -3676,6 +3704,7 @@ impl Server {
 
     fn timers(&mut self) {
         self.input_timers();
+        self.request_timers(Instant::now());
         self.silence_check();
         if self.cfg_jobs_until.is_some_and(|t| Instant::now() >= t) {
             self.cfg_release_jobs();
@@ -4236,7 +4265,10 @@ impl Server {
             // (the input parser and its state start again)
             if let Some(p) = self.panes.get_mut(&id) {
                 std::mem::swap(&mut p.parser, &mut old.parser);
-                let cb = std::mem::replace(old.parser.callbacks_mut(), PaneCb::default());
+                let mut cb = std::mem::replace(old.parser.callbacks_mut(), PaneCb::default());
+                // wp->palette stays with the pane (only RIS, OSC 104 and send -R clear it)
+                cb.palette = std::mem::take(&mut p.parser.callbacks_mut().palette);
+                cb.colours.keep_palette(&p.parser.callbacks().colours);
                 *p.parser.callbacks_mut() = cb;
                 if p.parser.screen().size() != (nz(rows), nz(cols)) {
                     p.parser.set_size(nz(rows), nz(cols));

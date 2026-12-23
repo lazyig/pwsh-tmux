@@ -695,12 +695,8 @@ impl Server {
                         }
                     }
                     "request" | "both" => {
-                        // input_add_request: the most recently active attached client (not suspended or
-                        // locked) whose session has the window; Ms goes to it if it has the feature
-                        let cid = self.clients.values()
-                            .filter(|c| c.attached && !c.suspended && c.control == 0 && c.session.is_some_and(|s| self.sessions[&s].links.values().any(|w| self.windows[w].has_pane(pane))))
-                            .max_by_key(|c| (c.activity, c.input_state.key_at, std::cmp::Reverse(c.id)))
-                            .filter(|c| c.features.has("clipboard")).map(|c| c.id);
+                        // Ms goes to the client if it has the feature
+                        let cid = self.request_client(pane).filter(|c| self.clients[c].features.has("clipboard"));
                         if let Some(cid) = cid {
                             let c = self.clients.get_mut(&cid).unwrap();
                             if c.input_state.clipboard.len() < 64 {
@@ -735,6 +731,15 @@ impl Server {
             }
         }
         set
+    }
+
+    /// input_add_request's client: the most recently active attached one (not suspended or
+    /// locked) whose session has the pane's window.
+    pub(super) fn request_client(&self, pane: PaneId) -> Option<ClientId> {
+        self.clients.values()
+            .filter(|c| c.attached && !c.suspended && c.control == 0 && c.session.is_some_and(|s| self.sessions[&s].links.values().any(|w| self.windows[w].has_pane(pane))))
+            .max_by_key(|c| (c.activity, c.input_state.key_at, std::cmp::Reverse(c.id)))
+            .map(|c| c.id)
     }
 
     /// tty_keys_clipboard: the terminal's OSC 52 reply answers the panes' get-clipboard
@@ -804,6 +809,10 @@ impl Server {
         if let Input::Unknown(raw) = &input {
             if raw.starts_with(b"\x1b]52;") {
                 self.clipboard_reply(cid, raw);
+                return;
+            }
+            if raw.starts_with(b"\x1b]4;") {
+                self.palette_reply(cid, raw);
                 return;
             }
             // terminal replies (device attributes, DECRPM 2026, theme and colours) are

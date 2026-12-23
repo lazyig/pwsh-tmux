@@ -453,6 +453,8 @@ pub struct RenderStyle {
     pub position: Style,
     /// The expanded copy-mode-position-format; None draws tmux's default "[oy/hsize]".
     pub position_text: Option<String>,
+    /// The pane has a palette: the cells drawn in these styles are marked NOPALETTE.
+    pub nopalette: u16,
 }
 
 impl Default for RenderStyle {
@@ -470,6 +472,7 @@ impl Default for RenderStyle {
             current_line_number: Style { fg: YELLOW, ..Style::default() },
             position: mode,
             position_text: None,
+            nopalette: 0,
         }
     }
 }
@@ -2361,13 +2364,13 @@ impl CopyMode {
                     if cl.bg != Color::Default {
                         c.style.bg = cl.bg;
                     }
-                    c.style.attrs |= cl.attrs;
+                    c.style.attrs |= cl.attrs | st.nopalette;
                 }
             }
             let mark_row = self.show_mark && y == self.mark.0;
             if mark_row {
                 for (x, c) in line.cells.iter_mut().enumerate() {
-                    c.style.attrs = st.mark.attrs;
+                    c.style.attrs = st.mark.attrs | st.nopalette;
                     let (fg, bg) = if x == self.mark.1 { (st.mark.bg, st.mark.fg) } else { (st.mark.fg, st.mark.bg) };
                     c.style.fg = fg;
                     c.style.bg = bg;
@@ -2383,7 +2386,7 @@ impl CopyMode {
                     let ms = if current { st.current_match } else { st.matched };
                     for (x, c) in line.cells.iter_mut().enumerate().take(x1.min(content)).skip(x0) {
                         let inv = mark_row && x == self.mark.1;
-                        c.style.attrs = ms.attrs;
+                        c.style.attrs = ms.attrs | st.nopalette;
                         let (fg, bg) = if inv { (ms.bg, ms.fg) } else { (ms.fg, ms.bg) };
                         c.style.fg = fg;
                         c.style.bg = bg;
@@ -2399,6 +2402,7 @@ impl CopyMode {
                     }
                     if sel.contains(if lnw > 0 { self.cursor_offset(lead) } else { lead }, row) {
                         c.style = select_cell(st, c.style);
+                        c.style.attrs |= st.nopalette;
                     }
                 }
             }
@@ -2413,7 +2417,8 @@ impl CopyMode {
                     _ => row.abs_diff(cur_row),
                 };
                 let text = format!("{number:>w$} ", w = lnw - 1);
-                let style = if current { st.current_line_number } else { st.line_number };
+                let mut style = if current { st.current_line_number } else { st.line_number };
+                style.attrs |= st.nopalette;
                 // the text starts at column lnw, which screen_write_cursormove keeps on the
                 // screen: a gutter as wide as the pane loses its last column to the text
                 let mut cells: Vec<Cell> = text.chars().take(text_x).map(|ch| Cell { text: ch.to_string(), style }).collect();
@@ -2471,6 +2476,7 @@ impl CopyMode {
             let at = lnw + x;
             if let Some(c) = row.cells.get_mut(at) {
                 *c = ca;
+                c.style.attrs |= st.nopalette;
                 row.metadata.remove(&(at as u16));
                 drawn[at] = true;
             }

@@ -435,6 +435,8 @@ impl Server {
             current_line_number: style("copy-mode-current-line-number-style"),
             position: style("copy-mode-position-style"),
             position_text,
+            // GRID_FLAG_NOPALETTE (window_copy_write_line): draw_pane_body takes the mark off
+            nopalette: if cid.is_some() { crate::cells::NOPALETTE } else { 0 },
         }
     }
 

@@ -202,7 +202,7 @@ impl Parser {
 
     /// A partial terminal theme/colour response needs a longer deadline than a bare Escape.
     pub fn theme_reply_pending(&self) -> bool {
-        [b"\x1b]10;".as_slice(), b"\x1b]11;", b"\x1b[?997;", b"\x1bP>|", b"\x1b[>"].iter().any(|prefix| self.reply_pending(prefix, 3))
+        [b"\x1b]10;".as_slice(), b"\x1b]11;", b"\x1b]4;", b"\x1b[?997;", b"\x1bP>|", b"\x1b[>"].iter().any(|prefix| self.reply_pending(prefix, 3))
     }
 
     /// The bytes held back may be the start of a reply beginning with prefix: at least min
@@ -435,6 +435,15 @@ fn parse_esc(buf: &[u8], force: bool) -> Res {
                 Some(n) => Res::Done(unknown_tok(&buf[..n]), n),
                 None if !force && buf.len() < MAX_PASTE => Res::Incomplete,
                 _ => Res::Done(unknown_tok(buf), buf.len()),
+            }
+        }
+        b']' if buf.starts_with(b"\x1b]4;") || b"\x1b]4;".starts_with(buf) && buf.len() > 2 => {
+            // tty_keys_palette: the reply ends at its first BEL or ST, within 127 bytes
+            let end = (4..buf.len().min(4 + 127)).find(|&j| buf[j] == 7 || (buf[j - 1] == ESC && buf[j] == b'\\')).map(|j| j + 1);
+            match end {
+                Some(n) => Res::Done(unknown_tok(&buf[..n]), n),
+                None if !force && buf.len() < 4 + 127 => Res::Incomplete,
+                None => meta_fallback(buf),
             }
         }
         b']' if buf.starts_with(b"\x1b]10;") || buf.starts_with(b"\x1b]11;") || b"\x1b]10;".starts_with(buf) || b"\x1b]11;".starts_with(buf) => {

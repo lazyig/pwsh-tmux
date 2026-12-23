@@ -27,6 +27,9 @@ pub const DOUBLE_UNDERLINE: u16 = 1024;
 pub const CURLY_UNDERLINE: u16 = 2048;
 pub const DOTTED_UNDERLINE: u16 = 4096;
 pub const DASHED_UNDERLINE: u16 = 8192;
+/// GRID_FLAG_NOPALETTE: a copy mode style, not drawn through the pane's palette. Only set
+/// on rows rendered for a pane that has one, and removed as they are drawn.
+pub const NOPALETTE: u16 = 16384;
 /// Any underline.
 pub const ALL_UNDERLINE: u16 = UNDERLINE | DOUBLE_UNDERLINE | CURLY_UNDERLINE | DOTTED_UNDERLINE | DASHED_UNDERLINE;
 

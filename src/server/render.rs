@@ -128,11 +128,12 @@ pub struct Layout {
 }
 
 /// What a tiled pane's content is drawn from, when that is only its screen and the style
-/// under it: the pane's parser stamp (vt100::Parser::stamp) and that style.
+/// under it: the pane's parser stamp (vt100::Parser::stamp), that style and its palette.
 #[derive(PartialEq)]
 pub struct PaneContent {
     stamp: u64,
     style: Style,
+    palette: Option<super::palette::Palette>,
 }
 
 /// A status line's cells, the mouse range of each and the link of each (style link=).
@@ -1310,6 +1311,19 @@ impl Server {
         // a huge floating pane's mode screen is drawn only in the rows on the client
         let rows = if (w as usize * h as usize) <= 1 << 20 { 0..h as usize } else { let r = span(y0, h, clip.1); r.start as usize..r.end as usize };
         let mode_lines = self.mode_rows(id, Some(cid), (w, h), rows);
+        // the colours go through the pane's palette before they are dimmed (tty_attributes)
+        let palette = self.draw_pane_palette(id, cid);
+        let nobr = c.term_caps.contains_key("Nobr");
+        let recolour = |style: &mut Style| {
+            // GRID_FLAG_NOPALETTE: copy mode's own styles
+            if style.attrs & crate::cells::NOPALETTE != 0 {
+                style.attrs &= !crate::cells::NOPALETTE;
+            } else if let Some(palette) = &palette {
+                palette.apply(style, nobr, dim != 0);
+            }
+        };
+        let mut blank = wstyle;
+        recolour(&mut blank);
         match &mode_lines {
             Some((lines, _)) => {
                 for y in span(y0, h, clip.1) {
@@ -1317,6 +1331,7 @@ impl Server {
                         let Some((ax, ay)) = vis(x, y) else { continue };
                         let (text, mut style) = lines.get(y as usize).and_then(|l| l.cells.get(x as usize)).map_or((" ", Style::default()), |c| (c.text.as_str(), c.style));
                         overlay_style(&mut style, wstyle);
+                        recolour(&mut style);
                         f.set_parts(ax, oy + ay, text, style);
                         f.set_link(ax, oy + ay, lines.get(y as usize).and_then(|l| l.tab_at(x as usize).map_or(l.metadata.get(&x), |(at, _)| l.metadata.get(&(at as u16)))?.link()).as_ref());
                     }
@@ -1330,7 +1345,7 @@ impl Server {
                     for x in span(x0, w, clip.0) {
                         let Some((ax, ay)) = vis(x, y) else { continue };
                         let Some(vc) = vrow.as_ref().and_then(|r| r.cell(x)) else {
-                            f.set_parts(ax, oy + ay, " ", wstyle);
+                            f.set_parts(ax, oy + ay, " ", blank);
                             continue;
                         };
                         let (mut text, mut style) = crate::cells::cell_parts_from_vt(vc);
@@ -1338,6 +1353,7 @@ impl Server {
                             text = " ";
                         }
                         overlay_style(&mut style, wstyle);
+                        recolour(&mut style);
                         f.set_parts(ax, oy + ay, text, style);
                         f.set_link(ax, oy + ay, row.as_ref().and_then(|r| r.hyperlink_at(x)).as_ref());
                     }
@@ -1750,7 +1766,7 @@ impl Server {
                     return None;
                 }
                 let (style, dim) = self.pane_look(cid, wid, *id)?;
-                (dim == 0).then(|| PaneContent { stamp: p.parser.stamp(), style })
+                (dim == 0).then(|| PaneContent { stamp: p.parser.stamp(), style, palette: self.draw_pane_palette(*id, cid) })
             }).collect()
         } else {
             Vec::new()
@@ -2063,6 +2079,8 @@ impl Server {
                         f.copy_rect(prev, ix, iy, iw, ih);
                     } else if let Some(p) = self.panes.get(&pp.pane) {
                         let scr = p.screen();
+                        let palette = self.draw_pane_palette(pp.pane, cid);
+                        let nobr = c.term_caps.contains_key("Nobr");
                         for y in 0..ih {
                             let row = scr.history_row(scr.scrollback_len() + y as usize);
                             let vrow = scr.visible_row(y);
@@ -2073,6 +2091,9 @@ impl Server {
                                         cell.text = " ".into();
                                     }
                                     overlay_style(&mut cell.style, st);
+                                    if let Some(palette) = &palette {
+                                        palette.apply(&mut cell.style, nobr, false);
+                                    }
                                     f.set(ix + x, iy + y, cell);
                                     f.set_link(ix + x, iy + y, row.as_ref().and_then(|r| r.hyperlink_at(x)).as_ref());
                                 }

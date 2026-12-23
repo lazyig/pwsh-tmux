@@ -2960,3 +2960,148 @@ fn a_tree_menu_does_nothing_once_the_client_that_opened_it_is_gone() {
     assert!(!f.menus.contains_key(&wid));
     assert!(f.marked.is_none());
 }
+
+// Pane colour palettes (pane-colours, OSC 4 and OSC 104).
+
+/// The cells of the active pane's first row as client 1 is drawn them.
+fn drawn_styles(f: &mut Fixture, n: u16) -> Vec<crate::cells::Style> {
+    f.clients.get_mut(&1).unwrap().dirty = true;
+    f.render(1);
+    let frame = &f.clients[&1].prev.as_ref().unwrap().frame;
+    (0..n).map(|x| frame.get(x, 0).unwrap().style).collect()
+}
+fn rgb(r: u8, g: u8, b: u8) -> vt100::Color { vt100::Color::Rgb(r, g, b) }
+fn replies(f: &Fixture) -> Vec<u8> { f.pane_input.try_iter().flatten().collect() }
+/// Home, clear, then: ANSI red, bold red, indexed 1, bright red, RGB; red background and
+/// underline.
+const CELLS: &[u8] = b"\x1b[H\x1b[2J\x1b[31mA\x1b[1mB\x1b[0;38;5;1mC\x1b[91mD\x1b[38;2;9;9;9mE\x1b[0;4;41;58;5;1mF\x1b[0m";
+
+#[test]
+fn osc_4_entries_are_drawn_and_reset_by_osc_104_and_ris() {
+    use vt100::Color::{Idx, Palette};
+    let mut f = fixture();
+    feed(&mut f, CELLS);
+    let plain = drawn_styles(&mut f, 6);
+    assert_eq!((plain[0].fg, plain[2].fg, plain[3].fg, plain[5].bg), (Idx(1), Palette(1), Idx(9), Idx(1)));
+    f.output.try_iter().for_each(drop);
+    feed(&mut f, b"\x1b]4;1;rgb:12/34/56;9;#abcdef\x07");
+    let s = drawn_styles(&mut f, 6);
+    let (one, nine) = (rgb(0x12, 0x34, 0x56), rgb(0xab, 0xcd, 0xef));
+    assert_eq!(s.iter().map(|s| s.fg).collect::<Vec<_>>(), [one, nine, one, nine, rgb(9, 9, 9), vt100::Color::Default]);
+    assert_eq!((s[5].bg, s[5].us), (one, one));
+    let sent: Vec<u8> = f.output.try_iter().flatten().collect();
+    // this terminal has 256 colours: #123456 goes out as colour 23
+    assert!(String::from_utf8_lossy(&sent).contains("38;5;23mA"), "{:?}", String::from_utf8_lossy(&sent));
+    // more parameters than vte keeps
+    let many: String = (0..16).map(|i| format!(";{i};#0000{i:02x}")).collect();
+    feed(&mut f, format!("\x1b]4{many}\x1b\\").as_bytes());
+    assert_eq!(drawn_styles(&mut f, 4)[3].fg, rgb(0, 0, 9));
+    feed(&mut f, b"\x1b]104;9\x07");
+    let s = drawn_styles(&mut f, 4);
+    // bold without a bright entry keeps the ANSI colour, not its palette entry
+    assert_eq!((s[0].fg, s[1].fg, s[3].fg), (rgb(0, 0, 1), Idx(1), Idx(9)));
+    feed(&mut f, b"\x1b]104\x07");
+    assert_eq!(drawn_styles(&mut f, 6), plain);
+    feed(&mut f, b"\x1b]4;1;#123456\x07");
+    feed(&mut f, b"\x1bc");
+    feed(&mut f, CELLS);
+    assert_eq!(drawn_styles(&mut f, 6), plain);
+    feed(&mut f, b"\x1b]4;1;#123456\x07");
+    run(&mut f, &["send-keys", "-R"]);
+    feed(&mut f, CELLS);
+    assert_eq!(drawn_styles(&mut f, 6), plain);
+}
+
+#[test]
+fn pane_colours_option_and_nobr() {
+    use vt100::Color::Idx;
+    let mut f = fixture();
+    feed(&mut f, CELLS);
+    run(&mut f, &["set", "-g", "pane-colours[1]", "#010101"]);
+    run(&mut f, &["set", "-ag", "pane-colours", "#090909"]);
+    run(&mut f, &["set", "-g", "pane-colours[9]", "#090909"]);
+    assert_eq!(drawn_styles(&mut f, 2).iter().map(|s| s.fg).collect::<Vec<_>>(), [rgb(1, 1, 1), rgb(9, 9, 9)]);
+    // the pane's own array hides the global one whole
+    run(&mut f, &["set", "-p", "pane-colours[1]", "green"]);
+    assert_eq!(drawn_styles(&mut f, 2).iter().map(|s| s.fg).collect::<Vec<_>>(), [Idx(2), Idx(1)]);
+    // OSC 4 is over the option, and RIS keeps the option
+    feed(&mut f, b"\x1b]4;1;#020202\x07");
+    assert_eq!(drawn_styles(&mut f, 1)[0].fg, rgb(2, 2, 2));
+    feed(&mut f, b"\x1b]104\x07");
+    assert_eq!(drawn_styles(&mut f, 1)[0].fg, Idx(2));
+    run(&mut f, &["set", "-pu", "pane-colours"]);
+    f.clients.get_mut(&1).unwrap().term_caps.insert("Nobr".into(), String::new());
+    assert_eq!(drawn_styles(&mut f, 2).iter().map(|s| s.fg).collect::<Vec<_>>(), [rgb(1, 1, 1), rgb(1, 1, 1)]);
+    // dimmed after the palette
+    run(&mut f, &["set", "-g", "window-active-style", "dim=50"]);
+    assert_eq!(drawn_styles(&mut f, 1)[0].fg, crate::format::dim_color(rgb(1, 1, 1), 50));
+    // window-style colours go through it, and copy mode's own styles do not
+    run(&mut f, &["set", "-g", "pane-colours[3]", "#030303"]);
+    run(&mut f, &["set", "-g", "window-style", "bg=yellow"]);
+    run(&mut f, &["set", "-g", "window-active-style", "bg=yellow"]);
+    assert_eq!(drawn_styles(&mut f, 1)[0].bg, rgb(3, 3, 3));
+    run(&mut f, &["set", "-g", "copy-mode-position-format", "#[align=left,bg=yellow]P"]);
+    run(&mut f, &["copy-mode"]);
+    let s = drawn_styles(&mut f, 2);
+    assert_eq!((s[0].bg, s[0].attrs, s[1].fg, s[1].bg), (Idx(3), 0, rgb(1, 1, 1), rgb(3, 3, 3)));
+}
+
+#[test]
+fn osc_4_queries_are_answered_from_the_palette_or_the_terminal_in_order() {
+    let mut f = fixture();
+    feed(&mut f, b"\x1b]4;1;#123456;1;?\x07");
+    assert_eq!(replies(&f), b"\x1b]4;1;rgb:1212/3434/5656\x07");
+    run(&mut f, &["set", "-p", "pane-colours[2]", "colour196"]);
+    feed(&mut f, b"\x1b]4;2;?\x1b\\");
+    assert_eq!(replies(&f), b"\x1b]4;2;rgb:ffff/0000/0000\x1b\\");
+    f.output.try_iter().for_each(drop);
+    // not in the palette: the terminal is asked, and the DA reply waits behind the query
+    feed(&mut f, b"\x1b[5n\x1b]4;3;?\x07\x1b[5n");
+    assert_eq!(replies(&f), b"\x1b[0n");
+    let sent: Vec<u8> = f.output.try_iter().flatten().collect();
+    assert!(String::from_utf8_lossy(&sent).contains("\x1b]4;3;?\x1b\\"), "{:?}", String::from_utf8_lossy(&sent));
+    // a reply for another entry answers nothing
+    f.handle_input(1, b"\x1b]4;3;rgb:0a0a/");
+    f.handle_input(1, b"0b0b/0c0c\x1b\\");
+    assert_eq!(replies(&f), b"\x1b]4;3;rgb:0a0a/0b0b/0c0c\x07\x1b[0n");
+    // no answer: the held reply goes out after the timeout
+    feed(&mut f, b"\x1b]4;4;?\x07\x1b[5n");
+    assert!(replies(&f).is_empty() && f.request_deadline().is_some());
+    f.request_timers(Instant::now() + palette::REQUEST_TIMEOUT);
+    assert_eq!(replies(&f), b"\x1b[0n");
+    assert!(f.request_deadline().is_none());
+    // a later reply drops the older query for another entry
+    feed(&mut f, b"\x1b]4;5;?\x07\x1b]4;6;?\x07");
+    f.handle_input(1, b"\x1b]4;6;#010203\x07");
+    assert_eq!(replies(&f), b"\x1b]4;6;rgb:0101/0202/0303\x07");
+    assert!(f.request_deadline().is_none());
+}
+
+#[test]
+fn palettes_stay_over_respawn_and_popups_have_their_own() {
+    let mut f = fixture();
+    feed(&mut f, b"\x1b]4;1;#123456\x07");
+    run(&mut f, &["respawn-pane", "-k"]);
+    let (tx, pane_input) = mpsc::channel();
+    let pane = f.pane;
+    f.panes.get_mut(&pane).unwrap().input = tx;
+    f.pane_input = pane_input;
+    feed(&mut f, CELLS);
+    assert_eq!(drawn_styles(&mut f, 1)[0].fg, rgb(0x12, 0x34, 0x56));
+    // popup.c: the global window options' pane-colours, and the popup program's OSC 4
+    run(&mut f, &["set", "-g", "pane-colours[2]", "#020202"]);
+    run(&mut f, &["display-popup", "-w", "20", "-h", "5", "cat"]);
+    let popup = match &f.clients[&1].overlay { Some(Overlay::Popup(p)) => p.pane, _ => panic!("no popup") };
+    let (tx, popup_input) = mpsc::channel();
+    f.panes.get_mut(&popup).unwrap().input = tx;
+    let g = f.panes[&popup].generation;
+    f.pane_data(popup, g, b"\x1b]4;1;#010101\x07\x1b[31mA\x1b[32mB\x1b]4;2;?\x07\x1b]4;3;?\x07\x1b[5n");
+    // (a popup asks no terminal)
+    assert_eq!(popup_input.try_iter().flatten().collect::<Vec<u8>>(), b"\x1b]4;2;rgb:0202/0202/0202\x07\x1b[0n");
+    f.clients.get_mut(&1).unwrap().dirty = true;
+    f.render(1);
+    let Some(Overlay::Popup(p)) = &f.clients[&1].overlay else { panic!("no popup") };
+    let (x, y, ..) = p.inner();
+    let frame = &f.clients[&1].prev.as_ref().unwrap().frame;
+    assert_eq!((frame.get(x, y).unwrap().style.fg, frame.get(x + 1, y).unwrap().style.fg), (rgb(1, 1, 1), rgb(2, 2, 2)));
+}

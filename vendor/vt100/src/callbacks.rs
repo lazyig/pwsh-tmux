@@ -91,6 +91,9 @@ pub trait Callbacks {
     fn unhandled_osc_terminated(&mut self, screen: &mut crate::Screen, params: &[&[u8]], _bel: bool) {
         self.unhandled_osc(screen, params);
     }
+    /// OSC 4 or 104 with everything after `number;`, however many parameters that is.
+    fn palette_osc(&mut self, _: &mut crate::Screen, _number: &[u8], _arg: &[u8], _bel: bool) {}
+
     /// Called when the top row of scrollback is discarded because a new row
     /// was added at the bottom of the screen.
     ///

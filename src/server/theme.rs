@@ -192,7 +192,7 @@ fn rgb(c: Color) -> Option<(u8, u8, u8)> {
     }
 }
 
-fn x11(s: &str) -> Option<Color> {
+pub(super) fn x11(s: &str) -> Option<Color> {
     let c = format::parse_color(&parse_x11_colour(s)?)?;
     (c != Color::Default).then_some(c)
 }
@@ -469,6 +469,9 @@ pub struct PaneColours {
 
 impl PaneColours {
     pub fn reset(&mut self) { self.fg = None; self.bg = None; }
+    /// A respawned pane keeps the OSC 10/11 colours of its palette.
+    pub fn keep_palette(&mut self, old: &PaneColours) { self.fg = old.fg; self.bg = old.bg; }
+    pub fn is_popup(&self) -> bool { self.terminal.popup }
     pub fn update(&mut self, terminal: Terminal) { self.terminal = terminal; }
     /// window_pane_get_fg/bg: control report, effective pane defaults, then client colours.
     fn colour(&self, fg: bool) -> Option<Color> {
@@ -503,7 +506,6 @@ impl PaneColours {
     }
     pub fn osc(&mut self, params: &[&[u8]], bel: bool, replies: &mut Vec<u8>) {
         match params {
-            [b"104"] | [b"104", b""] => { self.reset(); return },
             [b"110"] | [b"110", b""] => { self.fg = None; return },
             [b"111"] | [b"111", b""] => { self.bg = None; return },
             _ => {}

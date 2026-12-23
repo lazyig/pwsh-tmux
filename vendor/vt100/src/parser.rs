@@ -251,6 +251,13 @@ impl<CB: crate::Callbacks> Parser<CB> {
             }
             return;
         }
+        // OSC 4 and 104 take any number of parameters; vte keeps only 16
+        if matches!(&s[..digits], b"4" | b"104") {
+            self.screen.screen.end_print_run();
+            let arg = s.get(digits + 1..).unwrap_or_default();
+            self.screen.callbacks.palette_osc(&mut self.screen.screen, &s[..digits], arg, bel);
+            return;
+        }
         self.parser.advance(&mut self.screen, b"\x1b]");
         self.parser.advance(&mut self.screen, s);
         self.parser.advance(&mut self.screen, if bel { b"\x07" } else { b"\x1b\\" });
