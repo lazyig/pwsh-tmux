@@ -214,10 +214,12 @@ instead of 1.94 s with 1.59 s instead of 2.01 s of server CPU.
 
 Two things got worse or need care:
 
-- Key echo beside one flooding pane: p50 about 0.3-0.5 ms higher (0.85 to 1.3
-  ms) and p90 0.4-0.9 ms higher in two runs of three, while the server, which
-  gets through more of the flood, used up to 20% more CPU. Smaller chunks and
-  limits (4-16 KiB, 16-64 KiB) measured the same within the noise.
+- Key echo beside one flooding pane, in three runs: p50 0.2-0.5 ms higher (0.7-1.0
+  ms before, 1.2-1.4 ms after) and p90 0.4-1.5 ms higher, while the server, which
+  gets through more of the flood, used up to 25% more CPU. Smaller chunks and
+  limits (4-16 KiB, 16-64 KiB) measured the same within the noise; only reading
+  one read a chunk came close to before, and it lost the gains above with a
+  client attached.
 - With the host overloaded (load 20-45 on 8 CPUs), 20 x `seq` sometimes took
   longer than before (up to twice): two threads get less of an overloaded CPU
   than twenty, as tmux's one does.
