@@ -143,12 +143,13 @@ class Client:
         self.th = threading.Thread(target=self._rd, daemon=True)
         self.th.start()
 
-    def watch(self, rx, key=lambda m: m.group(0)):
+    def watch(self, rx, key=lambda m: m.group(0), drawn=False):
         d = {}
         rx = re.compile(rx)
         with self.cv:
-            # (what has just come may hold it already: the client draws once)
-            for mt in rx.finditer(ESC.sub(b'', self.tail)):
+            # drawn: what has just come may hold it already (the status line at attach is
+            # drawn once)
+            for mt in rx.finditer(ESC.sub(b'', self.tail) if drawn else b''):
                 d.setdefault(key(mt), time.time_ns())
             self.watches.append((rx, key, d))
         return d
@@ -244,7 +245,7 @@ def t_bulk(impl, what, tag):
     impl.start(tag, '-s', 's', '-x', '120', '-y', '39', 'exec cat')
     try:
         cl = Client(impl, 's')
-        st = cl.watch(rb'\[s\]')
+        st = cl.watch(rb'\[s\]', drawn=True)
         cl.wait_key(st, b'[s]', 10)
         time.sleep(0.3)
         mk = cl.watch(rb'ENDMARK')
@@ -286,7 +287,7 @@ def t_steady(impl, tag):
     impl.start(tag, '-s', 's', '-x', '120', '-y', '39', 'exec cat')
     try:
         cl = Client(impl, 's')
-        st = cl.watch(rb'\[s\]')
+        st = cl.watch(rb'\[s\]', drawn=True)
         cl.wait_key(st, b'[s]', 10)
         time.sleep(0.3)
         seen = cl.watch(rb'S(\d{7}) T(\d{19})', key=lambda m: (int(m.group(1)), int(m.group(2))))
@@ -327,7 +328,7 @@ def t_flood(impl, tag):
     impl.start(tag, '-s', 's', '-x', '120', '-y', '39', 'exec cat')
     try:
         cl = Client(impl, 's')
-        st = cl.watch(rb'\[s\]')
+        st = cl.watch(rb'\[s\]', drawn=True)
         cl.wait_key(st, b'[s]', 10)
         time.sleep(0.3)
         seen = cl.watch(rb'S(\d{7}) T(\d{19})', key=lambda m: (int(m.group(1)), int(m.group(2))))
@@ -365,7 +366,7 @@ def t_keys(impl, tag):
     try:
         impl.c('split-window', '-d', '-t', 'L:0', 'while :; do seq 1 100000; done')
         cl = Client(impl, 'L')
-        st = cl.watch(rb'\[L\]')
+        st = cl.watch(rb'\[L\]', drawn=True)
         cl.wait_key(st, b'[L]', 10)
         time.sleep(1)
         lats = []
