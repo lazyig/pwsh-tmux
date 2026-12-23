@@ -217,16 +217,20 @@ looks at what runs under each pane (the pane's process and all its descendants):
 | Agent | How its pane is found | How its session id is found |
 |---|---|---|
 | Claude Code Remote Control (`claude-rc`) | Claude Code (a process named `claude`, or whose command line starts with `claude` or `.../claude/versions/<version>`) whose first word that is not an option is `rc` or `remote-control`. The session processes it starts below itself are part of it, not `claude` agents. | `sessionId` (`session_...`) of the `<config dir>/projects/*/bridge-pointer.json` that names the process's `pid` (on Linux also its `procStart`; on every system written since the process started) |
-| Claude Code (`claude`) | `<config dir>/sessions/<pid>.json`, which Claude Code writes for each interactive session (`CLAUDE_CONFIG_DIR`, else `~/.claude`; `%USERPROFILE%\.claude` on Windows): that pid is the pane's process or a descendant of it. On Linux the record's `procStart` and `pidDomain` must also be the live process's (not a reused pid, not another container's). Records whose `kind` is not `interactive` are ignored. | `sessionId` of that record |
-| Codex (`codex`) | a process named `codex` (the native program, under the npm wrapper or not), except `codex exec`, `codex app-server` and other non-interactive subcommands | the interactive rollout (`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl`, `CODEX_HOME` defaults to `~/.codex`; not `codex exec`'s or a subagent's) of the process's directory written since it started; with several codex processes in one directory, each takes the first one made after it started |
+| Claude Code (`claude`) | `<config dir>/sessions/<pid>.json`, which Claude Code writes for each interactive session (`CLAUDE_CONFIG_DIR`, else `~/.claude`; `%USERPROFILE%\.claude` on Windows): that pid is the pane's process or a descendant of it. On Linux the record's `procStart` and `pidDomain` must also be the live process's (not a reused pid, not another container's). Records whose `kind` is not `interactive` are ignored. With no record (see below): an interactive `claude` whose command line names the session (`--resume`, `-r` or `--session-id`, not `-p` or a subcommand; not on Windows). | `sessionId` of that record, else the id on the command line |
+| Codex (`codex`) | a process named `codex` (the native program, under the npm wrapper or not), except `codex exec`, `codex app-server` and other non-interactive subcommands | the interactive rollout (`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl`, `CODEX_HOME` defaults to `~/.codex`; not `codex exec`'s or a subagent's) of the process's directory written since it started; with several codex processes in one directory, each takes the first one made after it started. When there is no such rollout: the id of `codex resume <id>` on its command line (not on Windows). |
 | Antigravity (`agy`) | a process named `agy` (not its background updater or `-p` print mode) | its last conversation in that directory (`~/.gemini/antigravity-cli/cache/last_conversations.json`), when that conversation's file changed since the process started |
 
 When a session id cannot be found it is recorded as `null` and the agent is resumed with
 its "continue" command instead.
 
-Claude Code writes its session record only once the session is running: a claude still
-asking whether to trust its folder is not found yet, and a conversation with no message
-sent leaves no transcript, so `claude --resume` answers "No conversation found" for it.
+Claude Code writes its session record only once the session is running. A claude still
+asking whether to trust its folder has none, so it is found only by the id on its command
+line: one a restore typed `claude --resume <id>` into stays in the snapshot, while one
+started as plain `claude` or `claude --continue` is not found until the question is
+answered. A record, once there, wins over every command line. A conversation with no
+message sent leaves no transcript, so `claude --resume` answers "No conversation found"
+for it.
 Claude Code also marks the processes it runs as its children (`CLAUDECODE`,
 `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_SESSION_ID` and others), and a claude that
 inherits those saves nothing. So that a server started from a Claude Code tool still
@@ -327,6 +331,10 @@ named sessions at login should use `new-session -A -s NAME` or
 Agent sessions already running in this server, or restored by it before, are skipped, so
 running `ai-restore` again adds nothing. Show what happened with `show-messages`
 (`ai-sessions: restored 3 of 3 panes from ...`).
+
+A resumed Claude Code in a folder it does not trust stops at its "Trust this folder?"
+dialog until you answer it, and in your home folder it asks every time (its trust lasts
+for one session). ext-ai-agents shows such a pane as `waiting`.
 
 Session and window names and directories from the file are only ever passed as arguments
 to the commands above, never through a shell; `-s`, `-n` and `-c` expand formats, so

@@ -321,6 +321,26 @@ fn an_agent_that_ends_drops_out_of_the_snapshot() {
     assert!(std::fs::read_to_string(ai.snapshot()).unwrap().contains("\"entries\": []"));
 }
 
+/// An agent that has written nothing (a claude asking about its folder's trust writes no
+/// record, a new codex no rollout) is known by the session its command line resumes.
+/// (Command lines are not read on Windows.)
+#[cfg(unix)]
+#[test]
+fn an_agent_without_a_record_is_known_by_its_command_line() {
+    let ai = Ai::new("ext-ai-argv");
+    let claude = fake_rc(&ai);
+    let codex = ai.dir.join("bin/codex").to_string_lossy().into_owned();
+    assert!(Command::new("cp").args(["-p", &claude, &codex]).status().unwrap().success());
+    let id = "5e5510a1-0000-4000-8000-000000000002";
+    ai.ok(&["new-session", "-d", "-s", "work", &claude, "--resume", id]);
+    ai.ok(&["new-window", "-d", "-t", "work:4", &codex, "resume", "c0de-1"]);
+    wait_long("the snapshot", || std::fs::read_to_string(ai.snapshot()).is_ok_and(|t| t.contains(id) && t.contains("c0de-1")));
+    assert_eq!(ai.ok(&["display-message", "-p", "-t", "work:1", "#{pane_ai_agent} #{pane_ai_session_id}"]), format!("claude {id}\n"));
+    assert_eq!(ai.ok(&["display-message", "-p", "-t", "work:4", "#{pane_ai_agent} #{pane_ai_session_id}"]), "codex c0de-1\n");
+    let list = ai.ok(&["ai-list"]);
+    assert!(list.contains(&format!("work:1.0 claude {id} ")) && list.contains("work:4.0 codex c0de-1 "), "{list}");
+}
+
 /// The ai-* commands do not take tmux's prefixes: `a` is still attach-session (the only
 /// tmux command starting with it), and `ai-li` is still ai-list (`ai-l` too without
 /// ext-ai-agents, whose ai-ls shares it).

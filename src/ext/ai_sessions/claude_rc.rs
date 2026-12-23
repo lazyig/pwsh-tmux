@@ -22,7 +22,7 @@ const MAX_POINTER: u64 = 1 << 20;
 
 /// `claude` options that take a value in the next word (before the subcommand, that
 /// word is not the subcommand).
-const VALUE_OPTIONS: &[&str] = &[
+pub(super) const VALUE_OPTIONS: &[&str] = &[
     "--add-dir", "--agent", "--agents", "--allowedTools", "--allowed-tools", "--append-system-prompt", "--disallowedTools", "--disallowed-tools", "--effort", "--fallback-model",
     "--input-format", "--mcp-config", "--model", "--name", "-n", "--output-format", "--permission-mode", "--remote-control", "--resume", "-r", "--sdk-url", "--session-id",
     "--setting-sources", "--settings", "--spawn", "--capacity", "--system-prompt",
@@ -63,22 +63,30 @@ fn is_claude(word: &str) -> bool {
 /// server: Claude Code whose first word that is not an option is `rc` or
 /// `remote-control` (not after `-p` or `--`, where it is a prompt).
 fn is_server(name: &str, args: &[String]) -> bool {
-    let claude = |i: usize| args.get(i).is_some_and(|a| is_claude(a));
-    let named = procs::named(name, "claude");
-    // (claude as a script: its interpreter comes first)
-    let rest = if claude(0) {
-        &args[1..]
-    } else if named && claude(1) {
-        &args[2..]
-    } else if named && !args.is_empty() {
-        &args[1..]
-    } else {
-        return false;
-    };
+    let Some(rest) = claude_args(name, args) else { return false };
     let (options, first) = split_options(rest, |o| VALUE_OPTIONS.contains(&o));
     matches!(first, Some("rc" | "remote-control"))
         && !options.iter().any(|o| matches!(*o, "-p" | "--print"))
         && !rest.iter().take_while(|a| Some(a.as_str()) != first).any(|a| a == "--")
+}
+
+/// The arguments given to Claude Code by the process named `name` with the command line
+/// `args`: those after the word that is `claude` (see [`is_claude`]; as a script its
+/// interpreter comes first), or all but the first of a process named `claude`. None when
+/// the process is not Claude Code.
+pub(super) fn claude_args<'a>(name: &str, args: &'a [String]) -> Option<&'a [String]> {
+    let claude = |i: usize| args.get(i).is_some_and(|a| is_claude(a));
+    let named = procs::named(name, "claude");
+    // (claude as a script: its interpreter comes first)
+    if claude(0) {
+        Some(&args[1..])
+    } else if named && claude(1) {
+        Some(&args[2..])
+    } else if named && !args.is_empty() {
+        Some(&args[1..])
+    } else {
+        None
+    }
 }
 
 /// The pointer of the server process `pid` (started at `start`): the latest written of

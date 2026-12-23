@@ -21,6 +21,11 @@
 //!   records of their own, which do not count. Its session id is in the
 //!   `<config dir>/projects/*/bridge-pointer.json` that names its pid.
 //!
+//! A Claude Code with no record (it writes one only once the session runs: not while it
+//! asks whether to trust its folder) is taken from its command line when that names the
+//! session it resumes (`--resume`, `-r`, `--session-id`); a codex with no rollout gets
+//! the id of its `codex resume <id>`.
+//!
 //! When an id is not found it is None, and the agent is resumed with its "continue"
 //! command.
 
@@ -118,6 +123,13 @@ const AGY_VALUE_OPTIONS: &[&str] = &[
     "add-dir", "agent", "conversation", "effort", "input-format", "json-schema", "log-file", "mode", "model", "output-format", "print-timeout", "project", "settings", "r", "resume",
 ];
 
+/// Claude Code subcommands (`claude --help`, 2.1): none is an interactive session that
+/// an id option resumes. (`rc` and `remote-control` are [`claude_rc`]'s.)
+const CLAUDE_SUBCOMMANDS: &[&str] = &[
+    "agents", "attach", "auth", "auto-mode", "config", "daemon", "doctor", "gateway", "install", "kill", "logs", "mcp", "migrate-installer", "plugin", "plugins", "project", "rc",
+    "remote-control", "respawn", "rm", "setup-token", "stop", "ultrareview", "update", "upgrade",
+];
+
 /// Seconds of slack between clocks (a file's time and a process's start).
 const SLACK: u64 = 2;
 
@@ -164,6 +176,16 @@ impl Detector {
             let (i, depth) = under[&pid];
             offer(&mut best, i, (depth, Agent::Claude, pid, session_id, cwd));
         }
+        // a pane with no record of Claude Code: one whose command line names the session
+        // (a record, at whatever depth, wins over every command line)
+        let recorded: HashSet<usize> = best.iter().filter(|(_, b)| matches!(b.1, Agent::Claude | Agent::ClaudeRc)).map(|(i, _)| *i).collect();
+        for (&pid, &(i, depth)) in &under {
+            let Some(p) = table.get(&pid).filter(|_| !recorded.contains(&i)) else { continue };
+            let Some(args) = procs::args(pid) else { continue };
+            if let Some(id) = claude_rc::claude_args(&p.name, &args).and_then(claude_resumed) {
+                offer(&mut best, i, (depth, Agent::Claude, pid, Some(id), None));
+            }
+        }
         for (&pid, &(i, depth)) in &under {
             let Some(p) = table.get(&pid) else { continue };
             let agent = if procs::named(&p.name, "codex") {
@@ -176,7 +198,9 @@ impl Detector {
             if best.get(&i).is_some_and(|b| (b.0, b.1) <= (depth, agent)) || !interactive(agent, procs::args(pid).as_deref()) {
                 continue;
             }
-            offer(&mut best, i, (depth, agent, pid, None, None));
+            // (for codex, the id its command line resumes, until a rollout says)
+            let resumed = if agent == Agent::Codex { procs::args(pid).and_then(|a| codex_resumed(&a)) } else { None };
+            offer(&mut best, i, (depth, agent, pid, resumed, None));
         }
         let mut found: Vec<Found> = Vec::new();
         let mut codex: Vec<(usize, String, Option<u64>)> = Vec::new();
@@ -195,7 +219,9 @@ impl Detector {
         }
         if !codex.is_empty() {
             for (k, id) in self.codex_sessions(&codex, secs(SystemTime::now())) {
-                found[k].session_id = id;
+                if id.is_some() {
+                    found[k].session_id = id;
+                }
             }
         }
         // a directory's last conversation is the newest agy's there; the others' are not
@@ -377,6 +403,48 @@ fn interactive(agent: Agent, args: Option<&[String]>) -> bool {
         }
         Agent::Claude | Agent::ClaudeRc => true,
     }
+}
+
+/// The session an interactive Claude Code with these arguments (after `claude`) resumes:
+/// the value of `--resume` or `-r`, else of `--session-id`. None for a print mode, a
+/// subcommand, and without such an option (or a value that is not a usable id).
+fn claude_resumed(args: &[String]) -> Option<String> {
+    let args = args.split(|a| a == "--").next().unwrap_or_default();
+    let (_, first) = split_options(args, |o| claude_rc::VALUE_OPTIONS.contains(&o));
+    if first.is_some_and(|w| CLAUDE_SUBCOMMANDS.contains(&w)) || args.iter().any(|a| a == "-p" || a == "--print") {
+        return None;
+    }
+    // (options may follow a prompt, or an option with several values)
+    let value = |names: &[&str]| {
+        args.iter().enumerate().find_map(|(i, a)| {
+            let (name, joined) = a.split_once('=').map_or((a.as_str(), None), |(n, v)| (n, Some(v)));
+            if !names.contains(&name) {
+                return None;
+            }
+            joined.or_else(|| args.get(i + 1).map(String::as_str)).filter(|id| valid_id(id)).map(str::to_string)
+        })
+    };
+    value(&["--resume", "-r"]).or_else(|| value(&["--session-id"]))
+}
+
+/// The session `codex resume <id>` names (`args` with the program's name). None for any
+/// other command, and with `--last` (a word after it is a prompt).
+fn codex_resumed(args: &[String]) -> Option<String> {
+    let takes_value = |o: &str| CODEX_VALUE_OPTIONS.contains(&o);
+    let mut rest = args.get(1..)?;
+    // the words that are not options: `resume`, then the session
+    let mut words = Vec::new();
+    while words.len() < 2 {
+        let (options, word) = split_options(rest, takes_value);
+        if options.contains(&"--last") {
+            return None;
+        }
+        let word = word?;
+        words.push(word);
+        let at = rest.iter().position(|a| std::ptr::eq(a.as_str(), word))?;
+        rest = &rest[at + 1..];
+    }
+    (words[0] == "resume" && valid_id(words[1])).then(|| words[1].to_string())
 }
 
 /// The options before the first word that is not one (`takes_value` says which options
@@ -575,6 +643,49 @@ mod tests {
         assert!(interactive(Agent::Agy, Some(&a(&["agy", "--", "-p"]))));
         assert!(!interactive(Agent::Agy, Some(&a(&["agy", "-print", "hi"]))));
         assert!(!interactive(Agent::Agy, Some(&a(&["agy", "mcp", "list"]))));
+    }
+
+    #[test]
+    fn resumed_sessions_by_command_line() {
+        let words = |line: &str| line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        for (args, id) in [
+            ("--resume abc-1", "abc-1"),
+            ("--resume=abc-1", "abc-1"),
+            ("-r abc-1", "abc-1"),
+            ("--session-id abc-1", "abc-1"),
+            ("--session-id=abc-1 --model m", "abc-1"),
+            ("--model opus --dangerously-skip-permissions --resume abc-1", "abc-1"),
+            ("--add-dir a b --resume abc-1", "abc-1"),
+            ("fix --resume abc-1", "abc-1"),
+            // forked: the session asked to resume, not the new one's
+            ("--resume abc-1 --fork-session --session-id def-2", "abc-1"),
+        ] {
+            assert_eq!(claude_resumed(&words(args)).as_deref(), Some(id), "{args}");
+        }
+        for args in [
+            "",
+            "--continue",
+            "--resume",
+            "--resume --verbose",
+            "--resume=",
+            "--resume a/b",
+            "-p --resume abc-1",
+            "--resume abc-1 --print",
+            "--model m rc --session-id abc-1",
+            "remote-control --session-id abc-1",
+            "mcp add x --resume abc-1",
+            "--verbose update --resume abc-1",
+            "config --resume abc-1",
+            "-- --resume abc-1",
+        ] {
+            assert_eq!(claude_resumed(&words(args)), None, "{args}");
+        }
+        for (args, id) in [("codex resume abc-1", "abc-1"), ("codex -m o3 resume -c x=1 abc-1 go on", "abc-1")] {
+            assert_eq!(codex_resumed(&words(args)).as_deref(), Some(id), "{args}");
+        }
+        for args in ["codex", "codex resume", "codex resume --last", "codex resume --last abc-1", "codex fork abc-1", "codex exec resume abc-1", "codex -m resume abc-1", "codex abc-1"] {
+            assert_eq!(codex_resumed(&words(args)), None, "{args}");
+        }
     }
 
     #[test]
