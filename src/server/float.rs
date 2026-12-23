@@ -475,7 +475,7 @@ impl Server {
                 z: floating.then(|| z.iter().filter(|x| node.is_float(**x)).position(|x| *x == p).unwrap_or(0)),
             }
         };
-        Some(node.to_json_layout(area, &info))
+        node.to_json_layout(area, &info)
     }
 
     /// tmux redraw_pane_status_width: how wide a pane status line is formatted. Its cells

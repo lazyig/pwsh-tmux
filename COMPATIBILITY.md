@@ -698,6 +698,10 @@ These do not match tmux 3.8 yet:
 - **`select-layout -E`** with a parent that also holds nested cells: tmux 3.8 shares the
   whole size among the panes, which overflows the window; here the panes share what the
   nested cells leave.
+- **A layout string with a one-cell node** that trimming empties (no `#{window_layout}`,
+  as in tmux): closing a further cell past the empty node, which crashes tmux 3.8a,
+  goes on here; and with the empty node last in its parent, `resize-pane` of the pane
+  before it moves the border before that pane, where tmux grows the pane itself.
 - **Session groups:** `new-session -t` with an unknown name fails with "can't find
   session"; tmux 3.8 creates a new group of that name.
 - **Reflow:** a cursor behind the padding of a tab wider than the pane is reported at

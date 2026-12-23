@@ -2981,7 +2981,8 @@ impl Server {
                     n.filter(|n| *n <= total as u32).map(|n| n as u16)
                 };
                 // control clients without new-layouts get (and give) the old format
-                let old_layout = self.window_layout(wid, false, ctx.client).unwrap_or_default();
+                // (none while there is no JSON layout: layout_dump returns NULL)
+                let old_layout = self.window_layout(wid, false, ctx.client);
                 let w = &self.windows[&wid];
                 // presets arrange the tiled panes; floating ones stay as they are
                 let all: Vec<(PaneId, Option<crate::layout::FGeom>)> = w.panes().into_iter().map(|p| (p, w.layout.geom(p))).collect();
@@ -2991,7 +2992,7 @@ impl Server {
                     Some(layout::PRESETS[w.layout_cycle.map_or(layout::PRESETS.len() - 1, |i| (i + layout::PRESETS.len() - 1) % layout::PRESETS.len())].to_string())
                 } else if o.has('E') {
                     let w = self.windows.get_mut(&wid).unwrap();
-                    w.old_layout = Some(old_layout);
+                    w.old_layout = old_layout;
                     w.layout.spread(wt.pane.unwrap_or(w.active), area);
                     self.apply_layout(wid);
                     self.mark_window_dirty(wid);
@@ -3021,12 +3022,12 @@ impl Server {
                     },
                     None => {
                         // layout_dump into w->old_layout happens whether or not anything changes
-                        self.windows.get_mut(&wid).unwrap().old_layout = Some(old_layout);
+                        self.windows.get_mut(&wid).unwrap().old_layout = old_layout;
                         return Ok(Flow::Next);
                     }
                 }
                 let w = self.windows.get_mut(&wid).unwrap();
-                w.old_layout = Some(old_layout);
+                w.old_layout = old_layout;
                 self.apply_layout(wid);
                 self.mark_window_dirty(wid);
                 // layout_set_select and layout_parse fire it too, with panes to lay out

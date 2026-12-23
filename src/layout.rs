@@ -47,6 +47,11 @@ pub enum Node {
     /// were created from, or where a tiled pane was floated), but they take no tiled space:
     /// a split with no tiled pane on one side gives the whole area to the other side.
     Float(PaneId, FGeom),
+    /// A node with no cells, `horizontal` its type. tmux leaves one behind when a layout
+    /// string has a node with a single cell and trimming closes that cell (layout_remove_tile
+    /// of the node, which stays in the tree). It takes no space, the version 1 string leaves
+    /// it out and there is no JSON layout while it is in the tree.
+    Empty(bool),
     /// `horizontal`: children side by side (tmux `split-window -h`), else stacked.
     Split {
         horizontal: bool,
@@ -96,6 +101,7 @@ impl Node {
     pub fn has_pane(&self, p: PaneId) -> bool {
         match self {
             Node::Leaf(q) | Node::Float(q, _) => *q == p,
+            Node::Empty(_) => false,
             Node::Split { a, b, .. } => a.has_pane(p) || b.has_pane(p),
         }
     }
@@ -103,6 +109,7 @@ impl Node {
     fn collect(&self, out: &mut Vec<PaneId>) {
         match self {
             Node::Leaf(p) | Node::Float(p, _) => out.push(*p),
+            Node::Empty(_) => {}
             Node::Split { a, b, .. } => {
                 a.collect(out);
                 b.collect(out);
@@ -137,6 +144,7 @@ impl Node {
     pub fn same(&self, other: &Node) -> bool {
         match (self, other) {
             (Node::Leaf(p), Node::Leaf(q)) => p == q,
+            (Node::Empty(h), Node::Empty(i)) => h == i,
             (Node::Float(p, g), Node::Float(q, h)) => p == q && g == h,
             (Node::Split { horizontal, ratio, a, b }, Node::Split { horizontal: h2, ratio: r2, a: a2, b: b2 }) => {
                 horizontal == h2 && ratio.to_bits() == r2.to_bits() && a.same(a2) && b.same(b2)
@@ -157,7 +165,7 @@ impl Node {
     /// (layout_resize_check's PANE_MINIMUM): a window is never smaller than this.
     pub fn min_size(&self) -> (u16, u16) {
         match self {
-            Node::Leaf(_) | Node::Float(..) => (1, 1),
+            Node::Leaf(_) | Node::Float(..) | Node::Empty(_) => (1, 1),
             Node::Split { a, b, .. } if !(a.has_tiled() && b.has_tiled()) => {
                 if a.has_tiled() { a.min_size() } else if b.has_tiled() { b.min_size() } else { (1, 1) }
             }
@@ -172,7 +180,7 @@ impl Node {
     pub fn has_tiled(&self) -> bool {
         match self {
             Node::Leaf(_) => true,
-            Node::Float(..) => false,
+            Node::Float(..) | Node::Empty(_) => false,
             Node::Split { a, b, .. } => a.has_tiled() || b.has_tiled(),
         }
     }
@@ -238,7 +246,7 @@ impl Node {
         }
         match self {
             Node::Leaf(p) => panes.push((*p, r)),
-            Node::Float(..) => {}
+            Node::Float(..) | Node::Empty(_) => {}
             Node::Split { horizontal: true, ratio, a, b } => {
                 let (wa, wb) = split_len_min(r.w, *ratio, a.min_size().0, b.min_size().0);
                 a.layout(Rect { w: wa, ..r }, panes, seps);
@@ -296,7 +304,7 @@ impl Node {
     fn cell(&self, sizes: &HashMap<PaneId, (i32, i32)>) -> Option<TCell> {
         match self {
             Node::Leaf(p) => sizes.get(p).map(|&(sx, sy)| TCell { pane: Some(*p), horizontal: false, kids: Vec::new(), sx, sy }),
-            Node::Float(..) => None,
+            Node::Float(..) | Node::Empty(_) => None,
             Node::Split { horizontal, a, b, .. } => match (a.has_tiled(), b.has_tiled()) {
                 (true, false) => a.cell(sizes),
                 (false, true) => b.cell(sizes),
@@ -322,7 +330,7 @@ impl Node {
     fn set_ratios(&mut self, sizes: &HashMap<PaneId, (i32, i32)>) -> Option<(i32, i32)> {
         match self {
             Node::Leaf(p) => sizes.get(p).copied(),
-            Node::Float(..) => None,
+            Node::Float(..) | Node::Empty(_) => None,
             Node::Split { horizontal, ratio, a, b } => {
                 let (ea, eb) = (a.set_ratios(sizes), b.set_ratios(sizes));
                 match (ea, eb) {
@@ -352,7 +360,7 @@ impl Node {
                 };
                 true
             }
-            Node::Leaf(_) | Node::Float(..) => false,
+            Node::Leaf(_) | Node::Float(..) | Node::Empty(_) => false,
             Node::Split { a, b, .. } => a.split(target, new, horizontal) || b.split(target, new, horizontal),
         }
     }
@@ -362,7 +370,7 @@ impl Node {
     pub fn remove(self, target: PaneId) -> Option<Node> {
         match self {
             Node::Leaf(p) | Node::Float(p, _) if p == target => None,
-            leaf @ (Node::Leaf(_) | Node::Float(..)) => Some(leaf),
+            leaf @ (Node::Leaf(_) | Node::Float(..) | Node::Empty(_)) => Some(leaf),
             Node::Split { horizontal, ratio, a, b } => match (a.remove(target), b.remove(target)) {
                 (Some(a), Some(b)) => Some(Node::Split { horizontal, ratio, a: Box::new(a), b: Box::new(b) }),
                 (Some(n), None) | (None, Some(n)) => Some(n),
@@ -898,60 +906,25 @@ impl Cell {
         }
     }
 
-    /// tmux `layout_destroy_cell` of the bottom-right cell (the last child, recursively):
-    /// its space goes to the previous cell and a node left with one child is replaced by it.
-    /// Returns the slot of the removed leaf.
-    fn remove_bottom_right(&mut self) -> Option<PaneId> {
-        let CellKind::Container(h, ch) = &mut self.kind else { return None };
-        let h = *h;
-        let last = ch.last_mut()?;
-        let mut slot = None;
-        if matches!(last.kind, CellKind::Container(..)) {
-            slot = last.remove_bottom_right();
-            if !matches!(&last.kind, CellKind::Container(_, c) if c.is_empty()) {
-                return slot;
-            }
+    /// tmux `layout_destroy_cell` of `layout_find_bottomright` (the last child,
+    /// recursively), floating or not. A node emptied by an earlier call is passed over:
+    /// tmux would follow it to a null cell and crash. False when there is nothing to close.
+    fn close_bottom_right(&mut self) -> bool {
+        let mut path = Vec::new();
+        let mut c = &*self;
+        while let CellKind::Container(_, ch) = &c.kind {
+            let Some(i) = ch.iter().rposition(|c| c.count(true) > 0) else { break };
+            path.push(i);
+            c = &ch[i];
         }
-        // a leaf, or a node that lost its only cell, whose space goes as
-        // layout_remove_tile gives it (only version 1 has such nodes: all tiled)
-        let gone = ch.pop()?;
-        match gone.kind {
-            CellKind::Leaf(s) => slot = s,
-            CellKind::Float(s) => slot = Some(s),
-            CellKind::Container(..) => {}
-        }
-        if !matches!(gone.kind, CellKind::Float(_)) {
-            if let Some(prev) = ch.iter_mut().rev().find(|c| c.has_tiled()) {
-                let add = if h { gone.w } else { gone.h } + 1;
-                prev.grow(h, add);
-            }
-        }
-        if ch.len() == 1 {
-            let only = ch.pop().unwrap();
-            let (x, y) = (self.x, self.y);
-            *self = only;
-            if self.has_tiled() && matches!(self.kind, CellKind::Leaf(_)) {
-                (self.x, self.y) = (x, y);
-            }
-        }
-        slot
+        self.destroy(&path)
     }
 
-    /// Grow a cell along one axis, the last tiled child of a node of that axis taking it.
-    fn grow(&mut self, horizontal: bool, add: u16) {
-        if horizontal { self.w += add } else { self.h += add }
-        match &mut self.kind {
-            CellKind::Container(h, ch) if *h == horizontal => {
-                if let Some(c) = ch.iter_mut().rev().find(|c| c.has_tiled()) {
-                    c.grow(horizontal, add);
-                }
-            }
-            CellKind::Container(_, ch) => {
-                for c in ch.iter_mut().filter(|c| c.has_tiled()) {
-                    c.grow(horizontal, add);
-                }
-            }
-            _ => {}
+    /// Whether a node has no cells, which layout_dump fails on (layout_append_v2).
+    fn has_empty_node(&self) -> bool {
+        match &self.kind {
+            CellKind::Container(_, ch) => ch.is_empty() || ch.iter().any(Cell::has_empty_node),
+            _ => false,
         }
     }
 
@@ -991,6 +964,7 @@ impl Cell {
         match self.kind {
             CellKind::Leaf(id) => Node::Leaf(id.unwrap_or(0)),
             CellKind::Float(id) => Node::Float(id, FGeom { x: self.x, y: self.y, w: self.w, h: self.h }),
+            CellKind::Container(h, ch) if ch.is_empty() => Node::Empty(h),
             CellKind::Container(h, ch) => chain(ch.into_iter().map(|c| (if h { c.w } else { c.h }, c)).map(|(s, c)| (c.into_tree(), s)).collect(), h),
         }
     }
@@ -1173,7 +1147,7 @@ pub fn apply_layout_string(s: &str, panes: &[PaneId], floating: &[(PaneId, FGeom
         if npanes == ncells {
             break;
         }
-        if cell.remove_bottom_right().is_none() {
+        if !cell.close_bottom_right() {
             return Err("invalid layout".into());
         }
     }
@@ -1476,7 +1450,8 @@ impl Node {
         });
         match found {
             Err(_) => Some(self),
-            Ok(()) if alive => Some(self),
+            // (nodes with no cells may be all that is left)
+            Ok(()) if alive && !self.panes().is_empty() => Some(self),
             Ok(()) => None,
         }
     }
@@ -1544,6 +1519,7 @@ impl Node {
     fn leaves_mut<'a>(&'a mut self, out: &mut Vec<&'a mut PaneId>) {
         match self {
             Node::Leaf(p) | Node::Float(p, _) => out.push(p),
+            Node::Empty(_) => {}
             Node::Split { a, b, .. } => {
                 a.leaves_mut(out);
                 b.leaves_mut(out);
@@ -1554,6 +1530,7 @@ impl Node {
     fn contains(&self, id: PaneId) -> bool {
         match self {
             Node::Leaf(p) | Node::Float(p, _) => *p == id,
+            Node::Empty(_) => false,
             Node::Split { a, b, .. } => a.contains(id) || b.contains(id),
         }
     }
@@ -1613,7 +1590,7 @@ impl Node {
             return Some(self);
         }
         match self {
-            Node::Leaf(_) | Node::Float(..) => None,
+            Node::Leaf(_) | Node::Float(..) | Node::Empty(_) => None,
             Node::Split { a, b, .. } => match a.find_leaf_node(id) {
                 Some(n) => Some(n),
                 None => b.find_leaf_node(id),
@@ -1715,12 +1692,13 @@ impl Node {
         let kind = match self {
             Node::Leaf(p) => CellKind::Leaf(Some(*p)),
             Node::Float(p, g) => return Cell { w: g.w, h: g.h, x: g.x, y: g.y, kind: CellKind::Float(*p) },
+            Node::Empty(h) => return Cell { w: 0, h: 0, x: 0, y: 0, kind: CellKind::Container(*h, Vec::new()) },
             Node::Split { horizontal, ratio, a, b } => {
                 let (ra, rb) = tiled_rects(*horizontal, *ratio, a, b, r);
                 let mut children = Vec::new();
                 for c in [a.to_cell(ra), b.to_cell(rb)] {
                     match c.kind {
-                        CellKind::Container(h, ch) if h == *horizontal => children.extend(ch),
+                        CellKind::Container(h, ch) if h == *horizontal && !ch.is_empty() => children.extend(ch),
                         kind => children.push(Cell { kind, ..c }),
                     }
                 }
@@ -1744,12 +1722,16 @@ impl Node {
     }
 
     /// tmux's JSON (version 2) layout string: every cell, including floating ones, with
-    /// what `info` tells about each pane.
-    pub fn to_json_layout(&self, area: Rect, info: &dyn Fn(PaneId) -> LeafInfo) -> String {
+    /// what `info` tells about each pane. None, as layout_dump, with a node with no cells.
+    pub fn to_json_layout(&self, area: Rect, info: &dyn Fn(PaneId) -> LeafInfo) -> Option<String> {
+        let cell = self.to_cell(area);
+        if cell.has_empty_node() {
+            return None;
+        }
         let mut out = String::from("{\"V\":2,\"L\":");
-        self.to_cell(area).dump_json(&mut out, info);
+        cell.dump_json(&mut out, info);
         out.push('}');
-        out
+        Some(out)
     }
 }
 
@@ -2248,6 +2230,46 @@ mod tests {
     }
 
     #[test]
+    fn trimming_keeps_an_emptied_node_as_layout_remove_tile_does() {
+        let apply = |body: &str, panes: &[PaneId]| apply_layout_string(&format!("{},{body}", tmux_csum(body)), panes, &[]).unwrap().node;
+        let info = |_| LeafInfo::default();
+        let a = area(21, 10);
+        let v1 = |n: &Node| n.to_layout_string(a)[5..].to_string();
+        // the only cell of a node: the node stays, with no JSON layout while it does
+        let mut n = apply("10x10,0,0{10x10,0,0,1,10x10,0,0[10x10,0,0,2]}", &[7]);
+        assert_eq!(v1(&n), "21x10,0,0,7");
+        assert_eq!(n.to_json_layout(a, &info), None);
+        assert_eq!(n.panes(), vec![7]);
+        // splits join the node tree beside it, and it stays
+        assert!(n.split_ex(7, 8, true, false, None, a));
+        assert_eq!(v1(&n), "21x10,0,0{10x10,0,0,7,10x10,11,0,8}");
+        assert_eq!(n.to_json_layout(a, &info), None);
+        // closing the other pane leaves a node with the emptied one, then nothing
+        let n = n.close(8, a).unwrap();
+        assert_eq!(v1(&n), "21x10,0,0,7");
+        assert_eq!(n.to_json_layout(a, &info), None);
+        assert!(n.close(7, a).is_none());
+        // a preset builds the tree again
+        let n = preset("even-horizontal", &[7, 8], a, None).unwrap();
+        assert!(n.to_json_layout(a, &info).is_some());
+        // tmux would crash closing a second cell past the emptied node; go on instead
+        let n = apply("10x10,0,0{10x10,0,0,1,10x10,0,0,2,10x10,0,0[10x10,0,0,3]}", &[7]);
+        assert_eq!((n.panes(), n.to_json_layout(a, &info)), (vec![7], None));
+        // a node that keeps two cells is replaced as before, and there is a JSON layout
+        let n = apply("21x10,0,0{10x10,0,0,1,10x10,11,0[10x4,11,0,2,10x5,11,5,3]}", &[7, 8]);
+        assert!(n.to_json_layout(a, &info).is_some());
+    }
+
+    #[test]
+    fn trimming_shares_the_space_among_the_neighbour_cells() {
+        // layout_resize_adjust: one cell at a time to each child of the neighbour in turn
+        let body = "14x10,0,0{9x10,0,0{4x10,0,0,1,4x10,5,0,2},4x10,10,0,3}";
+        let applied = apply_layout_string(&format!("{},{body}", tmux_csum(body)), &[7, 8], &[]).unwrap();
+        let widths: Vec<u16> = rects(&applied.node, area(14, 10)).iter().map(|r| r.1.w).collect();
+        assert_eq!(widths, vec![7, 6]);
+    }
+
+    #[test]
     fn version_1_layouts_nest_at_most_1000_deep() {
         let nested = |depth: usize| {
             let body = "1x1,0,0{".repeat(depth) + "1x1,0,0" + &"}".repeat(depth);
@@ -2289,7 +2311,7 @@ mod tests {
     }
 
     fn json(n: &Node, a: Rect) -> String {
-        n.to_json_layout(a, &|p| LeafInfo { active: p == 1, last: None, index: p as usize, z: n.is_float(p).then_some(0) })
+        n.to_json_layout(a, &|p| LeafInfo { active: p == 1, last: None, index: p as usize, z: n.is_float(p).then_some(0) }).unwrap()
     }
 
     #[test]

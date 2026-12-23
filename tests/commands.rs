@@ -368,6 +368,26 @@ fn compatible_layout_history_and_pane_indices() {
     ctx.fails(&["select-layout", "-t", "s", "even-"]);
 }
 
+// layout_destroy_cell of a node's only cell leaves the node without cells: the version 2
+// dump fails on it, so #{window_layout} is empty until the tree is built again
+#[test]
+fn a_layout_trimmed_to_an_empty_node_has_no_layout_string() {
+    let ctx = Ctx::new("compat-empty-node");
+    ctx.ok(&["new-session", "-d", "-s", "s", "-x", "121", "-y", "41"]);
+    ctx.ok(&["select-layout", "-t", "s", "febf,121x41,0,0{60x41,0,0,1,60x41,61,0[60x41,61,0,2]}"]);
+    assert_eq!(ctx.fmt("s", "#{window_layout}|#{window_visible_layout}"), "|");
+    assert_eq!(ctx.fmt("s", "#{pane_width}x#{pane_height}"), "121x41");
+    assert!(ctx.ok(&["list-windows", "-t", "s"]).contains("[layout ]"));
+    ctx.ok(&["split-window", "-d", "-h", "-t", "s"]);
+    assert_eq!(ctx.fmt("s", "#{window_layout}"), "");
+    // there was no string to keep for -o
+    ctx.ok(&["select-layout", "-E", "-t", "s"]);
+    ctx.ok(&["select-layout", "-o", "-t", "s"]);
+    assert_eq!(ctx.fmt("s", "#{window_layout}"), "");
+    ctx.ok(&["select-layout", "-t", "s", "even-horizontal"]);
+    assert!(ctx.fmt("s", "#{window_layout}").starts_with("{\"V\":2,"));
+}
+
 #[test]
 fn format_loops_and_utf8_length() {
     let ctx = Ctx::new("compat-format");
