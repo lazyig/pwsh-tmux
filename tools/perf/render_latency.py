@@ -145,8 +145,12 @@ class Client:
 
     def watch(self, rx, key=lambda m: m.group(0)):
         d = {}
+        rx = re.compile(rx)
         with self.cv:
-            self.watches.append((re.compile(rx), key, d))
+            # (what has just come may hold it already: the client draws once)
+            for mt in rx.finditer(ESC.sub(b'', self.tail)):
+                d.setdefault(key(mt), time.time_ns())
+            self.watches.append((rx, key, d))
         return d
 
     def unwatch_all(self):
@@ -171,7 +175,9 @@ class Client:
             now = time.time_ns()
             with self.cv:
                 self.total += len(d)
-                if self.watches:
+                if not self.watches:
+                    self.tail = (self.tail + d)[-4096:]
+                else:
                     seg = self.tail + d
                     text = ESC.sub(b'', seg)
                     for rx, key, seen in self.watches:
