@@ -271,12 +271,15 @@ so give them different `-L` names.
   "version": 1,
   "saved_at": 1796111160,
   "entries": [
-    {"session": "work", "window_index": 1, "window_name": "api", "automatic_rename": false, "pane_index": 0, "window_layout": "...", "window_panes": 2, "cwd": "/home/me/src/api", "agent": "claude", "session_id": "0f9e8d7c-6b5a-4321-8765-43210fedcba9"}
+    {"session": "work", "window_index": 1, "window_name": "api", "automatic_rename": false, "pane_index": 0, "window_layout": "...", "window_panes": 2, "cwd": "/home/me/src/api", "agent": "claude", "session_id": "0f9e8d7c-6b5a-4321-8765-43210fedcba9", "args": ["--permission-mode", "auto"]}
   ]
 }
 ```
 
-The file holds session ids and working directories, so it is private: on Unix the
+`args` is there only for an agent started with options that are kept (below); a file
+without it, as older versions wrote, is read as before, and older versions ignore it.
+
+The file holds session ids, working directories and those options, so it is private: on Unix the
 directory is made 0700 and the file 0600. It is written atomically (a temporary file in
 the same directory, then a rename), and only when its content changes:
 
@@ -324,7 +327,7 @@ named sessions at login should use `new-session -A -s NAME` or
 3. each agent gets a pane (the first one the window's, the others split from it) that
    starts the default shell in the agent's directory; the saved layout is applied when
    every pane of the window was an agent, `tiled` otherwise;
-4. the agent's resume command is typed into the shell, followed by Enter, so the pane
+4. the agent's resume command, with the options it was started with, is typed into the shell, followed by Enter, so the pane
    stays when the agent exits and the command is in the shell's history;
 5. in a `claude-rc` pane, a yes/no question the command asks, and its question whether
    to trust its folder, are answered (below).
@@ -347,6 +350,48 @@ refused. On Unix the snapshot is restored only from a file and directory owned b
 user that no one else can write, it is read up to 1 MiB, and the temporary file is
 created new without following links.
 
+### The options an agent was started with
+
+An agent comes back with the options it was started with, so `claude remote-control
+--permission-mode auto` is restored as `claude remote-control --session-id <id>
+--permission-mode auto`. They are read from its command line at each look (so what was
+changed while it ran, such as the permission mode with Shift+Tab, is not seen), kept in
+the snapshot, shown at the end of the agent's line in `ai-list` and in `#{pane_ai_args}`,
+and put where the resume or continue command has `#{ai_session_args}`. Only these are
+kept, with their values (`--opt value`, `--opt=value`, and for Codex `-mvalue`):
+
+| Agent | Kept |
+|---|---|
+| `claude-rc` | `--permission-mode`, `--settings`, `--name`, `--remote-control-session-name-prefix`, `--spawn`, `--capacity`, `--[no-]create-session-in-dir`, `--[no-]chrome`, `--verbose`, `-v` |
+| `claude` | `--permission-mode`, `--model`, `--effort`, `--fallback-model`, `--agent`, `--add-dir`, `--allowedTools`/`--allowed-tools`, `--disallowedTools`/`--disallowed-tools`, `--tools`, `--settings`, `--setting-sources`, `--mcp-config`, `--strict-mcp-config`, `--plugin-dir`, `--remote-control`, `--remote-control-session-name-prefix`, `--autocompact`, `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`, `--restricted`, `--safe-mode`, `--bare`, `--disable-slash-commands`, `--[no-]chrome`, `--ide`, `--brief`, `--ax-screen-reader`, `--verbose` |
+| `codex` | `-m`/`--model`, `-s`/`--sandbox`, `-a`/`--ask-for-approval`, `-c`/`--config`, `-p`/`--profile`, `--enable`, `--disable`, `--add-dir`, `--search`, `--oss`, `--local-provider`, `--full-auto`, `--approve-for-me`, `--yolo`, `--dangerously-bypass-approvals-and-sandbox`, `--dangerously-bypass-hook-trust`, `--strict-config`, `--no-alt-screen`, `--no-daemon` |
+| `agy` | `--model`, `--effort`, `--mode`, `--agent`, `--add-dir`, `--project`, `--settings`, `--sandbox`, `--dangerously-skip-permissions`, `--disable-slash-commands`, `--remote-agent`, `--remote-control` |
+
+Everything else is left out: what picks or starts a session (`--resume`, `--continue`,
+`--session-id`, `--fork-session`, `resume <id>`, `--last`, `--conversation`,
+`--new-project`, `--worktree`), print mode, `-C` (the directory is restored by itself),
+options not listed, prompts and other words.
+
+The words are typed into a shell, so a word is kept only if it is 1 to 256 bytes of
+`A-Z a-z 0-9 . _ : / = , @ + % -` with at most one `%`, and a value may not start with
+`-`, `=` or `@`; at most 32 words are kept. An option whose value fails this is left out
+with it (of several values, as `--add-dir a b`, the others stay). So a path or name with
+a space, a tool such as `Bash(git *)`, inline JSON and `-c model="o3"` are not kept. When
+what is left out restricts the agent (`--disallowedTools`, `--tools`, `--settings`,
+`--setting-sources`, `--permission-mode`; codex `-s`, `-a`, `-p` and a `-c` about the
+sandbox, approvals or permissions; agy `--settings`, `--mode`, `--sandbox`), the options
+that let it do more without asking (`--dangerously-*`, `--allowedTools`, a permission
+mode such as `auto`, `--full-auto`, `-a never`, `-s danger-full-access` and the like) are
+left out too, so that it does not come back freer than it was. What the snapshot holds is
+checked in the same way when it is read.
+
+`claude remote-control` refuses `--spawn`, `--capacity` and `--[no-]create-session-in-dir`
+with `--session-id` or `--continue`, so a command with either gets the other options only.
+
+On Windows command lines are not read, so no options are kept; put fixed ones in the
+commands, for example `set -g @ai-resume-claude "claude --resume #{ai_session_id}
+--permission-mode auto"`. A command of your own without `#{ai_session_args}` gets none.
+
 ### Options
 
 | Option | Default |
@@ -356,18 +401,19 @@ created new without following links.
 | `@ai-claude-rc-answer` | on; `off` (or `no`, `false`, `0`, `none`) answers no question |
 | `@ai-claude-rc-answer-keys` | `y Enter` (`send-keys` key names separated by spaces) |
 | `@ai-claude-rc-trust` | on; `off` (or `no`, `false`, `0`, `none`) leaves Claude Code's trust question in a restored `claude-rc` pane to you |
-| `@ai-resume-claude-rc` | `claude remote-control --session-id #{ai_session_id}` |
-| `@ai-continue-claude-rc` | `claude remote-control --continue` (when the id is not known) |
-| `@ai-resume-claude` | `claude --resume #{ai_session_id}` |
-| `@ai-resume-codex` | `codex resume #{ai_session_id}` |
-| `@ai-resume-agy` | `agy --conversation #{ai_session_id}` |
-| `@ai-continue-claude` | `claude --continue` (when the id is not known) |
-| `@ai-continue-codex` | `codex resume --last` |
-| `@ai-continue-agy` | `agy --continue` |
+| `@ai-resume-claude-rc` | `claude remote-control --session-id #{ai_session_id} #{ai_session_args}` |
+| `@ai-continue-claude-rc` | `claude remote-control --continue #{ai_session_args}` (when the id is not known) |
+| `@ai-resume-claude` | `claude --resume #{ai_session_id} #{ai_session_args}` |
+| `@ai-resume-codex` | `codex resume #{ai_session_id} #{ai_session_args}` |
+| `@ai-resume-agy` | `agy --conversation #{ai_session_id} #{ai_session_args}` |
+| `@ai-continue-claude` | `claude --continue #{ai_session_args}` (when the id is not known) |
+| `@ai-continue-codex` | `codex resume --last #{ai_session_args}` |
+| `@ai-continue-agy` | `agy --continue #{ai_session_args}` |
 
-`#{ai_session_id}` in a resume command is replaced by the id (it is not a format: the
-rest of the text is typed as it is). Set them in your configuration, for example
-`set -g @ai-resume-claude "claude --resume #{ai_session_id} --model opus"`.
+In these commands `#{ai_session_id}` is replaced by the id and `#{ai_session_args}` by the
+kept options (they are not formats: the rest of the text is typed as it is). Set them in
+your configuration, for example
+`set -g @ai-resume-claude "claude --resume #{ai_session_id} #{ai_session_args} --verbose"`.
 
 ### Claude Code Remote Control
 
@@ -416,12 +462,12 @@ It is recognised in two forms, each only as the last thing on the screen:
 
 | Command | |
 |---|---|
-| `ai-list` | the snapshot's path, then each pane running an agent: `session:window.pane agent id directory` |
+| `ai-list` | the snapshot's path, then each pane running an agent: `session:window.pane agent id directory`, then the options kept of its command line |
 | `ai-save` | looks at the panes now (or, if the helper thread is looking at that moment, takes what it found last) and writes the snapshot (even an empty one) |
 | `ai-restore [-n]` | restores the snapshot (or its `.restored` backup) by hand; `-n` prints what would be restored |
 
 `#{pane_ai_agent}` is `claude`, `claude-rc`, `codex`, `agy` or empty, and `#{pane_ai_session_id}` the
-session id, for example `list-panes -a -F "#{session_name}:#{window_index} #{pane_ai_agent}"`.
+session id; `#{pane_ai_args}` is the options kept of its command line. For example `list-panes -a -F "#{session_name}:#{window_index} #{pane_ai_agent}"`.
 
 ## ext-ai-agents
 
