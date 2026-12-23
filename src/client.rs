@@ -58,6 +58,8 @@ struct ControlStdout {
     /// A terminal, opened again by its name: a description of its own, non-blocking,
     /// where the one it came with is stdin's too and stays as it is.
     terminal: Option<std::fs::File>,
+    /// The terminal -CC set up without ONLCR (term::control_tty).
+    crlf: Option<Crlf>,
 }
 
 #[cfg(unix)]
@@ -68,7 +70,8 @@ impl ControlStdout {
             let mut st: libc::stat = std::mem::zeroed();
             if libc::fstat(libc::STDOUT_FILENO, &mut st) == 0 { st.st_mode & libc::S_IFMT } else { 0 }
         };
-        ControlStdout { kind, terminal: reopen_terminal(libc::STDOUT_FILENO) }
+        let crlf = term::control_tty::crlf(libc::STDOUT_FILENO).then(Crlf::default);
+        ControlStdout { kind, terminal: reopen_terminal(libc::STDOUT_FILENO), crlf }
     }
 
     fn fd(&self) -> std::os::fd::RawFd {
@@ -137,11 +140,100 @@ impl ControlStdout {
         if data.is_empty() {
             return 0;
         }
-        match self.write_now(data) {
+        let written = match self.crlf.take() {
+            Some(mut crlf) => {
+                let n = crlf.write(data, |d| self.write_now(d));
+                self.crlf = Some(crlf);
+                n
+            }
+            None => self.write_now(data),
+        };
+        match written {
             Ok(n) => n,
             Err(e) if matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) => 0,
             Err(_) => data.len(),
         }
+    }
+}
+
+/// The "\r\n" a terminal without ONLCR needs, written a part at a time.
+#[cfg(any(unix, test))]
+#[derive(Default)]
+struct Crlf {
+    /// The '\r' of the '\n' the next data starts with is written: only the '\n' is owed.
+    owed: bool,
+    translated: Vec<u8>,
+}
+
+#[cfg(any(unix, test))]
+impl Crlf {
+    /// One write of `data` with "\r\n" for each '\n', through `write`. Returns how many
+    /// bytes of `data` were taken: a '\n' is once its '\n' is written. What is not taken
+    /// is to be given again, from there, in the next call.
+    fn write(&mut self, data: &[u8], write: impl FnOnce(&[u8]) -> std::io::Result<usize>) -> std::io::Result<usize> {
+        self.translated.clear();
+        add_crs(data, self.owed, &mut self.translated);
+        let mut left = write(&self.translated)?;
+        let mut taken = 0;
+        for &b in data {
+            let len = if b == b'\n' && !(taken == 0 && self.owed) { 2 } else { 1 };
+            if left < len {
+                break;
+            }
+            left -= len;
+            taken += 1;
+        }
+        // (one byte over: the '\r' of the next, a '\n')
+        self.owed = left == 1 || (taken == 0 && self.owed);
+        Ok(taken)
+    }
+}
+
+/// Appends `data` to `out` with a '\r' before each '\n', but not before the first byte
+/// when `owed` says it has one.
+fn add_crs(data: &[u8], owed: bool, out: &mut Vec<u8>) {
+    for (i, &b) in data.iter().enumerate() {
+        if b == b'\n' && !(i == 0 && owed) {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+}
+
+/// stdout or stderr as the main thread writes them: with the '\r' a -CC terminal needs
+/// from the client. (The control output thread has written all of its own by then.)
+struct TermOut<W> {
+    out: W,
+    crlf: bool,
+}
+
+impl<W: Write> TermOut<W> {
+    /// `fd`: 1 for stdout, 2 for stderr.
+    fn new(out: W, fd: i32) -> TermOut<W> {
+        #[cfg(unix)]
+        let crlf = term::control_tty::crlf(fd);
+        #[cfg(not(unix))]
+        let crlf = {
+            let _ = fd;
+            false
+        };
+        TermOut { out, crlf }
+    }
+}
+
+impl<W: Write> Write for TermOut<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if !self.crlf {
+            return self.out.write(data);
+        }
+        let mut translated = Vec::with_capacity(data.len() + 16);
+        add_crs(data, false, &mut translated);
+        self.out.write_all(&translated)?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
     }
 }
 
@@ -813,6 +905,62 @@ mod tests {
     }
 
     #[test]
+    fn crlf_keeps_count_wherever_a_write_is_cut() {
+        let data: &[u8] = b"\n\nab\ncd\r\n\n\n\nefg\n";
+        let mut expect = Vec::new();
+        add_crs(data, false, &mut expect);
+        // `offered`: how much of what is left each call is given (the buffer is refilled
+        // between writes); `room`: what each write takes, then everything
+        let run = |offered: usize, room: &[usize]| {
+            let mut crlf = Crlf::default();
+            let (mut got, mut done, mut calls) = (Vec::new(), 0, 0);
+            while done < data.len() {
+                let limit = room.get(calls).copied().unwrap_or(usize::MAX);
+                calls += 1;
+                let end = data.len().min(done + offered);
+                let taken = crlf
+                    .write(&data[done..end], |d| {
+                        let n = d.len().min(limit);
+                        got.extend_from_slice(&d[..n]);
+                        Ok(n)
+                    })
+                    .unwrap();
+                done += taken;
+                // only a '\n' can be half written, and it is the next to be given
+                assert!(!crlf.owed || (data[done] == b'\n' && got.ends_with(b"\r")), "{offered} {room:?}");
+                // a write that would block leaves what is owed as it is
+                let owed = crlf.owed;
+                if done < data.len() {
+                    assert!(crlf.write(&data[done..], |_| Err(std::io::ErrorKind::WouldBlock.into())).is_err());
+                    assert_eq!(crlf.owed, owed);
+                }
+            }
+            assert_eq!(done, data.len());
+            assert_eq!(got, expect, "{offered} {room:?}");
+        };
+        for offered in 1..=data.len() {
+            for first in 0..=expect.len() {
+                run(offered, &[first]);
+                for second in 0..4 {
+                    run(offered, &[first, second, 0, 1, 1]);
+                }
+            }
+            for each in 1..5 {
+                run(offered, &[each; 64]);
+            }
+        }
+    }
+
+    #[test]
+    fn term_out_adds_the_carriage_returns_only_when_asked() {
+        for (crlf, expect) in [(true, &b"a\r\nb\r\n"[..]), (false, b"a\nb\n")] {
+            let mut out = TermOut { out: Vec::new(), crlf };
+            out.write_all(b"a\nb\n").unwrap();
+            assert_eq!(out.out, expect);
+        }
+    }
+
+    #[test]
     fn win_quote_survives_command_line_parsing() {
         assert_eq!(win_quote(r"C:\Users\a b"), r#""C:\Users\a b""#);
         assert_eq!(win_quote(r"C:\"), r#""C:\\""#);
@@ -1013,6 +1161,14 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
             write_frame(&mut &*stream, kind, payload).is_ok()
         }
     };
+    // client_main: -CC sets the terminal up once the server is there
+    #[cfg(unix)]
+    if g.control == 2 {
+        if let Err(e) = term::control_tty::enter() {
+            eprintln!("tcgetattr failed: {}", crate::server::strerror(&e));
+            return 1;
+        }
+    }
     // A failed write is not yet a lost server: a server that refused the connection
     // (access, too many clients) writes its reply and closes it, maybe before these
     // writes. The loop below reads that reply, or prints "server exited unexpectedly" if
@@ -1033,7 +1189,7 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
     // Set while a lock command or a suspended shell owns the terminal.
     let paused = Arc::new(term::Pause::new());
     let mut size_watch: Option<term::SizeWatch> = None;
-    let mut out = std::io::stdout();
+    let mut out = TermOut::new(std::io::stdout(), 1);
     // a copy of the terminal output for the tests: on Windows ConPTY re-renders what the
     // client writes and keeps some sequences (OSC 52 queries) from the terminal
     let mut output_copy = std::env::var_os(OUTPUT_COPY).and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
@@ -1102,13 +1258,13 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 }
                 // bytes of arguments that were not UTF-8 are printed as they were
                 if code == 0 {
-                    let _ = std::io::stdout().write_all(&crate::rawarg::to_bytes(&text));
+                    let _ = out.write_all(&crate::rawarg::to_bytes(&text));
                 } else if !text.is_empty() {
                     // a bare exit status (new-pane -W) prints nothing
                     let nl = if text.ends_with('\n') { "" } else { "\n" };
-                    let _ = std::io::stderr().write_all(&crate::rawarg::to_bytes(&format!("{text}{nl}")));
+                    let _ = TermOut::new(std::io::stderr(), 2).write_all(&crate::rawarg::to_bytes(&format!("{text}{nl}")));
                 }
-                let _ = std::io::stdout().flush();
+                let _ = out.flush();
                 if server_exiting {
                     wait_closed(&stream);
                 }
@@ -1244,6 +1400,8 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
                 #[cfg(unix)]
                 {
                     use std::os::unix::process::CommandExt;
+                    // client_main: before the exec of a -CC client
+                    term::control_tty::restore(libc::TCSAFLUSH);
                     let e = c.exec();
                     eprintln!("{}: {e}", run.argv[0]);
                     std::process::exit(1);

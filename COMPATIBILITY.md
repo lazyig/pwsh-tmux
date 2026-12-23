@@ -184,6 +184,11 @@ From the [3.8 CHANGES](https://github.com/tmux/tmux/blob/3.8/CHANGES) (3.6b to 3
     them without end still reaches the limit and is disconnected, where tmux's buffer
     grows without one. On Windows a write that has waited for a second looks again
     every 50 ms instead of every 5 ms.
+  - A `-CC` client sets its terminal up and puts it back as tmux does, except that it
+    leaves ONLCR off and writes the `\r` of each line end itself: a write that does not
+    wait can stop inside a line end, which the BSD and macOS tty then wrote as `\r\r\n`.
+    It puts back stdin's terminal, so also with stdout redirected, where tmux leaves it
+    as it set it.
   - A control client whose stdout does not take its output is treated as in tmux 3.8,
     where the server writes to that stdout itself and keeps what it cannot write yet.
     Here the client reads its connection on, keeps the output in a queue of its own that

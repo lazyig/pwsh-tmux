@@ -319,10 +319,125 @@ extern "C" fn on_end(sig: libc::c_int) {
     });
 }
 
+/// The terminal of a -CC client (client_main's "Set up control mode", client.c:346-365):
+/// set up once, and put back however the client leaves.
+///
+/// One deliberate difference from tmux: ONLCR is left off, and the client writes "\r\n"
+/// for each '\n' itself (`crlf`). tmux's server writes to the terminal with blocking
+/// kernel translation; here a non-blocking write can stop inside a line end, and the BSD
+/// and macOS tty then reports the '\n' as not written with its '\r' already queued, so
+/// that writing it again gave "\r\r\n".
+#[cfg(unix)]
+pub mod control_tty {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+
+    /// The termios of stdin's terminal as it was (tmux's saved_tio).
+    static SAVED: OnceLock<libc::termios> = OnceLock::new();
+    /// Whether stdout and stderr are the terminal set up, so what is written to them
+    /// needs its '\r' from the client.
+    static CRLF: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+    /// Whether what is written to `fd` needs "\r\n" for '\n' from the client.
+    pub fn crlf(fd: libc::c_int) -> bool {
+        CRLF.get((fd - 1) as usize).is_some_and(|b| b.load(Ordering::SeqCst))
+    }
+
+    /// tcsetattr as tmux's client calls it, which ignores SIGTTOU (proc_set_signals).
+    fn set_attr(when: libc::c_int, tio: &libc::termios) -> bool {
+        // SAFETY: async-signal-safe calls on a filled struct
+        unsafe {
+            let old = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+            let ok = libc::tcsetattr(libc::STDIN_FILENO, when, tio) == 0;
+            libc::signal(libc::SIGTTOU, old);
+            ok
+        }
+    }
+
+    /// Whether `fd` is the terminal stdin is (by its device, or, opened as /dev/tty, as
+    /// the controlling terminal).
+    fn is_stdin(fd: libc::c_int) -> bool {
+        // SAFETY: fstat fills the structs
+        unsafe {
+            let (mut a, mut b): (libc::stat, libc::stat) = (std::mem::zeroed(), std::mem::zeroed());
+            if libc::isatty(fd) != 1 || libc::fstat(libc::STDIN_FILENO, &mut a) != 0 || libc::fstat(fd, &mut b) != 0 {
+                return false;
+            }
+            let session = libc::tcgetsid(libc::STDIN_FILENO);
+            a.st_rdev == b.st_rdev || (session != -1 && session == libc::tcgetsid(fd))
+        }
+    }
+
+    extern "C" fn nothing(_: libc::c_int) {}
+
+    extern "C" fn at_exit() {
+        restore(libc::TCSAFLUSH);
+    }
+
+    /// Sets the terminal up; fails where stdin is none. It is put back at exit (whatever
+    /// calls exit), by `restore` before an exec and by the alarm that ends a stuck client.
+    pub fn enter() -> std::io::Result<()> {
+        // SAFETY: tcgetattr fills the struct; the rest work on it and on a copy
+        let (saved, tio) = unsafe {
+            let mut saved: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut saved) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut tio = saved;
+            libc::cfmakeraw(&mut tio);
+            tio.c_iflag = libc::ICRNL | libc::IXANY;
+            tio.c_oflag = libc::OPOST; // tmux: OPOST|ONLCR (see above)
+            #[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+            {
+                tio.c_lflag = libc::NOKERNINFO;
+            }
+            tio.c_cflag = libc::CREAD | libc::CS8 | libc::HUPCL;
+            tio.c_cc[libc::VMIN] = 1;
+            tio.c_cc[libc::VTIME] = 0;
+            libc::cfsetispeed(&mut tio, libc::cfgetispeed(&saved));
+            libc::cfsetospeed(&mut tio, libc::cfgetospeed(&saved));
+            (saved, tio)
+        };
+        let _ = SAVED.set(saved);
+        // SAFETY: handlers that do nothing, and a function for exit
+        unsafe {
+            // tmux's client ignores these for a control client (client_signal,
+            // proc_set_signals), so they do not end it with the terminal left as it is
+            // set here. A handler, unlike SIG_IGN, is reset by exec.
+            for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGUSR1, libc::SIGUSR2] {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(sig, std::ptr::null(), &mut sa) == 0 && sa.sa_sigaction == libc::SIG_DFL {
+                    sa.sa_sigaction = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                    sa.sa_flags = libc::SA_RESTART;
+                    libc::sigaction(sig, &sa, std::ptr::null_mut());
+                }
+            }
+            libc::atexit(at_exit);
+        }
+        if set_attr(libc::TCSANOW, &tio) {
+            for (i, flag) in CRLF.iter().enumerate() {
+                flag.store(is_stdin(i as libc::c_int + 1), Ordering::SeqCst);
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts the terminal back, if it was set up. tmux sets stdout's, which is the same
+    /// terminal unless stdout is redirected (tmux then leaves stdin's as it set it).
+    /// Async-signal-safe.
+    pub fn restore(when: libc::c_int) {
+        if let Some(saved) = SAVED.get() {
+            set_attr(when, saved);
+        }
+    }
+}
+
 /// SIGALRM after a signal ended the client and it has not left: it exits with the status
 /// it would have left with, printing nothing (its output may be what is stuck).
 #[cfg(unix)]
 extern "C" fn on_alarm(_: libc::c_int) {
+    // (not TCSAFLUSH, which could wait for the output that is stuck)
+    control_tty::restore(libc::TCSANOW);
     unsafe { libc::_exit(ending_status()) };
 }
 
