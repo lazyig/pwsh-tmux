@@ -147,7 +147,7 @@ fn a_snapshot_is_restored_before_the_first_command() {
     ai.wait_text("work:7.0", "CONTINUED-codex");
     assert_eq!(ai.ok(&["display-message", "-p", "-t", "work:3.0", "#{pane_current_path}"]).trim_end(), proj.to_string_lossy());
     let messages = ai.ok(&["show-messages"]);
-    assert!(messages.contains("ai-sessions: restored 3 of 5 panes") && messages.contains("(2 refused)"), "{messages}");
+    assert!(messages.contains("ai-sessions: typed resume commands into 3 of 5 panes") && messages.contains("(2 refused)"), "{messages}");
     // restored once: the snapshot is now the backup, and the new one has what was
     // restored (not what was refused)
     assert!(ai.restored().exists());

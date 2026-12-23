@@ -330,7 +330,8 @@ named sessions at login should use `new-session -A -s NAME` or
 
 Agent sessions already running in this server, or restored by it before, are skipped, so
 running `ai-restore` again adds nothing. Show what happened with `show-messages`
-(`ai-sessions: restored 3 of 3 panes from ...`).
+(`ai-sessions: typed resume commands into 3 of 3 panes from ...`: the commands were
+typed, and whether each agent then resumed is not known).
 
 A resumed Claude Code in a folder it does not trust stops at its "Trust this folder?"
 dialog until you answer it, and in your home folder it asks every time (its trust lasts

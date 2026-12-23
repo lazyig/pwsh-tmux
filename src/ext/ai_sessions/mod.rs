@@ -391,7 +391,7 @@ fn auto_restore(srv: &mut Server) {
     match snapshot::from_json(&text) {
         Ok((entries, refused)) => {
             let (done, errors) = restore(srv, &entries, false);
-            let mut msg = format!("ai-sessions: restored {} of {} panes from {}", done.len(), entries.len() + refused, backup.display());
+            let mut msg = format!("ai-sessions: typed resume commands into {} of {} panes from {}", done.len(), entries.len() + refused, backup.display());
             if refused > 0 {
                 msg.push_str(&format!(" ({refused} refused)"));
             }
