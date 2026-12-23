@@ -15,15 +15,17 @@ Each is run without a client and with one attached (a pty that is read and disca
 Every server has a private -L socket in a temporary TMUX_TMPDIR and -f /dev/null, and is
 ended with kill-server on that socket. Implementations take turns, the order reversed
 every other repetition: only numbers of one run compare. Env: REPS (7), PANES, SEQ_N,
-SMALL_N, JSON (a file for the raw samples).
+SMALL_N, JSON (a file for the raw samples). macOS also counts the server's system calls.
 """
-import ctypes, fcntl, json, os, pty, shlex, signal, struct, subprocess, sys, tempfile, termios, threading, time
+import atexit, ctypes, fcntl, json, os, pty, shlex, shutil, signal, struct, subprocess, sys, tempfile, termios, threading, time
 
 REPS = int(os.environ.get('REPS', '7'))
 PANES = int(os.environ.get('PANES', '20'))
 SEQ_N = int(os.environ.get('SEQ_N', '200000'))
 SMALL_N = int(os.environ.get('SMALL_N', '2000'))
-WORK = tempfile.mkdtemp(prefix='many-panes-')
+# (short: a socket path has about 100 bytes, which macOS's TMPDIR half takes)
+WORK = tempfile.mkdtemp(prefix='mp-', dir='/tmp')
+atexit.register(shutil.rmtree, WORK, ignore_errors=True)
 ENV = dict(os.environ, TERM='xterm-256color', SHELL='/bin/sh', LANG='en_US.UTF-8', HOME=WORK, TMUX_TMPDIR=WORK)
 for k in ('TMUX', 'TMUX_PANE', 'PWSH_TMUX', 'PWSH_TMUX_PANE'):
     ENV.pop(k, None)
@@ -52,7 +54,7 @@ def usage(pid):
         if libc.proc_pidinfo(pid, 4, ctypes.c_uint64(0), ctypes.byref(ti), ctypes.sizeof(ti)) != ctypes.sizeof(ti):
             raise OSError('proc_pidinfo')
         s = tb.numer / tb.denom / 1e9
-        return {'user': ti.user * s, 'sys': ti.system * s, 'csw': ti.csw, 'rss': ti.rss / 2**20, 'threads': ti.threads}
+        return {'user': ti.user * s, 'sys': ti.system * s, 'csw': ti.csw, 'syscalls': ti.smach + ti.sunix, 'rss': ti.rss / 2**20, 'threads': ti.threads}
     with open(f'/proc/{pid}/stat') as f:
         st = f.read()
     r = st[st.rfind(')') + 2:].split()
@@ -160,7 +162,7 @@ def run(binary, tag, test, attached):
                 time.sleep(0.01)
             out['elapsed_s'] = time.monotonic() - t0
         u1 = usage(s.pid)
-        out.update({k: u1[k] - u0[k] for k in ('user', 'sys', 'csw')})
+        out.update({k: u1[k] - u0[k] for k in ('user', 'sys', 'csw', 'syscalls') if k in u1})
         out['cpu'] = out['user'] + out['sys']
         out['rss_mib'], out['threads'] = u1['rss'], u1['threads']
         return out

@@ -111,10 +111,10 @@ Lower is better. The last column is the after musl build divided by tmux.
 - **Key latency.** p50 is still about 1.2 ms higher when quiet and about 3.5 ms
   higher during a flood. Pane output is parsed on the main loop, and the client
   relays output through a socket instead of tmux's direct tty writes.
-- **Threads and per-pane memory.** Each pane has three threads (242 for 80
-  panes against tmux's 1) and uses about four times tmux's memory. Merging
-  the threads would change how a pane's exit is ordered, so it was left for
-  later.
+- **Threads and per-pane memory.** Each pane had three threads (242 for 80
+  panes against tmux's 1; on Unix now one, which waits for the pane's process:
+  see "One reader thread for all panes") and uses about four times tmux's
+  memory.
 - **Command cost.** Each command connection starts a thread. Server CPU per
   `display` is 1.7x tmux's, and per new/kill-window it is 2x.
 - **Idle work with many panes.** Periodic name and state checks scale with the
@@ -172,6 +172,61 @@ Requiring the frame before to have taken 20 ms too, in 18 floods only one was
 blocked. Same run, 9 floods each, fast terminal: age of the lines shown p90
 3.4 ms (before 3.7, 20 ms alone 4.2), longest gap between updates 21 ms (22,
 33). At 100 KB/s, 5 floods: age p50 / p90 112 / 198 ms (20 ms alone 99 / 193).
+
+## One reader thread for all panes (2026-12-23)
+
+Twenty windows writing at once cost more on macOS than in tmux, almost all of it
+system time (M1, v0.5.8: 3.38 s against 1.93 s, 1.81 s system against 0.06 s).
+A macOS pty gives at most 1 KiB a read, and each pane's reader thread woke the
+main loop for every read. On Unix one thread now polls every pane's terminal, as
+tmux's event loop does (`src/server/flow.rs`, `Readers`):
+
+- It reads a terminal until it has nothing more or 16 KiB have come, and queues
+  that as one chunk. The per-pane limit on chunks in flight, the pause for
+  control clients and the ordering of a pane's exit are as before.
+- It stops reading while 64 KiB of all panes wait for the main loop. Commands
+  and keys wait behind that queue. Without the limit, larger chunks from 20
+  panes made a command three times slower than before (250 ms against 70 ms).
+- The terminals are non-blocking, so input is written at once, and a writer
+  thread is started only for a program that does not take it. 20 panes have 24
+  threads instead of 65.
+- Releases are built with fat LTO and one codegen unit: the binary is 7.9 MB
+  instead of 10.1 MB and server CPU about 10% lower, for twice the build time.
+
+Windows keeps a reader and a writer thread per pane.
+
+Linux, a shared 8-CPU host, medians of runs that alternated the builds (load
+average 8-20 from other work). Before is v0.5.11.
+
+| Test (`tools/perf/many_panes.py`, no client / client) | before | after |
+|---|---|---|
+| 20 x `seq 200000`: server CPU (s) | 1.67 / 1.83 | 1.20 / 1.30 |
+| same: system time (s) | 0.19 / 0.21 | 0.10 / 0.10 |
+| same: elapsed (s) | 1.66 / 1.84 | 1.51 / 1.63 |
+| same: context switches | 17500 / 17900 | 7700 / 6900 |
+| 20 panes of 300-byte writes: server CPU (s) | 0.76 / 0.79 | 0.69 / 0.70 |
+| `seq 2000000` in one pane: elapsed (s) | 0.94 / 1.00 | 0.76 / 0.79 |
+| command while 20 panes flood: p50 (ms) | 53 / 54 | 9.5 / 9.5 |
+| same: p90 (ms) | 76 / 73 | 18 / 16 |
+
+`tools/perf/render_latency.py`, one pane, one client: a 50 MB `cat` took 1.49 s
+instead of 1.94 s with 1.59 s instead of 2.01 s of server CPU.
+
+Two things got worse or need care:
+
+- Key echo beside one flooding pane: p50 about 0.3-0.5 ms higher (0.85 to 1.3
+  ms) and p90 0.4-0.9 ms higher in two runs of three, while the server, which
+  gets through more of the flood, used up to 20% more CPU. Smaller chunks and
+  limits (4-16 KiB, 16-64 KiB) measured the same within the noise.
+- With the host overloaded (load 20-45 on 8 CPUs), 20 x `seq` sometimes took
+  longer than before (up to twice): two threads get less of an overloaded CPU
+  than twenty, as tmux's one does.
+
+Nothing of this was measured on macOS. There, run
+
+```sh
+tools/perf/many_panes.py old=/path/to/pwsh-tmux-0.5.11 new=target/release/pwsh-tmux tmux=$(which tmux)
+```
 
 ## Windows
 
