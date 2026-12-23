@@ -83,14 +83,17 @@ then on, and a screen's links leave the list on reset (RIS, clear-history -H) or
 screen. `CSI m` with no
 parameter resets the link (vte reports it as 0, so the parser notes it), `CSI 0 m`
 keeps it. Rewriting a cell drops its entry and turns a tab covering it into
-spaces; an insert or delete inside a tab keeps the part before it. Reflow counts
-widths as tmux 3.8a's grid_reflow does (a tab is a cell of its width and padding
-cells are width 0, a row that wrapped early ends at its last used cell, a split whose
-first cell is wider than the row leaves an empty row, the rest of a row a join
-stopped in is a line of its own), so the tab stays a tab at any width. Padding has
-no cells here. The padding of a tab wider than the row goes on to the next row, and
-what follows it there starts at column 0; tmux keeps that text past the padding
-cells, where it is not drawn or captured until the line is widened again. ROW_HYPERLINK / ROW_EXTENDED (also set by wide, multi-byte and
+spaces; an insert or delete inside a tab keeps the part before it. Reflow (`reflow.rs`) is
+tmux 3.8a's grid_reflow with grid_reflow_move, _split and _join, and the cursor goes
+through grid_wrap_position and grid_unwrap_position (past the used cells it is at the
+end of its line, possibly at the width itself). A tab is a cell of its width and padding
+cells are width 0; a line without ROW_EXTENDED counts its cells instead, padding
+included. A tab wider than the screen keeps only its own cell on its row
+(`CellMetadata::split`) and its padding goes to the next, as cells with a flag of their
+own (`Cell::is_padding`: drawn blank, not captured, cleared when written over). What
+follows them can be past the width: a row keeps those cells apart (`Row::tail`,
+`RowContents::cell` reads them), and `Grid::past` a cursor there.
+ROW_HYPERLINK / ROW_EXTENDED (also set by wide, multi-byte and
 RGB cells) stay set until the row is cleared, as tmux's line flags; EL/ED/ECH over
 a whole line clear its flags (EL keeps the OSC 133 marks) and the line above's
 wrap. Rows that a shrink moves into the history get no time; the top line of a

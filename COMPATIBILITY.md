@@ -58,8 +58,8 @@ Not applicable: the window size query timeout (pwsh-tmux sends no `18t`/`14t`), 
 in menus over dead panes and in tree mode kills (not possible in this design), wide
 characters and deferred redraws around popups and menu overlap (frames are composed
 whole), and the bold bright palette (pane-colours and OSC 4 palettes are not
-implemented). Left: a pane narrower than one tab shows the text after the tab at the
-start of the next row, where tmux keeps it off the screen until the pane is widened.
+implemented). In a pane narrower than one tab the text after the tab is off the screen,
+behind the tab's padding cells, until the pane is widened, as in tmux.
 
 ## What tmux 3.7 and 3.8 added, now supported
 
@@ -700,10 +700,9 @@ These do not match tmux 3.8 yet:
   nested cells leave.
 - **Session groups:** `new-session -t` with an unknown name fails with "can't find
   session"; tmux 3.8 creates a new group of that name.
-- **Reflow:** widening a pane with tabs from 3 columns to 4 gives fewer blank rows than
-  tmux (shrinking to 3, 2 or 1 columns, and widening from there to the full width, match),
-  and the pane grid counts a wide character as 2 columns where tmux's reflow also counts
-  its padding (copy mode's reflow follows tmux).
+- **Reflow:** a cursor behind the padding of a tab wider than the pane is reported at
+  the pane's width (`#{cursor_x}`), where tmux reports its place past it; rewrapping
+  goes on from tmux's place.
 - **Resizing a zoomed window:** after `resize-window` on a zoomed window, unzooming gives
   pane sizes that differ from tmux's (the zoomed layout keeps the older proportional
   resize). The same resize without zoom matches.
