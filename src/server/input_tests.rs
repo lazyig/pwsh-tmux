@@ -17,7 +17,7 @@ fn fixture() -> Fixture {
     srv.attach_client(1, sid);
     let pane = srv.client_active_pane(1).unwrap();
     let (tx, pane_input) = mpsc::channel();
-    srv.panes.get_mut(&pane).unwrap().input = tx;
+    srv.panes.get_mut(&pane).unwrap().input = tx.into();
     srv.clients.get_mut(&1).unwrap().features = features::compute("xterm-256color", "", &[], "bpaste,cstyle,ccolour");
     Fixture { srv, output, pane_input, pane, sid, _events: events }
 }
@@ -1712,7 +1712,7 @@ fn popup_input(f: &mut Fixture) -> (PaneId, mpsc::Receiver<Vec<u8>>) {
     let Some(Overlay::Popup(p)) = &f.clients[&1].overlay else { panic!("no popup") };
     let pane = p.pane;
     let (tx, rx) = mpsc::channel();
-    f.panes.get_mut(&pane).unwrap().input = tx;
+    f.panes.get_mut(&pane).unwrap().input = tx.into();
     (pane, rx)
 }
 

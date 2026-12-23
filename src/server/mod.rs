@@ -15,6 +15,7 @@ mod events;
 mod float;
 mod echo;
 mod flow;
+mod input_queue;
 /// The JSON subset tmux parses (layouts, display-message -j).
 pub use cmds::json::{parse as json_parse, Node as Json};
 pub use cmds::strerror;
@@ -690,7 +691,7 @@ pub struct Pane {
     /// fields drop in order, and closing a pseudoconsole may wait for the reader.
     pub output: flow::Output,
     pub parser: vt100::Parser<PaneCb>,
-    pub input: Sender<Vec<u8>>,
+    pub input: input_queue::PaneInput,
     pub master: Box<dyn MasterPty + Send>,
     pub killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     pub size: (u16, u16),
@@ -1905,6 +1906,9 @@ pub struct Server {
     pub tx: mpsc::SyncSender<Event>,
     /// Pane output read and waiting to be queued, for the main loop's coalescing.
     pub backlog: flow::Backlog,
+    /// The thread that reads the panes' terminals.
+    #[cfg(unix)]
+    readers: flow::Readers,
     /// Panes typed input went to, whose echo ends the coalescing early (echo.rs).
     pub echo: echo::Echo,
     pub pty: Box<dyn PtySystem + Send>,
@@ -2252,6 +2256,8 @@ impl Server {
         let mut srv = Self {
             tx,
             backlog: flow::Backlog::default(),
+            #[cfg(unix)]
+            readers: flow::Readers::default(),
             echo: echo::Echo::default(),
             pty: native_pty_system(),
             sessions: BTreeMap::new(),
@@ -4183,13 +4189,17 @@ impl Server {
         drop(pair.slave);
         let pid = child.as_ref().and_then(|c| c.process_id());
         let (reader, pending) = flow::open(&*pair.master)?;
-        let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
         let killer = child.as_ref().map(|c| c.clone_killer());
 
         let (output, flow) = flow::Output::new();
         let tx = self.tx.clone();
         let (reader_flow, backlog) = (flow.clone(), self.backlog.clone());
+        #[cfg(windows)]
         let more = pending.clone();
+        #[cfg(unix)]
+        self.readers.add(reader, reader_flow, backlog, tx, id, generation).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
         thread::spawn(move || flow::read_pane(reader, more, reader_flow, backlog, tx, id, generation));
         if let Some(mut child) = child {
             let tx = self.tx.clone();
@@ -4200,14 +4210,10 @@ impl Server {
                 let _ = tx.send(Event::PaneExit(id, generation, status));
             });
         }
-        let (itx, irx) = mpsc::channel::<Vec<u8>>();
-        thread::spawn(move || {
-            for data in irx {
-                if writer.write_all(&data).and_then(|_| writer.flush()).is_err() {
-                    break;
-                }
-            }
-        });
+        #[cfg(unix)]
+        let input = input_queue::PaneInput::new(writer, pair.master.as_raw_fd().ok_or("no descriptor for the terminal")?);
+        #[cfg(windows)]
+        let input = input_queue::PaneInput::new(writer);
         let history = self.opt_session_num(sid, "history-limit").max(0) as usize;
         let now = now_secs();
         let prog = procinfo::program_name(&argv[0]);
@@ -4227,7 +4233,7 @@ impl Server {
                 generation,
                 output,
                 parser,
-                input: itx,
+                input,
                 master: pair.master,
                 killer,
                 size: (cols, rows),

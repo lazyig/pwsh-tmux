@@ -7,12 +7,19 @@
 //! output waiting in a Unix terminal for the reader) in the [`Backlog`]: a burst of
 //! output is still rendered once per burst.
 //!
+//! On Unix one thread ([`Readers`]) polls every pane's terminal, as tmux's event loop
+//! does, and reads each until it has no more for now: a terminal that gives a few hundred
+//! bytes a read (macOS gives at most 1 KiB) does not cost a thread wake-up for each. On
+//! Windows each pane has a reader thread ([`read_pane`]); both follow the rules here.
+//!
 //! A pane's exit is reported after the output it wrote before exiting has been handled
 //! (tmux's window_pane_destroy_ready), so its last output is always on the screen.
 
 use super::{Event, PaneId};
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::mpsc;
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -64,6 +71,10 @@ struct State {
     /// Threads waiting for a change: a change wakes them (only then, as a wake-up is a
     /// system call and there is one per chunk otherwise).
     waiting: usize,
+    /// The Unix reader thread has left the pane out of its poll (paused, or a chunk
+    /// waits for a credit): the next change wakes it.
+    #[cfg(unix)]
+    parked: bool,
 }
 
 /// What a pane's reader, its child waiter and the main loop share.
@@ -71,6 +82,9 @@ struct State {
 pub struct Flow {
     state: Mutex<State>,
     changed: Condvar,
+    /// The write end of the wake pipe of the [`Readers`] that reads this pane.
+    #[cfg(unix)]
+    wake: std::sync::OnceLock<Arc<std::fs::File>>,
 }
 
 impl Flow {
@@ -83,6 +97,12 @@ impl Flow {
         f(&mut s);
         if s.waiting > 0 {
             self.changed.notify_all();
+        }
+        #[cfg(unix)]
+        if std::mem::take(&mut s.parked)
+            && let Some(w) = self.wake.get()
+        {
+            wake(w);
         }
     }
 
@@ -120,7 +140,19 @@ impl Flow {
         self.lock().paused
     }
 
+    /// The Unix reader's [`Flow::wait_unpaused`] and [`Flow::wait_credit`]: whether it
+    /// may go on (unpaused, or with `credit` a chunk it holds may be queued; always once
+    /// the pane is gone). If not, the next change wakes it.
+    #[cfg(unix)]
+    fn go_on_or_park(&self, credit: bool) -> bool {
+        let mut s = self.lock();
+        let wait = !s.closed && if credit { s.in_flight > CREDITS } else { s.paused };
+        s.parked |= wait;
+        !wait
+    }
+
     /// Waits while the reader is paused. False once the pane is gone.
+    #[cfg(any(windows, test))]
     fn wait_unpaused(&self) -> bool {
         let mut s = self.lock();
         while s.paused && !s.closed {
@@ -131,6 +163,7 @@ impl Flow {
 
     /// Waits, holding a chunk just read, until [`CREDITS`] or fewer chunks are queued
     /// before it. False once the pane is gone.
+    #[cfg(any(windows, test))]
     fn wait_credit(&self) -> bool {
         let mut s = self.lock();
         while s.in_flight > CREDITS && !s.closed {
@@ -284,21 +317,45 @@ impl Backlog {
         self.0.load(Ordering::SeqCst) > 0
     }
 
-    fn hold(&self) -> Held<'_> {
+    fn hold(&self) -> Held {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Held(self)
+        Held(self.clone())
     }
 }
 
-struct Held<'a>(&'a Backlog);
+struct Held(Backlog);
 
-impl Drop for Held<'_> {
+impl Drop for Held {
     fn drop(&mut self) {
         self.0 .0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// The pane reader thread: reads the terminal and sends its output to the main loop.
+/// Queues a chunk to the main loop. `held` (the backlog) is kept until the next chunk is
+/// read only while the terminal has more (`more_now`); the one to keep is returned. None
+/// once the main loop has gone.
+fn queue(tx: &SyncSender<Event>, ev: Event, mut held: Option<Held>, backlog: &Backlog, more_now: bool) -> Option<Option<Held>> {
+    // Let go before it is queued otherwise: the main loop, woken by the chunk, would
+    // find it held and wait for the next chunk that is not coming (next_in_burst) until
+    // it looked again.
+    if !more_now {
+        held = None;
+    }
+    match tx.try_send(ev) {
+        Ok(()) => {}
+        Err(TrySendError::Full(ev)) => {
+            // waiting on a full queue holds the chunk
+            held.get_or_insert_with(|| backlog.hold());
+            tx.send(ev).ok()?;
+        }
+        Err(TrySendError::Disconnected(_)) => return None,
+    }
+    Some(held.filter(|_| more_now))
+}
+
+/// A pane's reader thread (Windows): reads the terminal and sends its output to the main
+/// loop.
+#[cfg(any(windows, test))]
 pub fn read_pane(mut reader: Box<dyn Read + Send>, more: Pending, flow: Arc<Flow>, backlog: Backlog, tx: SyncSender<Event>, id: PaneId, generation: u32) {
     let mut buf = vec![0u8; 64 * 1024];
     let mut held = None;
@@ -320,30 +377,16 @@ pub fn read_pane(mut reader: Box<dyn Read + Send>, more: Pending, flow: Arc<Flow
         };
         let Some(credit) = flow.end_read(true) else { break };
         // until the chunk is queued (a full queue included)
-        let mut h = Some(held.take().unwrap_or_else(|| backlog.hold()));
+        let h = held.take().unwrap_or_else(|| backlog.hold());
         if !flow.wait_credit() {
             break;
         }
-        // Held on after it is queued, until the next chunk is read, only while the
-        // terminal has more (wait_output). Let go before it is queued otherwise: the main
-        // loop, woken by the chunk, would find it held and wait for the next chunk that
-        // is not coming (next_in_burst) until it looked again.
-        let more_now = more.any();
-        if !more_now {
-            h = None;
+        // (held on after it is queued only while the terminal has more, wait_output)
+        let ev = Event::PaneData(id, generation, buf[..n].to_vec(), credit);
+        match queue(&tx, ev, Some(h), &backlog, more.any()) {
+            Some(h) => held = h,
+            None => return,
         }
-        match tx.try_send(Event::PaneData(id, generation, buf[..n].to_vec(), credit)) {
-            Ok(()) => {}
-            Err(TrySendError::Full(ev)) => {
-                // waiting on a full queue holds the chunk
-                h.get_or_insert_with(|| backlog.hold());
-                if tx.send(ev).is_err() {
-                    return;
-                }
-            }
-            Err(TrySendError::Disconnected(_)) => return,
-        }
-        held = h.filter(|_| more_now);
     }
     drop(held);
     // The pane has gone. Keep reading to the end: a pseudoconsole being closed waits for
@@ -351,33 +394,269 @@ pub fn read_pane(mut reader: Box<dyn Read + Send>, more: Pending, flow: Arc<Flow
     while matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
 }
 
-/// Opens a pane's terminal for reading: the reader thread's end and the child waiter's
-/// [`Pending`]. On Unix both use one duplicate of the master, as many descriptors as a
-/// plain reader.
-pub fn open(master: &dyn portable_pty::MasterPty) -> Result<(Box<dyn Read + Send>, Pending), String> {
-    #[cfg(unix)]
-    if let Some(fd) = master.as_raw_fd() {
-        use std::os::fd::BorrowedFd;
-        // SAFETY: the master is open for the duration of this call; the message is
-        // portable-pty's (try_clone_reader)
-        let dup = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|_| format!("dup of fd {fd} failed"))?;
-        let file = Arc::new(std::fs::File::from(dup));
-        return Ok((Box::new(PtyReader(file.clone())), Pending { fd: Some(file) }));
+/// The Unix reader of every pane's terminal: one thread, started with the first pane.
+/// Dropped with the server; the thread ends once the terminals it reads have closed.
+#[cfg(unix)]
+#[derive(Default)]
+pub struct Readers(Option<(mpsc::Sender<Source>, Arc<std::fs::File>)>);
+
+/// A pane the Unix reader thread reads.
+#[cfg(unix)]
+struct Source {
+    /// Non-blocking.
+    file: Arc<std::fs::File>,
+    flow: Arc<Flow>,
+    backlog: Backlog,
+    tx: SyncSender<Event>,
+    id: PaneId,
+    generation: u32,
+    /// A chunk read and not queued: it waits for a credit.
+    chunk: Option<(Vec<u8>, Credit)>,
+    held: Option<Held>,
+}
+
+/// Bytes after which the Unix reader queues what it has read rather than read on: what is
+/// queued before the client's input is handled stays short (a read may still return more).
+#[cfg(unix)]
+const COALESCE: usize = 16 * 1024;
+
+#[cfg(unix)]
+impl Readers {
+    /// Reads a pane's terminal from now on, sending its output to the main loop.
+    pub fn add(&mut self, file: Arc<std::fs::File>, flow: Arc<Flow>, backlog: Backlog, tx: SyncSender<Event>, id: PaneId, generation: u32) -> std::io::Result<()> {
+        let (add, waker) = match &self.0 {
+            Some(r) => r,
+            None => {
+                let (add, added) = mpsc::channel();
+                let (woken, waker) = wake_pipe()?;
+                std::thread::Builder::new().name("pane-read".into()).spawn(move || read_panes(added, woken))?;
+                self.0.insert((add, Arc::new(waker)))
+            }
+        };
+        let _ = flow.wake.set(waker.clone());
+        let _ = add.send(Source { file, flow, backlog, tx, id, generation, chunk: None, held: None });
+        wake(waker);
+        Ok(())
     }
-    let reader = master.try_clone_reader().map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    return Ok((reader, Pending { fd: None }));
-    // PeekNamedPipe on ConPTY's output pipe would wait for the reader's pending
-    // synchronous read (they share a file object), and portable-pty does not expose the
-    // handle: Flow::settle goes by the reader alone.
-    #[cfg(windows)]
-    Ok((reader, Pending {}))
 }
 
 #[cfg(unix)]
-struct PtyReader(Arc<std::fs::File>);
+impl Drop for Readers {
+    fn drop(&mut self) {
+        if let Some((add, waker)) = self.0.take() {
+            drop(add);
+            wake(&waker);
+        }
+    }
+}
+
+/// A pipe, both ends non-blocking, to end the reader thread's poll.
+#[cfg(unix)]
+fn wake_pipe() -> std::io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    // SAFETY: pipe fills two descriptors, owned from here on
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let ends = unsafe { (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) };
+    for fd in fds {
+        // SAFETY: just opened. (CLOEXEC: the panes' programs do not get the pipe.)
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        set_nonblocking(fd)?;
+    }
+    Ok(ends)
+}
 
 #[cfg(unix)]
+fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: fcntl on an open descriptor
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Wakes the reader thread. (A full pipe has woken it already.)
+#[cfg(unix)]
+fn wake(pipe: &std::fs::File) {
+    let _ = std::io::Write::write(&mut &*pipe, &[0]);
+}
+
+/// The Unix reader thread.
+#[cfg(unix)]
+fn read_panes(added: mpsc::Receiver<Source>, woken: std::fs::File) {
+    use std::os::fd::AsRawFd;
+    let mut panes: Vec<Source> = Vec::new();
+    // one buffer for all panes
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut fds: Vec<libc::pollfd> = Vec::new();
+    // the pane each of fds[1..] is for
+    let mut polled: Vec<usize> = Vec::new();
+    let poll_for = |fd: std::os::fd::RawFd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let mut open = true;
+    loop {
+        loop {
+            match added.try_recv() {
+                Ok(p) => panes.push(p),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    open = false;
+                    break;
+                }
+            }
+        }
+        if !open && panes.is_empty() {
+            return;
+        }
+        fds.clear();
+        polled.clear();
+        fds.push(poll_for(woken.as_raw_fd()));
+        let mut i = 0;
+        while i < panes.len() {
+            let p = &mut panes[i];
+            if p.chunk.is_some() {
+                // a chunk waits for a credit
+                if !p.flow.go_on_or_park(true) {
+                    i += 1;
+                    continue;
+                }
+                if !p.send() {
+                    panes.swap_remove(i);
+                    continue;
+                }
+            }
+            // (not paused: let go of what the main loop would wait for otherwise)
+            if p.flow.go_on_or_park(false) {
+                // a pane that has gone is read to its end all the same: a process is not
+                // left blocked
+                p.flow.begin_read();
+                fds.push(poll_for(p.file.as_raw_fd()));
+                polled.push(i);
+            } else {
+                p.held = None;
+            }
+            i += 1;
+        }
+        // Output held on is let go when the reader has to wait for its terminal.
+        let mut n = 0;
+        if polled.iter().any(|&i| panes[i].held.is_some()) {
+            // SAFETY: fds.len() pollfds
+            n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 0) };
+            if n >= 0 {
+                for (f, &i) in fds[1..].iter().zip(&polled) {
+                    if f.revents == 0 {
+                        panes[i].held = None;
+                    }
+                }
+            }
+        }
+        if n == 0 {
+            // SAFETY: fds.len() pollfds
+            n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) };
+        }
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            continue;
+        }
+        if fds[0].revents != 0 {
+            while matches!((&woken).read(&mut buf), Ok(n) if n > 0) {}
+        }
+        let mut gone: Vec<usize> = Vec::new();
+        for (f, &i) in fds[1..].iter().zip(&polled) {
+            if f.revents != 0 && !panes[i].read(&mut buf) {
+                gone.push(i);
+            }
+        }
+        // from the last, as swap_remove moves it
+        for i in gone.into_iter().rev() {
+            panes.swap_remove(i);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Source {
+    /// Reads what the terminal has and queues it, or keeps it to wait for a credit.
+    /// False once the pane is finished with.
+    fn read(&mut self, buf: &mut [u8]) -> bool {
+        self.flow.set_reading(false);
+        let (mut n, mut end) = (0, false);
+        while n < COALESCE {
+            match (&*self.file).read(&mut buf[n..]) {
+                Ok(0) => end = true,
+                Ok(got) => {
+                    n += got;
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => end = e.kind() != std::io::ErrorKind::WouldBlock,
+            }
+            break;
+        }
+        if n == 0 {
+            if end {
+                self.flow.end_read(false);
+            }
+            return !end;
+        }
+        // (an end after output is read again, on the next turn)
+        let Some(credit) = self.flow.end_read(true) else { return true };
+        self.held.get_or_insert_with(|| self.backlog.hold());
+        self.chunk = Some((buf[..n].to_vec(), credit));
+        !self.flow.go_on_or_park(true) || self.send()
+    }
+
+    /// Queues the chunk kept. False once the main loop has gone.
+    fn send(&mut self) -> bool {
+        let Some((data, credit)) = self.chunk.take() else { return true };
+        // (a pane that has gone: thrown away)
+        if self.flow.lock().closed {
+            self.held = None;
+            return true;
+        }
+        let more = Pending { fd: Some(self.file.clone()) }.any();
+        let ev = Event::PaneData(self.id, self.generation, data, credit);
+        match queue(&self.tx, ev, self.held.take(), &self.backlog, more) {
+            Some(h) => self.held = h,
+            None => return false,
+        }
+        true
+    }
+}
+
+/// Opens a pane's terminal for reading: the reader thread's end and the child waiter's
+/// [`Pending`]. On Unix both use one duplicate of the master, as many descriptors as a
+/// plain reader, and the terminal is made non-blocking (the writer too, which shares it;
+/// tmux's is, spawn_pane).
+#[cfg(unix)]
+pub fn open(master: &dyn portable_pty::MasterPty) -> Result<(Arc<std::fs::File>, Pending), String> {
+    use std::os::fd::BorrowedFd;
+    let fd = master.as_raw_fd().ok_or("no descriptor for the terminal")?;
+    // SAFETY: the master is open for the duration of this call; the message is
+    // portable-pty's (try_clone_reader)
+    let dup = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|_| format!("dup of fd {fd} failed"))?;
+    set_nonblocking(fd).map_err(|e| e.to_string())?;
+    let file = Arc::new(std::fs::File::from(dup));
+    Ok((file.clone(), Pending { fd: Some(file) }))
+}
+
+#[cfg(windows)]
+pub fn open(master: &dyn portable_pty::MasterPty) -> Result<(Box<dyn Read + Send>, Pending), String> {
+    let reader = master.try_clone_reader().map_err(|e| e.to_string())?;
+    // PeekNamedPipe on ConPTY's output pipe would wait for the reader's pending
+    // synchronous read (they share a file object), and portable-pty does not expose the
+    // handle: Flow::settle goes by the reader alone.
+    Ok((reader, Pending {}))
+}
+
+#[cfg(all(unix, test))]
+struct PtyReader(Arc<std::fs::File>);
+
+#[cfg(all(unix, test))]
 impl Read for PtyReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         (&*self.0).read(buf)
@@ -397,7 +676,8 @@ impl Pending {
     /// counts as waiting for output, for [`Flow::settle`], only while it has none to
     /// read: so a read that took the last bytes is never mistaken for an idle reader. A
     /// `held` chunk is let go when the reader has to wait.
-    fn wait_output<'a>(&self, flow: &Flow, held: &mut Option<Held<'a>>) {
+    #[cfg(any(windows, test))]
+    fn wait_output(&self, flow: &Flow, held: &mut Option<Held>) {
         #[cfg(unix)]
         if let Some(fd) = &self.fd {
             let ready = match poll_in(fd, 0) {
@@ -436,7 +716,7 @@ impl Pending {
 /// Whether the terminal has output to read (or has closed), waiting up to `timeout`
 /// milliseconds (-1: no limit). None if it cannot be polled: the read is left to wait
 /// (and to report any error).
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn poll_in(fd: &std::fs::File, timeout: libc::c_int) -> Option<bool> {
     use std::os::fd::AsRawFd;
     let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
@@ -454,6 +734,8 @@ fn poll_in(fd: &std::fs::File, timeout: libc::c_int) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
@@ -652,6 +934,113 @@ mod tests {
         let begun = Instant::now();
         flow.settle_with(|| pending.any(), SLOW);
         assert!(begun.elapsed() < Duration::from_secs(2));
+    }
+
+    /// A pane of the Unix reader thread on a pipe: the write end, and what it queues.
+    #[cfg(unix)]
+    fn mux_pane(readers: &mut Readers, backlog: &Backlog, tx: &SyncSender<Event>, id: PaneId) -> (std::fs::File, Output, Arc<Flow>) {
+        let (r, w) = wake_pipe().unwrap();
+        // (the writer blocks, as a program's write does)
+        use std::os::fd::AsRawFd;
+        // SAFETY: fcntl on an open descriptor
+        unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETFL, 0) };
+        let (out, flow) = Output::new();
+        readers.add(Arc::new(r), flow.clone(), backlog.clone(), tx.clone(), id, 0).unwrap();
+        (w, out, flow)
+    }
+
+    #[cfg(unix)]
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(unix)]
+    fn output(rx: &mpsc::Receiver<Event>) -> (PaneId, Vec<u8>, Credit) {
+        let Ok(Event::PaneData(id, _, data, credit)) = rx.recv_timeout(Duration::from_secs(5)) else { panic!("no output") };
+        (id, data, credit)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_unix_reader_holds_a_fifth_chunk_and_goes_on_with_the_other_panes() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let (mut readers, backlog) = (Readers::default(), Backlog::default());
+        let (mut a, _out_a, flow_a) = mux_pane(&mut readers, &backlog, &tx, 1);
+        let (mut b, _out_b, _) = mux_pane(&mut readers, &backlog, &tx, 2);
+        wait_for("reading", || flow_a.lock().reading);
+        let mut credits = Vec::new();
+        for n in 1..=CREDITS {
+            a.write_all(b"x").unwrap();
+            let (id, data, credit) = output(&rx);
+            assert_eq!((id, data.as_slice()), (1, &b"x"[..]), "chunk {n}");
+            credits.push(credit);
+        }
+        a.write_all(b"fifth").unwrap();
+        wait_for("held", || flow_a.lock().in_flight == CREDITS + 1 && backlog.any());
+        a.write_all(b"sixth").unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "a fifth chunk must wait");
+        b.write_all(b"other").unwrap();
+        let (id, data, _other) = output(&rx);
+        assert_eq!((id, data.as_slice()), (2, &b"other"[..]));
+        credits.pop(); // the main loop handled one
+        let (_, data, fifth) = output(&rx);
+        assert_eq!(data, b"fifth");
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err(), "a sixth chunk must wait");
+        drop((credits, fifth));
+        assert_eq!(output(&rx).1, b"sixth");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_unix_reader_stops_at_a_paused_pane_and_reads_on_when_it_is_resumed() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let (mut readers, backlog) = (Readers::default(), Backlog::default());
+        let (mut a, out, flow) = mux_pane(&mut readers, &backlog, &tx, 1);
+        wait_for("reading", || flow.lock().reading);
+        out.set_paused(true);
+        // the read the reader was already waiting in takes this, as a thread's did
+        a.write_all(b"one").unwrap();
+        assert_eq!(output(&rx).1, b"one");
+        a.write_all(b"two").unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "read while paused");
+        assert!(!backlog.any(), "nothing held by a paused reader");
+        out.set_paused(false);
+        assert_eq!(output(&rx).1, b"two");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_unix_reader_reads_a_terminal_to_its_end_after_the_pane_goes() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let (mut readers, backlog) = (Readers::default(), Backlog::default());
+        let (mut a, out, flow) = mux_pane(&mut readers, &backlog, &tx, 1);
+        drop(out);
+        // far more than a pipe holds: it must be read
+        a.write_all(&vec![b'x'; 1 << 20]).unwrap();
+        drop(a);
+        wait_for("dropped", || Arc::strong_count(&flow) == 1);
+        assert!(rx.try_recv().is_err() && !backlog.any());
+        assert_eq!(flow.lock().in_flight, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_unix_reader_reports_the_end_after_the_last_output() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let (mut readers, backlog) = (Readers::default(), Backlog::default());
+        let (mut a, _out, flow) = mux_pane(&mut readers, &backlog, &tx, 1);
+        a.write_all(b"last").unwrap();
+        drop(a);
+        let (_, data, credit) = output(&rx);
+        assert_eq!(data, b"last");
+        wait_for("eof", || flow.lock().eof);
+        assert!(!backlog.any());
+        drop(credit);
+        flow.settle_with(|| false, SLOW);
     }
 
     #[test]

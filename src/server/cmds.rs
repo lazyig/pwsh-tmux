@@ -3886,7 +3886,7 @@ impl Server {
                     thread::spawn(move || {
                         let mut buf = [0u8; 4096];
                         while let Ok(n) = stdout.read(&mut buf) {
-                            if n == 0 || input.send(buf[..n].to_vec()).is_err() {
+                            if n == 0 || !input.send(buf[..n].to_vec()) {
                                 break;
                             }
                         }

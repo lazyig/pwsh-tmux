@@ -1210,7 +1210,7 @@ mod tests {
         srv.theme_control_report(&format!("%{pane}:\x1b]11;rgb:00/00/00\x07"));
         // the pane has no mode 2031, so its colours are worked out when it next parses
         let (tx, input) = mpsc::channel();
-        srv.panes.get_mut(&pane).unwrap().input = tx;
+        srv.panes.get_mut(&pane).unwrap().input = tx.into();
         let generation = srv.panes[&pane].generation;
         srv.pane_data(pane, generation, b"\x1b[?996n\x1b]11;?\x07");
         // control report wins over pane palette
@@ -1270,7 +1270,7 @@ mod tests {
             let second = *srv.panes.keys().find(|id| **id != first).unwrap();
             let mut capture = |pane| {
                 let (tx, rx) = mpsc::channel();
-                srv.panes.get_mut(&pane).unwrap().input = tx;
+                srv.panes.get_mut(&pane).unwrap().input = tx.into();
                 rx
             };
             let input = [capture(first), capture(second)];
