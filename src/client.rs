@@ -46,97 +46,156 @@ const CONTROL_WRITE_BATCH: usize = 8192;
 #[cfg(unix)]
 const CONTROL_STALL_GRACE_MS: i32 = 10;
 
-/// Waits up to `timeout` milliseconds (-1: no limit) for stdout to take more, or to
-/// fail, which the next write reports. False if it did neither.
+/// The control client's stdout as its output thread writes it: looked at once, so that
+/// each write takes what there is room for and does not wait, as tmux's to the
+/// non-blocking descriptor it writes to (control_start's setblocking). What a write
+/// leaves of the buffer is what decides whether panes are held, so a full pipe or
+/// terminal must take the part that fits.
 #[cfg(unix)]
-fn stdout_writable(timeout: i32) -> bool {
-    let mut p = libc::pollfd { fd: libc::STDOUT_FILENO, events: libc::POLLOUT, revents: 0 };
-    loop {
-        // SAFETY: one pollfd of this thread's
-        let n = unsafe { libc::poll(&mut p, 1, timeout) };
-        if n >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return n != 0;
+struct ControlStdout {
+    /// S_IFSOCK or S_IFIFO, which need something done for each write.
+    kind: libc::mode_t,
+    /// A terminal, opened again by its name: a description of its own, non-blocking,
+    /// where the one it came with is stdin's too and stays as it is.
+    terminal: Option<std::fs::File>,
+}
+
+#[cfg(unix)]
+impl ControlStdout {
+    fn new() -> ControlStdout {
+        // SAFETY: fstat fills the struct
+        let kind = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(libc::STDOUT_FILENO, &mut st) == 0 { st.st_mode & libc::S_IFMT } else { 0 }
+        };
+        ControlStdout { kind, terminal: reopen_terminal(libc::STDOUT_FILENO) }
+    }
+
+    fn fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.terminal.as_ref().map_or(libc::STDOUT_FILENO, |f| f.as_raw_fd())
+    }
+
+    /// Waits up to `timeout` milliseconds (-1: no limit) for stdout to take more, or to
+    /// fail, which the next write reports. False if it did neither.
+    fn writable(&self, timeout: i32) -> bool {
+        let mut p = libc::pollfd { fd: self.fd(), events: libc::POLLOUT, revents: 0 };
+        loop {
+            // SAFETY: one pollfd of this thread's
+            let n = unsafe { libc::poll(&mut p, 1, timeout) };
+            if n >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return n != 0;
+            }
         }
     }
-}
 
-/// Whether stdout takes more now.
-#[cfg(unix)]
-fn can_write() -> bool {
-    stdout_writable(0)
-}
+    /// Whether stdout takes more now.
+    fn can_write(&self) -> bool {
+        self.writable(0)
+    }
 
-/// (a write waits to its end)
-#[cfg(not(unix))]
-fn can_write() -> bool {
-    true
-}
-
-/// One write of `data` to stdout that takes what there is room for and does not wait, as
-/// tmux's to the non-blocking descriptor it writes to (control_start's setblocking): what
-/// it leaves of its buffer is what decides whether panes are held, so a full pipe must
-/// take the part that fits. A socket is told not to wait for this one call. A pipe is
-/// made non-blocking for this one call, as whoever shares it expects it to block. A
-/// terminal is shared with stdin, so it stays as it is and is written PIPE_BUF bytes at
-/// most once it polls as writable.
-#[cfg(unix)]
-fn write_now(data: &[u8]) -> std::io::Result<usize> {
-    let fd = libc::STDOUT_FILENO;
-    // SAFETY: fstat fills the struct; the other calls take `data`'s pointer and length
-    // and the descriptor's flags
-    let n = unsafe {
-        let mut st: libc::stat = std::mem::zeroed();
-        let kind = if libc::fstat(fd, &mut st) == 0 { st.st_mode & libc::S_IFMT } else { 0 };
-        if kind == libc::S_IFSOCK {
-            libc::send(fd, data.as_ptr().cast(), data.len(), libc::MSG_DONTWAIT)
-        } else if kind == libc::S_IFIFO {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            let n = libc::write(fd, data.as_ptr().cast(), data.len());
+    /// One write of `data`. A socket is told not to wait for this one call, and a pipe
+    /// is made non-blocking for this one call, as whoever shares it expects it to block.
+    /// A terminal is written through its own non-blocking description, and a file takes
+    /// everything. (A terminal that could not be opened again is written as it is: a
+    /// write may then wait, as it did before, and the server is not told.)
+    fn write_now(&self, data: &[u8]) -> std::io::Result<usize> {
+        let fd = self.fd();
+        // SAFETY: `data`'s pointer and length, and the descriptor's flags
+        let (n, error) = unsafe {
+            let flags = if self.kind == libc::S_IFIFO { libc::fcntl(fd, libc::F_GETFL) } else { -1 };
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            let n = if self.kind == libc::S_IFSOCK {
+                libc::send(fd, data.as_ptr().cast(), data.len(), libc::MSG_DONTWAIT)
+            } else {
+                libc::write(fd, data.as_ptr().cast(), data.len())
+            };
             let error = std::io::Error::last_os_error();
-            libc::fcntl(fd, libc::F_SETFL, flags);
-            return if n >= 0 { Ok(n as usize) } else { Err(error) };
-        } else if stdout_writable(0) {
-            libc::write(fd, data.as_ptr().cast(), data.len().min(libc::PIPE_BUF))
-        } else {
-            return Err(std::io::ErrorKind::WouldBlock.into());
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags);
+            }
+            (n, error)
+        };
+        if n >= 0 { Ok(n as usize) } else { Err(error) }
+    }
+
+    /// tmux's write event (libevent's, for control_write_callback): waits for stdout to
+    /// take more, then writes what of `data` (the write buffer, which may be empty) it
+    /// takes, and returns how much that is (all of it for a stdout that is gone: it takes
+    /// nothing more, and what is left is dropped as it comes, so the client can still
+    /// leave). While stdout takes nothing, the server hears through `state` how much is in
+    /// the buffer (C_STDOUT), which decides whether tmux would read the client's panes
+    /// (control_pane_offset).
+    fn write(&mut self, data: &[u8], mut state: impl FnMut(u8)) -> usize {
+        if !self.writable(0) && !self.writable(CONTROL_STALL_GRACE_MS) {
+            state(if data.len() >= CONTROL_BUFFER_LOW { STDOUT_FULL } else { STDOUT_STUCK });
+            self.writable(-1);
+            state(STDOUT_WRITING);
         }
-    };
-    if n >= 0 { Ok(n as usize) } else { Err(std::io::Error::last_os_error()) }
+        if data.is_empty() {
+            return 0;
+        }
+        match self.write_now(data) {
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) => 0,
+            Err(_) => data.len(),
+        }
+    }
 }
 
-/// tmux's write event (libevent's, for control_write_callback): waits for stdout to take
-/// more, then writes what of `data` (the write buffer, which may be empty) it takes, and
-/// returns how much that is (all of it for a stdout that is gone: it takes nothing more,
-/// and what is left is dropped as it comes, so the client can still leave). While stdout
-/// takes nothing, the server hears through `state` how much is in the buffer (C_STDOUT),
-/// which decides whether tmux would read the client's panes (control_pane_offset).
+/// The terminal `fd` is, opened again, non-blocking; None if it is not one or cannot be.
 #[cfg(unix)]
-fn write_stdout(data: &[u8], _text: &mut ControlText, mut state: impl FnMut(u8)) -> usize {
-    if !stdout_writable(0) && !stdout_writable(CONTROL_STALL_GRACE_MS) {
-        state(if data.len() >= CONTROL_BUFFER_LOW { STDOUT_FULL } else { STDOUT_STUCK });
-        stdout_writable(-1);
-        state(STDOUT_WRITING);
+fn reopen_terminal(fd: std::os::fd::RawFd) -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut name = [0u8; 1024];
+    // SAFETY: ttyname_r writes at most the length given, NUL included
+    if unsafe { libc::isatty(fd) != 1 || libc::ttyname_r(fd, name.as_mut_ptr().cast(), name.len()) != 0 } {
+        return None;
     }
-    if data.is_empty() {
-        return 0;
-    }
-    match write_now(data) {
-        Ok(n) => n,
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) => 0,
-        Err(_) => data.len(),
-    }
+    let path = std::ffi::CStr::from_bytes_until_nul(&name).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(std::ffi::OsStr::from_bytes(path.to_bytes()))
+        .ok()?;
+    // the same terminal, not one that has taken its name
+    // SAFETY: fstat fills the structs
+    let same = unsafe {
+        let (mut a, mut b): (libc::stat, libc::stat) = (std::mem::zeroed(), std::mem::zeroed());
+        libc::fstat(fd, &mut a) == 0 && libc::fstat(file.as_raw_fd(), &mut b) == 0 && a.st_rdev == b.st_rdev
+    };
+    same.then_some(file)
 }
 
 /// Windows: stdout is written to the end (there is no tmux to follow, and no telling how
 /// much a console or pipe has taken); the server holds the panes by what is not written.
 #[cfg(not(unix))]
-fn write_stdout(data: &[u8], text: &mut ControlText, _state: impl FnMut(u8)) -> usize {
-    let mut stdout = std::io::stdout().lock();
-    // a stdout that is gone takes nothing more: what is left is dropped as it comes, so
-    // the client can still leave
-    let _ = stdout.write_all(&text.bytes(data)).and_then(|_| stdout.flush());
-    data.len()
+struct ControlStdout {
+    text: ControlText,
+}
+
+#[cfg(not(unix))]
+impl ControlStdout {
+    fn new() -> ControlStdout {
+        ControlStdout { text: ControlText::new() }
+    }
+
+    /// (a write waits to its end)
+    fn can_write(&self) -> bool {
+        true
+    }
+
+    fn write(&mut self, data: &[u8], _state: impl FnMut(u8)) -> usize {
+        let mut stdout = std::io::stdout().lock();
+        // a stdout that is gone takes nothing more: what is left is dropped as it comes,
+        // so the client can still leave
+        let _ = stdout.write_all(&self.text.bytes(data)).and_then(|_| stdout.flush());
+        data.len()
+    }
 }
 
 /// `data` as text a Windows console takes: what is not UTF-8 becomes U+FFFD, and a
@@ -226,7 +285,7 @@ impl ControlOut {
             // in order, its length and whether it is S_OUTPUT
             let mut buf = Vec::new();
             let mut parts: std::collections::VecDeque<(usize, bool)> = Default::default();
-            let mut text = ControlText::new();
+            let mut stdout = ControlStdout::new();
             // S_OUTPUT bytes written and not yet acknowledged, and bytes written since
             // the last acknowledgement
             let (mut counted, mut unacked) = (0, 0);
@@ -241,7 +300,7 @@ impl ControlOut {
                     }
                     q.busy = true;
                 }
-                let n = write_stdout(&buf, &mut text, |state| {
+                let n = stdout.write(&buf, |state| {
                     behind |= state == STDOUT_WRITING;
                     post(C_STDOUT, &[state]);
                 });
@@ -253,7 +312,7 @@ impl ControlOut {
                 // bytes, written before the next), but a chunk from a pane's reader here
                 // is several of those: so a client that is not behind is filled only
                 // while stdout still takes more
-                if buf.len() <= CONTROL_BUFFER_LOW && (behind || can_write()) {
+                if buf.len() <= CONTROL_BUFFER_LOW && (behind || stdout.can_write()) {
                     let mut q = writer.queue.lock().unwrap();
                     while buf.len() < CONTROL_WRITE_BATCH {
                         let Some((frame, output, start)) = q.frames.front_mut() else { break };
@@ -283,7 +342,7 @@ impl ControlOut {
                 }
                 unacked += n;
                 // acknowledged once a buffer's worth has gone, and before waiting
-                if unacked >= CONTROL_WRITE_BATCH || buf.is_empty() || (unacked > 0 && !can_write()) {
+                if unacked >= CONTROL_WRITE_BATCH || buf.is_empty() || (unacked > 0 && !stdout.can_write()) {
                     let done = {
                         let mut q = writer.queue.lock().unwrap();
                         q.done += std::mem::take(&mut counted);
