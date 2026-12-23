@@ -62,7 +62,9 @@ resize as tmux's grid_reflow does (the cursor follows, and padding after wide ch
 and tabs is kept as tmux keeps it); `pane-colours` and OSC 4/104 give each pane its own
 palette, kept over `respawn-pane`, with queries answered from it; closing a pane gives its
 space to its neighbours as tmux does; a style word over 255 bytes is refused; and popup and
-menu borders blank the rest of a wide character they cover. On Unix one thread now reads
+menu borders blank the rest of a wide character they cover. A control client that does not
+read holds back only the panes tmux would hold, when tmux would hold them, and `-CC` sets
+up and restores the terminal as tmux does (without doubled carriage returns on macOS). On Unix one thread now reads
 all panes and input is written without a thread while the program takes it, which uses
 less CPU and answers commands faster while many panes write (see PERFORMANCE.md); release
 builds use link-time optimisation. In the `tmux-ext-*` builds, Claude Code and Codex
