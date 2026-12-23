@@ -315,3 +315,47 @@ fn a_pane_held_back_for_a_control_client_still_exits_is_killed_and_respawned() {
     second.kill().unwrap();
     let _ = second.wait();
 }
+
+/// control_pane_offset: a control client that cannot take more holds back the panes it has
+/// been given output of. It has no record (control_add_pane) of a pane that has written
+/// nothing yet, so that pane is read: its first output reaches the screen, and so does a
+/// respawned pane's.
+#[cfg(unix)]
+#[test]
+fn a_held_back_pane_does_not_stop_panes_the_control_client_has_nothing_of() {
+    use common::*;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let ctx = Ctx::new("ctlothers");
+    ctx.ok(&["-f", "/dev/null", "new-session", "-d", "-s", "s", "-x", "80", "-y", "24", "sh", "-c", "exec cat"]);
+    let quiet = |name: &str| ctx.ok(&["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "s:", "-n", name, "sh", "-c", "exec cat"]).trim().to_string();
+    let (first, second) = (quiet("first"), quiet("second"));
+    // (stdout is a pipe that nobody reads)
+    let mut child = ctx.command().args(["-C", "attach", "-t", "s"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let _stdin = child.stdin.take().unwrap();
+    let _stdout = child.stdout.take().unwrap();
+    wait_for("the control client", || ctx.ok(&["list-clients"]).lines().count() == 1);
+    let flood = ctx.ok(&["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "s:", "sh", "-c", "seq 1 3000000; exec sleep 1000"]).trim().to_string();
+    let mut last = String::new();
+    wait_for("the flooding pane to be held back", || {
+        std::thread::sleep(Duration::from_millis(500));
+        let screen = ctx.capture(&flood);
+        let held = !screen.trim().is_empty() && screen == last;
+        last = screen;
+        held
+    });
+    assert!(!last.lines().any(|l| l == "3000000"), "the pane was not held back:\n{last}");
+
+    ctx.ok(&["send-keys", "-t", &first, "-l", "FIRSTWORDS"]);
+    wait_for("the other pane's output", || ctx.capture(&first).contains("FIRSTWORDS"));
+
+    ctx.ok(&["respawn-pane", "-k", "-t", &flood, "sh", "-c", "sleep 1; echo RESPAWNED; exec sleep 1000"]);
+    // (output of another pane before the new program's: the reader goes round its loop)
+    ctx.ok(&["send-keys", "-t", &second, "-l", "SECONDWORDS"]);
+    wait_for("a third pane's output", || ctx.capture(&second).contains("SECONDWORDS"));
+    wait_for("the respawned pane", || ctx.capture(&flood).contains("RESPAWNED"));
+    assert!(child.try_wait().unwrap().is_none());
+    child.kill().unwrap();
+    let _ = child.wait();
+}

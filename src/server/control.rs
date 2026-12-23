@@ -265,6 +265,9 @@ pub struct Flags {
     /// The exit status (c->retval): 1 after such an error.
     pub retval: std::cell::Cell<i32>,
     pub panes: HashMap<PaneId, PaneOutput>,
+    /// The panes whose output has come to this client (control_add_pane), each with the
+    /// program's generation and the session attached then (control_reset_offsets).
+    pub given: HashMap<PaneId, (u32, SessId)>,
     /// name -> (what, format, last value per target)
     pub subs: BTreeMap<String, (String, String, HashMap<String, String>)>,
     /// The client queues its output and acknowledges it (CAP_CONTROL_ACK).
@@ -380,13 +383,13 @@ impl Server {
             return;
         }
         let Some(wid) = self.window_of(pane) else { return };
+        let Some(generation) = self.panes.get(&pane).map(|p| p.generation) else { return };
         let sessions: Vec<SessId> = self.links_of(wid).into_iter().map(|(s, _)| s).collect();
         let escaped = escape_output(data);
         for cid in controls {
             let c = self.clients.get_mut(&cid).unwrap();
-            if !c.session.is_some_and(|s| sessions.contains(&s)) {
-                continue;
-            }
+            let Some(sid) = c.session.filter(|s| sessions.contains(s)) else { continue };
+            c.ctl.given.insert(pane, (generation, sid));
             match c.ctl.panes.get(&pane).copied().unwrap_or(PaneOutput::On) {
                 PaneOutput::Off | PaneOutput::Paused => continue,
                 PaneOutput::On => {}
@@ -527,6 +530,7 @@ impl Server {
     /// Whether the pane is not to be read (control_pane_offset for each attached client).
     fn control_pane_stopped(&self, pane: PaneId) -> bool {
         let Some(wid) = self.window_of(pane) else { return false };
+        let generation = self.panes.get(&pane).map(|p| p.generation);
         let sessions: Vec<SessId> = self.links_of(wid).into_iter().map(|(s, _)| s).collect();
         let mut attached = false;
         for c in self.clients.values().filter(|c| c.session.is_some()) {
@@ -542,8 +546,13 @@ impl Server {
                 Some(PaneOutput::Paused) => return false,
                 // output off: nothing is wanted, and tmux does not read it either
                 Some(PaneOutput::Off) => {}
+                // a pane it has been given nothing of is read (tmux has no control_pane
+                // for it): a new or quiet pane is not held back before its first output.
+                // (tmux keeps the record over respawn-pane; here the new program's is new,
+                // so its first output is read too)
                 _ => {
-                    if !c.control_full() {
+                    let given = c.ctl.given.get(&pane).is_some_and(|&(g, s)| Some(g) == generation && c.session == Some(s));
+                    if !given || !c.control_full() {
                         return false;
                     }
                 }
