@@ -10,7 +10,7 @@ and Linux; `python tools/build_release.py --ext`) have every extension.
 
 | Feature | What it does |
 |---|---|
-| `ext-defaults` | Option defaults that differ from tmux's: `mouse on`, `base-index 1`; on Windows PowerShell's prompts are marked (OSC 133), so copy mode can jump between them |
+| `ext-defaults` | Option defaults that differ from tmux's: `mouse on`, `base-index 1`; prefix `.` also makes a session that does not exist yet; on Windows PowerShell's prompts are marked (OSC 133), so copy mode can jump between them |
 | `ext-catppuccin` | The [catppuccin/tmux](https://github.com/catppuccin/tmux) v2.3.2 theme (mocha, rounded windows), built in and applied after your configuration; window tabs show a given name, else a running program's title (`#{pane_program_title}`), else the automatic name; with `ext-ai-agents` the status line also shows the AI agents |
 | `ext-ai-sessions` | Remembers which AI agent sessions (Claude Code, Codex, Antigravity) run in which window and brings only those back after the server has gone (reboot, crash, `kill-server`) |
 | `ext-ai-agents` | Commands for an AI agent working in a pane: run a process in a pane of its own and wait for its output or exit, read only what is new, list the panes; `#{ai_state}`, a bell when an agent waits for you, and `ai-next` (prefix `a`) to go to it (needs `ext-ai-sessions`, which it turns on) |
@@ -45,7 +45,8 @@ CARGO_TARGET_DIR=target-ext cargo test --features ext
 With `PWSH_TMUX_NO_EXT=1` in the environment of the command that starts the server, the
 server does none of the extensions' work: no extra defaults, no theme, no `pwsh-tmux-builtin:/`
 files, no `#{pane_program_title}`, no AI session snapshot or restore, no `#{ai_state}` or bell for waiting agents, no
-`ai-next` key, no prompt marks. The `ai-*` commands are compiled into the
+`ai-next` key, tmux's binding of `.`, no prompt marks. The `ai-*` commands and
+`move-window-or-new-session` are compiled into the
 command table, so they are still listed by `list-commands`, but they fail when run. (They
 never take a prefix of a tmux command: `a` is still `attach-session`, as in tmux.) It is read once, when the server starts. The integration tests set it, so the
 whole tmux test suite runs unchanged against an extension build; the `tests/ext_*.rs`
@@ -64,6 +65,40 @@ defaults:
 `pane-base-index` is unchanged (panes count from 0). Anything your configuration sets wins
 (`set -g base-index 0` gives tmux's numbering back). `set -gu base-index` goes back to
 tmux's default, 0. The list is `DEFAULTS` in `src/ext/defaults.rs`.
+
+### `prefix .`: move the window to a new session
+
+`.` asks for a target with tmux's `(move-window)` prompt, but runs
+`move-window-or-new-session` (`[-abcdfk] [-s src-window] [-t dst-window]`):
+
+- A target `move-window` takes (an index, a window, `session:`, `session:index`, a unique
+  start of a session's name) does what `move-window` does; it is run as that command.
+- `name:` or `name:index`, where no session `name` can be found, makes the session: it
+  holds the moved window alone, at that index or `base-index`, starts in the window's
+  active pane's directory, and the client switches to it and says
+  `created session 'name' and moved window N there`. `=name:` looks for that exact name
+  only, so it can make `proj` next to `project`. If the window was the last of its
+  session, that session goes, as with `move-window`.
+- If there are sessions with names like `name` (the same but for case, one the start of
+  the other, or at most two edits apart for names of three characters or more), a menu
+  offers them first, closest first (keys `1`-`9`: move there and switch), then
+  `Create session 'name'` (`n`). `q` or Escape cancels.
+- A new name needs its `:`. Without it the word is a window of the current session, or an
+  existing session, as in tmux. Every other error is `move-window`'s, among them patterns
+  (`*`, `?`) and `$` ids that match nothing.
+- As with `move-window` at this prompt, a name with `'` cannot be typed there (from a
+  command line or a script it can).
+
+From a command line or a script, `-c` makes the session without asking, `-f` switches the
+client to an existing target session too, and `-d` leaves the client where it is. Where a
+menu cannot be shown (no attached client, a control client, a window too small for it), a
+name that is like another one fails with `can't find session`.
+
+To get tmux's binding back:
+
+```
+bind -N 'Move the current window' . { command-prompt { move-window -t '%%' } }
+```
 
 ### PowerShell's prompts (Windows)
 
