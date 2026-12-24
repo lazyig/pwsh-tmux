@@ -177,10 +177,8 @@ pub fn tick(srv: &mut Server) {
 
 /// The last reading of `pane`'s screen: it is watched no more.
 pub fn finish(srv: &mut Server, pane: PaneId) {
-    if srv.ext.ai.answers.contains_key(&pane) {
-        look(srv, pane, Instant::now());
-        srv.ext.ai.answers.remove(&pane);
-    }
+    look(srv, pane, Instant::now());
+    srv.ext.ai.answers.remove(&pane);
 }
 
 /// Reads `pane`'s screen and answers the question there.
@@ -232,22 +230,9 @@ fn look(srv: &mut Server, pane: PaneId, now: Instant) {
 
 /// The lines of the visible screen around the cursor, wrapped rows joined.
 fn lines_at_cursor(screen: &vt100::Screen) -> Vec<String> {
-    let top = screen.scrollback_len();
     let rows = screen.size().0.get() as usize;
     let cursor = screen.cursor_position().0 as usize;
-    let mut out = Vec::new();
-    let mut line = String::new();
-    for row in cursor.saturating_sub(ABOVE)..rows.min(cursor + BELOW + 1) {
-        let (text, wrapped) = crate::cells::text_at(screen, top + row);
-        line.push_str(&text);
-        if !wrapped {
-            out.push(std::mem::take(&mut line));
-        }
-    }
-    if !line.is_empty() {
-        out.push(line);
-    }
-    out
+    trust::lines_of(screen, cursor.saturating_sub(ABOVE)..rows.min(cursor + BELOW + 1))
 }
 
 #[cfg(test)]

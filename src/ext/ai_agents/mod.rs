@@ -260,35 +260,32 @@ fn waits(srv: &Server, p: &crate::server::Pane) -> bool {
 /// Keeps a [`Screen`] for each pane running an agent, and reads the screens that are due.
 fn read_screens(srv: &mut Server, now: Instant) {
     let agent = |srv: &Server, pane: PaneId| super::ai_sessions::pane_agent(srv, pane).filter(|_| srv.panes.get(&pane).is_some_and(|p| p.dead.is_none()));
-    let new: Vec<(PaneId, u32)> = srv
-        .panes
-        .values()
-        .filter(|p| agent(srv, p.id).is_some() && srv.ext.agents.screens.get(&p.id).is_none_or(|s| s.generation != p.generation))
-        .map(|p| (p.id, p.generation))
-        .collect();
-    for (pane, generation) in new {
-        srv.ext.agents.screens.insert(pane, Screen { generation, asks: false, due: Some(now), read: None });
+    let mut screens = std::mem::take(&mut srv.ext.agents.screens);
+    screens.retain(|pane, _| agent(srv, *pane).is_some());
+    for p in srv.panes.values().filter(|p| agent(srv, p.id).is_some()) {
+        let unread = || Screen { generation: p.generation, asks: false, due: Some(now), read: None };
+        let s = screens.entry(p.id).or_insert_with(unread);
+        if s.generation != p.generation {
+            *s = unread();
+        }
     }
-    let gone: Vec<PaneId> = srv.ext.agents.screens.keys().copied().filter(|p| agent(srv, *p).is_none()).collect();
-    for pane in gone {
-        srv.ext.agents.screens.remove(&pane);
-    }
-    let due: Vec<PaneId> = srv.ext.agents.screens.iter().filter(|(_, s)| s.due.is_some_and(|t| t <= now)).map(|(p, _)| *p).collect();
-    for pane in due {
+    let mut changed = Vec::new();
+    for (&pane, s) in screens.iter_mut().filter(|(_, s)| s.due.is_some_and(|t| t <= now)) {
         let (Some(p), Some(name)) = (srv.panes.get(&pane), agent(srv, pane)) else { continue };
         // a frame being drawn: later
-        let asks = (!p.screen().synchronized_output()).then(|| screen::waiting(name, &trust::screen_lines(p.screen())));
-        let Some(s) = srv.ext.agents.screens.get_mut(&pane) else { continue };
-        let Some(asks) = asks else {
+        if p.screen().synchronized_output() {
             s.due = Some(next_read(Some(now), now));
             continue;
-        };
-        (s.due, s.read) = (None, Some(now));
-        if std::mem::replace(&mut s.asks, asks) != asks
-            && let Some(wid) = srv.window_of(pane)
-        {
-            srv.mark_window_dirty(wid);
         }
+        let asks = screen::waiting(name, &trust::screen_lines(p.screen()));
+        (s.due, s.read) = (None, Some(now));
+        if std::mem::replace(&mut s.asks, asks) != asks {
+            changed.extend(srv.window_of(pane));
+        }
+    }
+    srv.ext.agents.screens = screens;
+    for wid in changed {
+        srv.mark_window_dirty(wid);
     }
 }
 
@@ -362,12 +359,12 @@ pub fn before_config(srv: &mut Server) {
 /// Sets up a wait for the queue of the command running now; the command returns the
 /// marker this gives.
 fn wait_for(srv: &mut Server, pane: PaneId, what: What, timeout: Option<Duration>) -> String {
+    let generation = srv.panes.get(&pane).map_or(0, |p| p.generation);
+    let now = Instant::now();
     let st = &mut srv.ext.agents;
     st.next_token += 1;
     let token = st.next_token;
-    let generation = srv.panes.get(&pane).map_or(0, |p| p.generation);
-    let now = Instant::now();
-    srv.ext.agents.setup.push(Wait { token, pane, generation, what, started: now, deadline: timeout.map(|t| now + t), queue: None });
+    st.setup.push(Wait { token, pane, generation, what, started: now, deadline: timeout.map(|t| now + t), queue: None });
     format!("\0ext-wait\0{token}")
 }
 
@@ -423,7 +420,7 @@ fn run_output(srv: &Server, pane: PaneId, status: Option<i32>) -> Outcome {
 /// (or the start of the wait). Now when the pane it waits for has gone, or the client
 /// whose queue it holds (what [`check`] and [`tick`] end at once).
 fn wait_deadline(srv: &Server, w: &Wait, now: Instant) -> Option<Instant> {
-    if w.queue.as_ref().is_some_and(|q| client_gone(srv, q)) {
+    if w.queue.as_ref().is_some_and(|q| client_of(q).is_none_or(|c| !srv.clients.contains_key(&c))) {
         return Some(now);
     }
     let Some(p) = srv.panes.get(&w.pane).filter(|p| p.generation == w.generation) else { return Some(now) };
@@ -536,8 +533,7 @@ pub fn holds_queue(srv: &Server, own: &dyn Fn(&Queue) -> bool) -> bool {
 
 /// A client has gone: its waits go (the rest of their command lists does not run).
 pub fn client_lost(srv: &mut Server, cid: ClientId) {
-    let mine = |q: &Queue| q.ctx.reply == Some(cid) || (q.ctx.reply.is_none() && q.ctx.client == Some(cid));
-    srv.ext.agents.waits.retain(|w| !w.queue.as_ref().is_some_and(mine));
+    srv.ext.agents.waits.retain(|w| w.queue.as_ref().is_none_or(|q| client_of(q) != Some(cid)));
 }
 
 /// The server is going: every wait fails, so its client exits with an error (not as if
@@ -550,9 +546,9 @@ pub fn server_exiting(srv: &mut Server) {
     }
 }
 
-/// Whether the client of queue `q` has gone.
-fn client_gone(srv: &Server, q: &Queue) -> bool {
-    q.ctx.reply.or(q.ctx.client).is_none_or(|c| !srv.clients.contains_key(&c))
+/// The client whose queue `q` is.
+fn client_of(q: &Queue) -> Option<ClientId> {
+    q.ctx.reply.or(q.ctx.client)
 }
 
 /// Each time round the server loop (it wakes for [`deadline`]): idle times and timeouts,
@@ -560,11 +556,8 @@ fn client_gone(srv: &Server, q: &Queue) -> bool {
 /// them at once, this is a safety net), read positions of panes that have gone, and the
 /// bell for panes that started waiting.
 pub fn tick(srv: &mut Server) {
-    if srv.ext.agents.waits.iter().any(|w| w.queue.as_ref().is_some_and(|q| client_gone(srv, q))) {
-        let keep: Vec<bool> = srv.ext.agents.waits.iter().map(|w| !w.queue.as_ref().is_some_and(|q| client_gone(srv, q))).collect();
-        let mut keep = keep.into_iter();
-        srv.ext.agents.waits.retain(|_| keep.next().unwrap_or(true));
-    }
+    let clients = &srv.clients;
+    srv.ext.agents.waits.retain(|w| w.queue.as_ref().is_none_or(|q| client_of(q).is_some_and(|c| clients.contains_key(&c))));
     let now = Instant::now();
     if srv.ext.agents.waits.iter().any(|w| wait_deadline(srv, w, now).is_some_and(|d| d <= now)) {
         // a wait that failed (timeout) lets its client's later items go: they run now, as
@@ -683,7 +676,6 @@ pub fn command(srv: &mut Server, name: &str, o: &Opts, ctx: &mut Ctx) -> Option<
             let pane = target(srv, ctx, o)?;
             may_control(srv, caller(srv, ctx), pane)?;
             run(srv, None, &["kill-pane", "-t", &format!("%{pane}")])?;
-            srv.ext.agents.cursors.retain(|(_, p), _| *p != pane);
             Ok(Flow::Next)
         })(),
         _ => return None,

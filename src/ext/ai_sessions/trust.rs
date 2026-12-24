@@ -96,10 +96,15 @@ pub fn same_folder(shown: &str, recorded: &str, home: Option<&std::path::Path>) 
 
 /// The lines of the visible screen, wrapped rows joined.
 pub fn screen_lines(screen: &vt100::Screen) -> Vec<String> {
+    lines_of(screen, 0..screen.size().0.get() as usize)
+}
+
+/// The lines of these rows of the visible screen, wrapped rows joined.
+pub fn lines_of(screen: &vt100::Screen, rows: std::ops::Range<usize>) -> Vec<String> {
     let top = screen.scrollback_len();
     let mut out = Vec::new();
     let mut line = String::new();
-    for row in 0..screen.size().0.get() as usize {
+    for row in rows {
         let (text, wrapped) = crate::cells::text_at(screen, top + row);
         line.push_str(&text);
         if !wrapped {

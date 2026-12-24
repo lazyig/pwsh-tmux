@@ -377,7 +377,7 @@ mod tests {
  ↑/↓ Navigate · enter Confirm
 ";
 
-    const ALL: [(&str, &str); 14] = [
+    const ALL: [(&str, &str); 15] = [
         ("claude", BASH),
         ("claude", EDIT),
         ("claude", CREATE_BOXED),
@@ -392,11 +392,12 @@ mod tests {
         ("codex", CODEX_TRUST),
         ("agy", AGY),
         ("agy", AGY_QUESTION),
+        ("agy", AGY_TRUST),
     ];
 
     #[test]
     fn waiting_screens_are_known() {
-        for (agent, screen) in ALL.iter().copied().chain([("agy", AGY_TRUST)]) {
+        for (agent, screen) in ALL {
             assert!(waits(agent, screen), "{agent}: {screen}");
             // with blank rows below it, as on a screen not yet full
             assert!(waits(agent, &format!("{screen}\n\n\n")), "{agent}: {screen}");
@@ -409,7 +410,7 @@ mod tests {
     /// working line and the box) is below it.
     #[test]
     fn a_dialog_quoted_above_the_input_box_does_not_wait() {
-        for (agent, screen) in ALL.iter().copied().chain([("agy", AGY_TRUST)]) {
+        for (agent, screen) in ALL {
             for below in [INPUT, "\n✻ Thinking… (esc to interrupt)\n❯ \n", "\n› Explain this codebase\n  ? for shortcuts\n", "\n> \n"] {
                 assert!(!waits(agent, &format!("{screen}{below}")), "{agent}: {screen}{below}");
             }

@@ -257,8 +257,21 @@ fn entries(srv: &Server) -> Vec<Entry> {
             args: f.args.clone(),
         });
     }
-    out.sort_by(|a, b| (&a.session, a.window_index, a.pane_index).cmp(&(&b.session, b.window_index, b.pane_index)));
+    sort(&mut out);
     out
+}
+
+/// The order of the snapshot and of a restore.
+fn sort<E: std::borrow::Borrow<Entry>>(entries: &mut [E]) {
+    entries.sort_by(|a, b| {
+        let (a, b) = (a.borrow(), b.borrow());
+        (&a.session, a.window_index, a.pane_index).cmp(&(&b.session, b.window_index, b.pane_index))
+    });
+}
+
+/// `session:window.pane agent id directory`, as ai-list and a restore show an entry.
+fn describe(e: &Entry) -> String {
+    format!("{}:{}.{} {} {} {}", e.session, e.window_index, e.pane_index, e.agent.name(), e.session_id.as_deref().unwrap_or("-"), e.cwd)
 }
 
 /// Writes the snapshot if it changed (always with `force`). Without `force` it is not
@@ -305,7 +318,7 @@ fn with_awaited(mut entries: Vec<Entry>, awaited: &mut Vec<(Entry, Instant)>, no
         return entries;
     }
     entries.extend(awaited.iter().map(|(e, _)| e.clone()));
-    entries.sort_by(|a, b| (&a.session, a.window_index, a.pane_index).cmp(&(&b.session, b.window_index, b.pane_index)));
+    sort(&mut entries);
     entries
 }
 
@@ -318,7 +331,7 @@ fn with_held(mut entries: Vec<Entry>, held: &mut Vec<Entry>) -> Vec<Entry> {
         return entries;
     }
     entries.extend(held.iter().cloned());
-    entries.sort_by(|a, b| (&a.session, a.window_index, a.pane_index).cmp(&(&b.session, b.window_index, b.pane_index)));
+    sort(&mut entries);
     entries
 }
 
@@ -357,21 +370,16 @@ pub fn server_listening(srv: &mut Server) {
     }
 }
 
-/// Whether a user option says off.
-fn off(v: Option<&str>) -> bool {
-    super::is_off(v)
-}
-
-/// Whether `@ai-restore-claude-rc` leaves claude-rc entries out of a restore.
-fn rc_restore_off(srv: &Server) -> bool {
-    off(srv.opts_session.get("@ai-restore-claude-rc")) || off(srv.opts_server.get("@ai-restore-claude-rc"))
+/// Whether the user option `name` says off, as a session or a server option.
+fn turned_off(srv: &Server, name: &str) -> bool {
+    super::is_off(srv.opts_session.get(name)) || super::is_off(srv.opts_server.get(name))
 }
 
 /// The automatic restore at server start: the snapshot is renamed to `.restored` first
 /// (a server that dies while restoring does not restore it again), then restored, then
 /// written again with what was restored.
 fn auto_restore(srv: &mut Server) {
-    if off(srv.opts_session.get("@ai-restore")) || off(srv.opts_server.get("@ai-restore")) {
+    if turned_off(srv, "@ai-restore") {
         return;
     }
     let Some(path) = file() else { return };
@@ -422,28 +430,20 @@ fn auto_restore(srv: &mut Server) {
 /// restored already. With `dry_run` nothing is done. The lines of what was (or would
 /// be) restored, and errors.
 fn restore(srv: &mut Server, entries: &[Entry], dry_run: bool) -> (Vec<String>, Vec<String>) {
-    let running: HashSet<String> = entries_now(srv).iter().map(Entry::key).collect();
+    let running: HashSet<String> = self::entries(srv).iter().map(Entry::key).collect();
     let mut windows: BTreeMap<(String, u32), Vec<&Entry>> = BTreeMap::new();
     // (an agent session is restored once, also when the file names it in two windows)
     let mut seen: HashSet<String> = HashSet::new();
     let mut sorted: Vec<&Entry> = entries.iter().collect();
-    sorted.sort_by(|a, b| (&a.session, a.window_index, a.pane_index).cmp(&(&b.session, b.window_index, b.pane_index)));
+    sort(&mut sorted);
     for e in sorted {
         let key = e.key();
         if running.contains(&key) || srv.ext.ai.restored.contains(&key) || !seen.insert(key) {
             continue;
         }
-        if e.agent == snapshot::Agent::ClaudeRc && rc_restore_off(srv) {
+        if e.agent == snapshot::Agent::ClaudeRc && turned_off(srv, "@ai-restore-claude-rc") {
             if !dry_run {
-                srv.add_message(&format!(
-                    "ai-sessions: not restored, @ai-restore-claude-rc is off: {}:{}.{} {} {} {}",
-                    e.session,
-                    e.window_index,
-                    e.pane_index,
-                    e.agent.name(),
-                    e.session_id.as_deref().unwrap_or("-"),
-                    e.cwd
-                ));
+                srv.add_message(&format!("ai-sessions: not restored, @ai-restore-claude-rc is off: {}", describe(e)));
                 if !srv.ext.ai.held.iter().any(|h| h.key() == e.key()) {
                     srv.ext.ai.held.push(e.clone());
                 }
@@ -453,14 +453,14 @@ fn restore(srv: &mut Server, entries: &[Entry], dry_run: bool) -> (Vec<String>, 
         windows.entry((e.session.clone(), e.window_index)).or_default().push(e);
     }
     let (mut done, mut errors) = (Vec::new(), Vec::new());
-    for (_, mut group) in windows {
-        group.sort_by_key(|e| e.pane_index);
+    // (each group is in pane order, as `sorted` is)
+    for group in windows.into_values() {
         let option = |name: &str| srv.opts_session.get(name).map(str::to_string);
         let commands: Vec<(&Entry, String)> = group.iter().filter_map(|e| Some((*e, snapshot::resume_command(e.agent, e.session_id.as_deref(), &e.args, option)?))).collect();
         if commands.is_empty() {
             continue;
         }
-        let line = |e: &Entry, cmd: &str| format!("{}:{}.{} {} {} {}: {cmd}", e.session, e.window_index, e.pane_index, e.agent.name(), e.session_id.as_deref().unwrap_or("-"), e.cwd);
+        let line = |e: &Entry, cmd: &str| format!("{}: {cmd}", describe(e));
         if dry_run {
             done.extend(commands.iter().map(|(e, c)| line(e, c)));
             continue;
@@ -483,11 +483,6 @@ fn restore(srv: &mut Server, entries: &[Entry], dry_run: bool) -> (Vec<String>, 
         }
     }
     (done, errors)
-}
-
-/// The entries of what runs now (the agents last found).
-fn entries_now(srv: &Server) -> Vec<Entry> {
-    entries(srv)
 }
 
 /// Runs a command as the configuration would (no client), and the pane it made.
@@ -581,7 +576,7 @@ pub fn command(srv: &mut Server, name: &str, o: &Opts, ctx: &mut Ctx) -> Option<
         "ai-list" => {
             let mut out = format!("snapshot: {shown}\n");
             for e in entries(srv) {
-                out.push_str(&format!("{}:{}.{} {} {} {}", e.session, e.window_index, e.pane_index, e.agent.name(), e.session_id.as_deref().unwrap_or("-"), e.cwd));
+                out.push_str(&describe(&e));
                 for word in &e.args {
                     out.push(' ');
                     out.push_str(word);
@@ -639,7 +634,12 @@ pub fn command(srv: &mut Server, name: &str, o: &Opts, ctx: &mut Ctx) -> Option<
 /// The agent last found in a pane (claude, claude-rc, codex or agy), for ext-ai-agents.
 #[cfg_attr(not(feature = "ext-ai-agents"), allow(dead_code))]
 pub(crate) fn pane_agent(srv: &Server, pane: PaneId) -> Option<&'static str> {
-    srv.ext.ai.found.get(&pane).filter(|f| srv.panes.get(&f.pane).is_some_and(|p| p.generation == f.generation)).map(|f| f.agent.name())
+    found(srv, pane).map(|f| f.agent.name())
+}
+
+/// What was last found in `pane`, unless it was respawned since.
+fn found(srv: &Server, pane: PaneId) -> Option<&detect::Found> {
+    srv.ext.ai.found.get(&pane).filter(|f| srv.panes.get(&f.pane).is_some_and(|p| p.generation == f.generation))
 }
 
 /// When a screen that had output is to be read (at most every so often), for
@@ -656,7 +656,7 @@ pub(crate) fn json_string(s: &str) -> String {
 /// `#{pane_ai_agent}` (claude, claude-rc, codex, agy or empty), `#{pane_ai_session_id}` and
 /// `#{pane_ai_args}` (the options kept of its command line).
 pub fn format_var(srv: &Server, name: &str, pane: Option<PaneId>) -> Option<String> {
-    let found = || pane.and_then(|p| srv.ext.ai.found.get(&p)).filter(|f| srv.panes.get(&f.pane).is_some_and(|p| p.generation == f.generation));
+    let found = || pane.and_then(|p| found(srv, p));
     match name {
         "pane_ai_agent" => Some(found().map(|f| f.agent.name().to_string()).unwrap_or_default()),
         "pane_ai_session_id" => Some(found().and_then(|f| f.session_id.clone()).unwrap_or_default()),
@@ -732,10 +732,10 @@ mod tests {
     #[test]
     fn options_say_off() {
         for v in ["off", "OFF", " no", "false", "0", "none"] {
-            assert!(off(Some(v)), "{v}");
+            assert!(super::super::is_off(Some(v)), "{v}");
         }
         for v in [None, Some("on"), Some(""), Some("1")] {
-            assert!(!off(v), "{v:?}");
+            assert!(!super::super::is_off(v), "{v:?}");
         }
     }
 }

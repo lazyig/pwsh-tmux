@@ -453,18 +453,24 @@ fn ai_state_is_derived_or_set() {
     assert_eq!(ag.fmt(&ag.me, "#{ai_state}"), "waiting");
 }
 
-/// A fake Claude Code that writes its session record as Claude Code does and then keeps
-/// printing (as Claude Code's spinner does while it works).
+/// `<dir>/claude`: a fake Claude Code that writes its session record as Claude Code does
+/// and then runs `body`.
+#[cfg(target_os = "linux")]
+fn fake_claude(ag: &Ag, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let record = "mkdir -p \"$HOME/.claude/sessions\"\nprintf '{\"pid\":%d,\"sessionId\":\"%s\",\"cwd\":\"%s\",\"kind\":\"interactive\",\"status\":\"busy\"}' $$ abcd-1234 \"$PWD\" > \"$HOME/.claude/sessions/$$.json\"\n";
+    let path = ag.dir.join("claude");
+    std::fs::write(&path, format!("#!/bin/sh\n{record}{body}")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// A fake Claude Code that keeps printing (as Claude Code's spinner does while it works).
 #[cfg(target_os = "linux")]
 #[test]
 fn an_agent_with_output_is_working() {
-    use std::os::unix::fs::PermissionsExt;
     let ag = Ag::new("agents-working");
-    let script = "#!/bin/sh\nmkdir -p \"$HOME/.claude/sessions\"\nprintf '{\"pid\":%d,\"sessionId\":\"%s\",\"cwd\":\"%s\",\"kind\":\"interactive\",\"status\":\"busy\"}' $$ abcd-1234 \"$PWD\" > \"$HOME/.claude/sessions/$$.json\"\nwhile :; do echo thinking; sleep 0.3; done\n";
-    let path = ag.dir.join("claude");
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let p = ag.spawn(&[&path.to_string_lossy()]);
+    let p = ag.spawn(&[&fake_claude(&ag, "while :; do echo thinking; sleep 0.3; done\n")]);
     let start = Instant::now();
     while ag.fmt(&p, "#{ai_agent} #{ai_state}") != "claude working" {
         assert!(start.elapsed() < Duration::from_secs(40), "{}", ag.fmt(&p, "#{ai_agent} #{ai_state}"));
@@ -481,17 +487,15 @@ fn an_agent_with_output_is_working() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_agent_at_a_permission_prompt_waits_for_its_user() {
-    use std::os::unix::fs::PermissionsExt;
     let ag = Ag::new("agents-prompt");
     let prompt = "printf '\\033[2J\\033[H Bash command\\n\\n   rm -rf build\\n\\n Do you want to proceed?\\n \\342\\235\\257 1. Yes\\n   2. No, and tell Claude what to do differently (esc)\\n\\n Esc to cancel\\n'";
     let answered = "printf '\\033[2J\\033[H done, removed\\n\\342\\235\\257 \\n  ? for shortcuts\\n'";
-    let mut script = "#!/bin/sh\nmkdir -p \"$HOME/.claude/sessions\"\nprintf '{\"pid\":%d,\"sessionId\":\"%s\",\"cwd\":\"%s\",\"kind\":\"interactive\",\"status\":\"busy\"}' $$ abcd-1234 \"$PWD\" > \"$HOME/.claude/sessions/$$.json\"\n".to_string();
+    let mut script = String::new();
     for (step, shows) in [("ask", prompt), ("answer", answered), ("again", prompt)] {
         script.push_str(&format!("while [ ! -e {step} ]; do sleep 0.1; done\n{shows}\n"));
     }
     script.push_str("exec sleep 600\n");
-    std::fs::write(ag.dir.join("claude"), script).unwrap();
-    std::fs::set_permissions(ag.dir.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    fake_claude(&ag, &script);
     ag.ctx.ok(&["set", "-g", "@bells", "0"]);
     ag.ctx.ok(&["set-hook", "-g", "alert-bell", "set -gF @bells '#{e|+:#{@bells},1}'"]);
     ag.ctx.ok(&["new-window", "-d", "-t", "w:2", "-c", &ag.dir.to_string_lossy(), "./claude"]);
