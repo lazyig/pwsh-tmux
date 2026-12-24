@@ -57,6 +57,14 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.5.15 is for the `tmux-ext-*` builds and shows where AI agents are rather than
+how many: catppuccin's window tabs mark a window whose agent waits for you (peach) or works
+(blue), from the new window format `#{window_ai_state}` (`@pwsh_tmux_ai_window_mark` for
+configurations with their own tab text), and the `ai` status module lists the windows
+where agents wait (`#{ai_waiting_where}`, such as `bg:1 shared:2`) and is hidden while none
+does. The status line is also drawn again when an agent that waited or worked leaves its
+pane.
+
 Version 0.5.14 resolves `-t` as the target kind each command takes in tmux:
 `switch-client -t name` goes to the session even when the current session has a window of
 that name, `next-window`, `previous-window` and `last-window` take a session, `setw -t 1`
