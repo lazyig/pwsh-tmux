@@ -73,7 +73,8 @@ tmux's default, 0. The list is `DEFAULTS` in `src/ext/defaults.rs`.
 
 - A target `move-window` takes (an index, a window, `session:`, `session:index`, a unique
   start of a session's name) does what `move-window` does; it is run as that command.
-- `name:` or `name:index`, where no session `name` can be found, makes the session: it
+- `name:` or `name:index`, where no session `name` can be found, or a bare `name` that is
+  neither a window of the current session nor a session, makes the session: it
   holds the moved window alone, at that index or `base-index`, starts in the window's
   active pane's directory, and the client switches to it and says
   `created session 'name' and moved window N there`. `=name:` looks for that exact name
@@ -83,9 +84,10 @@ tmux's default, 0. The list is `DEFAULTS` in `src/ext/defaults.rs`.
   the other, or at most two edits apart for names of three characters or more), a menu
   offers them first, closest first (keys `1`-`9`: move there and switch), then
   `Create session 'name'` (`n`). `q` or Escape cancels.
-- A new name needs its `:`. Without it the word is a window of the current session, or an
-  existing session, as in tmux. Every other error is `move-window`'s, among them patterns
-  (`*`, `?`) and `$` ids that match nothing.
+- A bare word that is a window of the current session, or an existing session, is what it
+  is in tmux (a window's index in use is `move-window`'s error); an index, a token (`!`,
+  `^`, `$`, `+`, `-`, `{last}`...), an id or a pane is never a name. Every other error is
+  `move-window`'s, among them patterns (`*`, `?`) and `$` ids that match nothing.
 - As with `move-window` at this prompt, a name with `'` cannot be typed there (from a
   command line or a script it can).
 

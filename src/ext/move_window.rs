@@ -73,10 +73,19 @@ fn run(srv: &mut Server, o: &Opts, ctx: &mut Ctx) -> Result<Flow, String> {
 }
 
 /// The session name and window index of a -t that names a session which may be made:
-/// `name:` or `name:index` (`=` before the name is dropped). Not a `$` id, a pattern or
-/// a name new-session refuses.
+/// `name:` or `name:index` (`=` before the name is dropped), or a bare `name` that found
+/// neither a window nor a session (cmd_find_get_window tries both). Not a `$` id, a
+/// pattern, a window token or number, or a name new-session refuses.
 fn new_session(target: &str) -> Option<(&str, Option<u32>)> {
-    let (session, window) = target.split_once(':')?;
+    let Some((session, window)) = target.split_once(':') else {
+        // a bare word: an index, a token (!, ^, $, +, -, {last}...), an id or a pane are
+        // window targets, not names
+        let bare = !target.trim().is_empty()
+            && !target.starts_with(['=', '!', '^', '$', '@', '%', '+', '-', '{', '~'])
+            && !target.contains('.')
+            && !target.bytes().all(|b| b.is_ascii_digit());
+        return (bare && !target.contains(['*', '?']) && check_name(target)).then_some((target, None));
+    };
     let session = session.strip_prefix('=').unwrap_or(session);
     // no pane (find_index's "can't specify pane here")
     let (window, pane) = window.split_once('.').unwrap_or((window, ""));
@@ -298,7 +307,8 @@ mod tests {
         assert_eq!(new_session("new:"), Some(("new", None)));
         assert_eq!(new_session("=my session:3"), Some(("my session", Some(3))));
         assert_eq!(new_session("a#'\"b:"), Some(("a#'\"b", None)));
-        for t in ["new", "3", ":3", "=:", "$9:", "a*:", "new:name", "new:+1", "new:99999999999", "new:.1", "a\x01:"] {
+        assert_eq!(new_session("new"), Some(("new", None)));
+        for t in ["3", ":3", "=new", "!", "^", "$", "+1", "-", "{last}", "@3", "%1", "new.1", "a*", ""," ", "~x", "=:", "$9:", "a*:", "new:name", "new:+1", "new:99999999999", "new:.1", "a\x01:"] {
             assert_eq!(new_session(t), None, "{t:?}");
         }
     }

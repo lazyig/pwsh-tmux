@@ -105,7 +105,6 @@ mod on {
         // the errors are move-window's, and nothing is made
         for args in [
             ["-s", "a:1", "-t", "project:1"],
-            ["-s", "a:1", "-t", "nope"],
             ["-s", "a:1", "-t", "nope:name"],
             ["-s", "a:1", "-t", "nope:+1"],
             ["-s", "a:1", "-t", "no*:"],
@@ -145,6 +144,12 @@ mod on {
         term.wait_screen("the message", |s| s.contains("reated session 'last one' and moved window 7 there"));
         assert_eq!(windows(&ctx, "last one"), "7:two\n");
         assert_eq!(sessions(&ctx), ["last one", "w"]);
+
+        // a bare name that is no window and no session (cmd_find_get_window found nothing)
+        type_target(&term, "bare");
+        client_on(&ctx, "bare", "two");
+        term.wait_screen("the message", |s| s.contains("reated session 'bare' and moved window 1 there"));
+        assert_eq!(sessions(&ctx), ["bare", "w"]);
     }
 
     #[test]
