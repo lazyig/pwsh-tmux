@@ -4433,10 +4433,20 @@ fn c_c_stops_a_panes_program() {
     args.extend(sleep_argv("100"));
     ctx.ok(&args);
     ctx.ok(&["set", "-p", "-t", "c", "remain-on-exit", "on"]);
-    // let the program start before the key reaches it
+    // a key sent before the program has started does not reach it, and a busy machine can
+    // take longer than any fixed wait: send it again until the program has gone
     std::thread::sleep(std::time::Duration::from_secs(2));
-    ctx.ok(&["send-keys", "-t", "c", "C-c"]);
-    wait_for("pane dead after C-c", || ctx.fmt("c", "#{pane_dead}") == "1");
+    let mut sent = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    wait_for("pane dead after C-c", || {
+        if ctx.fmt("c", "#{pane_dead}") == "1" {
+            return true;
+        }
+        if sent.elapsed() >= std::time::Duration::from_secs(1) {
+            ctx.ok(&["send-keys", "-t", "c", "C-c"]);
+            sent = std::time::Instant::now();
+        }
+        false
+    });
 }
 
 #[test]

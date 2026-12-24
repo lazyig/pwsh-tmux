@@ -377,7 +377,8 @@ fn detach_attach_and_nesting() {
     // a detached client exits 0 (MSG_DETACH leaves client_exitval alone)
     let status = t.wait_exit_status();
     assert_eq!((status.exit_code(), status.signal()), (0, None));
-    assert!(t.raw_text().contains("[detached (from session d)]"));
+    // the reader can still be taking the last output when the client has exited
+    wait_for("the detach message", || t.raw_text().contains("[detached (from session d)]"));
     assert!(!ctx.ok(&["ls"]).contains("attached"));
     // the alternate screen is entered and left with terminfo's smcup and rmcup, which for
     // xterm-256color push and pop the window title (tty_start_tty, tty_stop_tty)
