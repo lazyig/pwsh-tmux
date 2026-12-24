@@ -280,7 +280,13 @@ fn waits(srv: &Server, p: &crate::server::Pane) -> bool {
 fn read_screens(srv: &mut Server, now: Instant) {
     let agent = |srv: &Server, pane: PaneId| super::ai_sessions::pane_agent(srv, pane).filter(|_| srv.panes.get(&pane).is_some_and(|p| p.dead.is_none()));
     let mut screens = std::mem::take(&mut srv.ext.agents.screens);
-    screens.retain(|pane, _| agent(srv, *pane).is_some());
+    let mut changed = false;
+    // (an agent that has gone no longer waits or works: the status line shows it)
+    screens.retain(|pane, s| {
+        let stays = agent(srv, *pane).is_some();
+        changed |= !stays && (s.asks || s.works);
+        stays
+    });
     for p in srv.panes.values().filter(|p| agent(srv, p.id).is_some()) {
         let unread = || Screen { generation: p.generation, asks: false, works: false, due: Some(now), read: None };
         let s = screens.entry(p.id).or_insert_with(unread);
@@ -288,7 +294,6 @@ fn read_screens(srv: &mut Server, now: Instant) {
             *s = unread();
         }
     }
-    let mut changed = false;
     for (&pane, s) in screens.iter_mut().filter(|(_, s)| s.due.is_some_and(|t| t <= now)) {
         let (Some(p), Some(name)) = (srv.panes.get(&pane), agent(srv, pane)) else { continue };
         // a frame being drawn: later
@@ -313,14 +318,18 @@ fn read_screens(srv: &mut Server, now: Instant) {
 /// every [`RECORDS_EVERY`].
 fn read_records(srv: &mut Server, now: Instant) {
     let mut records = std::mem::take(&mut srv.ext.agents.records);
-    records.retain(|&pane, _| !pane_records(srv, pane).is_empty() && srv.panes.get(&pane).is_some_and(|p| p.dead.is_none()));
+    let mut changed = false;
+    records.retain(|&pane, r| {
+        let stays = !pane_records(srv, pane).is_empty() && srv.panes.get(&pane).is_some_and(|p| p.dead.is_none());
+        changed |= !stays && r.status().is_some();
+        stays
+    });
     for p in srv.panes.values().filter(|p| p.dead.is_none()) {
         let paths = pane_records(srv, p.id);
         if !paths.is_empty() {
             records.entry(p.id).or_default().set(paths);
         }
     }
-    let mut changed = false;
     if !records.is_empty() && srv.ext.agents.records_due.is_none_or(|t| t <= now) {
         for r in records.values_mut() {
             let was = r.status();
