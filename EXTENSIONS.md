@@ -194,7 +194,7 @@ waits for you, `󰔟` in blue while one works, nothing while they are idle. The 
 format `@pwsh_tmux_ai_window_mark`; a window text of your own shows it with
 `#{E:@pwsh_tmux_ai_window_mark}`, for example
 `set -g @catppuccin_window_text " #{E:@pwsh_tmux_ai_window_mark}#W"`, and
-`set -g @pwsh_tmux_ai_window_mark ""` leaves it out.
+`set -g @pwsh_tmux_ai_window_mark ""` leaves it out (it is a format, so a word such as `off` would be shown, unlike `@pwsh_tmux_theme`).
 
 The theme also has a status module of pwsh-tmux's own, `ai`, built from catppuccin's
 module template (`pwsh-tmux-builtin:/catppuccin/status/ai.conf`): an icon and the windows
