@@ -1016,8 +1016,7 @@ impl Server {
                 let wid = id.parse::<WinId>().ok()?;
                 return self.best_link(wid, Some(sid)).map(|l| l.1);
             }
-            let w = if exact_window { format!("={w}") } else { w.to_string() };
-            self.find_window_in(sid, &w, ctx).ok()
+            self.find_window_in(sid, w, exact_window, ctx).ok()
         };
         // cmd_find_get_pane_with_window
         let pane_in = |t: Target, p: &str| -> Option<Target> {
@@ -1239,7 +1238,10 @@ impl Server {
         idx
     }
 
-    fn find_window_in(&self, sid: SessId, w: &str, ctx: &Ctx) -> Result<u32, String> {
+    /// cmd_find_get_window_with_session. `exact` is CMD_FIND_EXACT_WINDOW, from a `=`
+    /// which cmd_find_target has removed from a window part: a `=` still here is part of
+    /// the name (a pane target, which keeps its `=`, is tried as a window too).
+    fn find_window_in(&self, sid: SessId, w: &str, exact: bool, ctx: &Ctx) -> Result<u32, String> {
         let s = &self.sessions[&sid];
         let keys: Vec<u32> = s.links.keys().copied().collect();
         let pos = keys.iter().position(|&k| k == s.active).unwrap_or(0);
@@ -1248,6 +1250,7 @@ impl Server {
             keys[((pos as i64 + n).rem_euclid(len)) as usize]
         };
         let r = match w {
+            _ if exact => None,
             "" => Some(s.active),
             "{start}" | "^" => keys.first().copied(),
             "{end}" | "$" => keys.last().copied(),
@@ -1260,37 +1263,32 @@ impl Server {
         if let Some(i) = r {
             return Ok(i);
         }
-        if let Some(n) = w.strip_prefix('+').and_then(|n| n.parse::<i64>().ok()) {
-            return Ok(offset(n));
-        }
-        if let Some(n) = w.strip_prefix('-').and_then(|n| n.parse::<i64>().ok()) {
-            return Ok(offset(-n));
-        }
-        let exact = w.strip_prefix('=');
-        let w2 = exact.unwrap_or(w);
-        if let Ok(i) = w2.parse::<u32>() {
-            if s.links.contains_key(&i) {
-                return Ok(i);
+        if !exact {
+            if let Some(n) = w.strip_prefix('+').and_then(|n| n.parse::<i64>().ok()) {
+                return Ok(offset(n));
             }
-            if exact.is_some() {
-                return err(format!("can't find window: {w}"));
+            if let Some(n) = w.strip_prefix('-').and_then(|n| n.parse::<i64>().ok()) {
+                return Ok(offset(-n));
             }
         }
-        if let Some(id) = w2.strip_prefix('@').and_then(|i| i.parse::<WinId>().ok()) {
+        if let Some(i) = w.parse::<u32>().ok().filter(|i| s.links.contains_key(i)) {
+            return Ok(i);
+        }
+        if let Some(id) = w.strip_prefix('@').and_then(|i| i.parse::<WinId>().ok()) {
             return s.links.iter().find(|(_, x)| **x == id).map(|(i, _)| *i).ok_or_else(|| format!("can't find window: {w}"));
         }
-        let named: Vec<u32> = s.links.iter().filter(|(_, wid)| self.windows[wid].name == w2).map(|(i, _)| *i).collect();
+        let named: Vec<u32> = s.links.iter().filter(|(_, wid)| self.windows[wid].name == w).map(|(i, _)| *i).collect();
         if named.len() == 1 {
             return Ok(named[0]);
         }
         if named.len() > 1 {
             return err(format!("more than one window: {w}"));
         }
-        if exact.is_none() {
+        if !exact {
             let m: Vec<u32> = s
                 .links
                 .iter()
-                .filter(|(_, wid)| self.windows[wid].name.starts_with(w2) || fnmatch(w2, &self.windows[wid].name))
+                .filter(|(_, wid)| self.windows[wid].name.starts_with(w) || fnmatch(w, &self.windows[wid].name))
                 .map(|(i, _)| *i)
                 .collect();
             if m.len() == 1 {

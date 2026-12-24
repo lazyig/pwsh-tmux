@@ -1774,6 +1774,34 @@ fn cmd_find_errors_and_canfail_targets() {
 }
 
 #[test]
+fn an_exact_name_without_a_colon_is_no_pane_target() {
+    // cmd_find_target removes `=` from the session and window parts only, so a pane
+    // target of `=name` is looked up with its `=` as a pane, a window and a session
+    let ctx = Ctx::new("eq-pane-target");
+    ctx.ok(&["new-session", "-d", "-s", "tab", "-n", "other", "sleep 100"]);
+    // made last, so the current session: it has a window named like the other session
+    ctx.ok(&["new-session", "-d", "-s", "s0", "-n", "tab", "sleep 100"]);
+    let at = |t: &str| ctx.ok(&["display-message", "-p", "-t", t, "[#S:#W]"]);
+    // a bare name is a window of the current session before it is a session
+    assert_eq!(at("tab"), "[s0:tab]\n");
+    // the `=` is not removed, so neither that window nor the session is found
+    assert_eq!(at("=tab"), "[:]\n");
+    assert_eq!(ctx.fails(&["select-pane", "-t", "=tab"]).trim(), "can't find pane: =tab");
+    assert_eq!(ctx.fails(&["set-option", "-t", "=tab", "destroy-unattached", "on"]).trim(), "no such session: =tab");
+    ctx.ok(&["set-option", "-t", "=tab:", "destroy-unattached", "off"]);
+    assert_eq!(ctx.ok(&["show-options", "-v", "-t", "tab:", "destroy-unattached"]), "off\n");
+    // a window target does lose it: an exact window name, then a session
+    ctx.ok(&["set-window-option", "-t", "=tab", "@at", "window"]);
+    assert_eq!(ctx.ok(&["show-options", "-wqv", "-t", "s0:tab", "@at"]), "window\n");
+    ctx.ok(&["rename-window", "-t", "s0:tab", "tabby"]);
+    ctx.ok(&["set-window-option", "-t", "=tab", "@at", "session"]);
+    assert_eq!(ctx.ok(&["show-options", "-wqv", "-t", "tab:other", "@at"]), "session\n");
+    // a window whose name starts with `=` is found by it
+    ctx.ok(&["new-window", "-d", "-t", "s0:", "-n", "=x", "sleep 100"]);
+    assert_eq!(at("=x"), "[s0:=x]\n");
+}
+
+#[test]
 fn a_bare_name_target_has_the_kind_of_the_command() {
     let ctx = Ctx::new("eq-kinds");
     ctx.ok(&["new-session", "-d", "-s", "tab", "-n", "one", "sleep 100"]);
