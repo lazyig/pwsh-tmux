@@ -475,6 +475,69 @@ fn an_agent_with_output_is_working() {
     assert_eq!(ag.fmt(&p, "#{ai_state}"), "waiting");
 }
 
+/// A fake Claude Code at a permission prompt: its screen says it waits, with no hook and
+/// over a hook's `working` or `idle`; once the prompt is answered (its output and input
+/// box in its place) it does not.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_at_a_permission_prompt_waits_for_its_user() {
+    use std::os::unix::fs::PermissionsExt;
+    let ag = Ag::new("agents-prompt");
+    let prompt = "printf '\\033[2J\\033[H Bash command\\n\\n   rm -rf build\\n\\n Do you want to proceed?\\n \\342\\235\\257 1. Yes\\n   2. No, and tell Claude what to do differently (esc)\\n\\n Esc to cancel\\n'";
+    let answered = "printf '\\033[2J\\033[H done, removed\\n\\342\\235\\257 \\n  ? for shortcuts\\n'";
+    let mut script = "#!/bin/sh\nmkdir -p \"$HOME/.claude/sessions\"\nprintf '{\"pid\":%d,\"sessionId\":\"%s\",\"cwd\":\"%s\",\"kind\":\"interactive\",\"status\":\"busy\"}' $$ abcd-1234 \"$PWD\" > \"$HOME/.claude/sessions/$$.json\"\n".to_string();
+    for (step, shows) in [("ask", prompt), ("answer", answered), ("again", prompt)] {
+        script.push_str(&format!("while [ ! -e {step} ]; do sleep 0.1; done\n{shows}\n"));
+    }
+    script.push_str("exec sleep 600\n");
+    std::fs::write(ag.dir.join("claude"), script).unwrap();
+    std::fs::set_permissions(ag.dir.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ag.ctx.ok(&["set", "-g", "@bells", "0"]);
+    ag.ctx.ok(&["set-hook", "-g", "alert-bell", "set -gF @bells '#{e|+:#{@bells},1}'"]);
+    ag.ctx.ok(&["new-window", "-d", "-t", "w:2", "-c", &ag.dir.to_string_lossy(), "./claude"]);
+    let p = ag.fmt("w:2", "#{pane_id}");
+    let state = || ag.fmt(&p, "#{ai_state}");
+    let bells = || ag.ctx.ok(&["show", "-gv", "@bells"]).trim().to_string();
+    let start = Instant::now();
+    while ag.fmt(&p, "#{ai_agent}") != "claude" {
+        assert!(start.elapsed() < Duration::from_secs(40), "not found");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_ne!(state(), "waiting");
+    // within a second, with slack for a loaded machine
+    let soon = |want: &str, is: bool| {
+        let start = Instant::now();
+        while (state() == want) != is {
+            assert!(start.elapsed() < Duration::from_secs(3), "{want} {is}: {}", state());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    ag.step("ask");
+    soon("waiting", true);
+    wait_for("the bell", || bells() == "1");
+    assert_eq!(ag.fmt("w:2", "#{window_bell_flag}"), "1");
+    assert_eq!(ag.fmt("w", "#{ai_waiting}"), "1");
+    assert_eq!(ag.ok(&["ai-next", "-p"]).trim(), p);
+    assert!(ag.ok(&["ai-ls"]).lines().any(|l| l.starts_with(&format!("{p}\t")) && l.contains("\tclaude\twaiting\t")));
+    // over what a hook said before the prompt; what else @ai_state says stays
+    for (set, shown) in [("working", "waiting"), ("idle", "waiting"), ("waiting", "waiting"), ("done", "done"), ("other", "other")] {
+        ag.ctx.ok(&["set", "-p", "-t", &p, "@ai_state", set]);
+        assert_eq!(state(), shown, "@ai_state {set}");
+    }
+    ag.ctx.ok(&["set", "-p", "-t", &p, "@ai_state", "working"]);
+    std::thread::sleep(Duration::from_millis(1500));
+    // once a transition: `done` and `other` left the state, `working` returned to it
+    assert_eq!(bells(), "2");
+    ag.step("answer");
+    soon("waiting", false);
+    assert_eq!(state(), "working");
+    assert_eq!(ag.fmt("w", "#{ai_waiting}"), "0");
+    ag.ctx.ok(&["set", "-pu", "-t", &p, "@ai_state"]);
+    ag.step("again");
+    soon("waiting", true);
+    wait_for("the bell again", || bells() == "3");
+}
+
 #[test]
 fn a_pane_that_starts_waiting_rings_its_window_once() {
     let ag = Ag::new("agents-bell");

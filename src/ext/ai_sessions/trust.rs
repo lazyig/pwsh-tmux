@@ -112,15 +112,8 @@ pub fn screen_lines(screen: &vt100::Screen) -> Vec<String> {
     out
 }
 
-/// Whether a pane's screen asks to trust a folder, in either form.
-#[cfg_attr(not(feature = "ext-ai-agents"), allow(dead_code))]
-pub fn asks(screen: &vt100::Screen) -> bool {
-    let lines = screen_lines(screen);
-    dialog(&lines).is_some() || prompt(&lines).is_some()
-}
-
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The dialog's screen for `folder`, the cursor on option `on` (0: No, 1: Yes), with

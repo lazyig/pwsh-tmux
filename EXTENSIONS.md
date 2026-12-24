@@ -566,27 +566,41 @@ by mistake, it is **not a security boundary**.
 `#{ai_agent}` is the agent found in the pane (`claude`, `claude-rc`, `codex`, `agy`, as
 `#{pane_ai_agent}`; found by ext-ai-sessions every 5 seconds). `#{ai_state}` is
 
-1. the pane option `@ai_state` when it is set and not empty: the agent's own hooks say
-   what it does (below), and that wins;
-2. else `done` when the pane is dead;
-3. `waiting` when the Claude Code found in the pane (`claude` or `claude-rc`) asks to
-   trust its folder at the bottom of the screen, with its "Trust this folder?" dialog or
-   its `Trust <directory>? [y/N]` line (no hook runs before it is answered);
-4. `working` when an agent was found in the pane and it had output in the last 3 seconds
-   (an agent's spinner);
-5. `idle` otherwise.
+1. `waiting` when the screen of the agent found in a live pane shows that it waits for
+   you (below), also over an `@ai_state` of `working` or `idle`: a hook comes late or not
+   at all, and the screen is what you see;
+2. else the pane option `@ai_state` when it is set and not empty: the agent's own hooks
+   say what it does (below);
+3. else `done` when the pane is dead;
+4. else `working` when an agent was found in the pane and it had output in the last 3
+   seconds (an agent's spinner);
+5. else `idle`.
 
-For 3, the screen of a pane running Claude Code is read after it had output, at most every
-300 ms. The dialog is recognised by its title, its "Yes, I trust this folder" option and
-its "enter to confirm" footer. A claude not found (one started without `--resume` or
-`--session-id`, still at the dialog, has written no record) is not shown.
+For 1, no hook is needed. The visible screen (not the history, and not what copy mode
+shows) of a pane with an agent is read after it had output, at most every 300 ms, and
+these are recognised at the bottom of it:
+
+| Agent | UIs |
+| --- | --- |
+| `claude`, `claude-rc` (2.1.357) | permission prompts (Bash, edit, create, fetch, MCP tools and the rest), AskUserQuestion and its page that submits the answers, plan approval, an MCP server's request for input, the folder trust dialog and `claude remote-control`'s `Trust <directory>? [y/N]` |
+| `codex` (0.169.0) | approval of a command, edits, permissions, network access or a tool, its questions, folder trust |
+| `agy` (1.5.20) | permission prompts, questions, project trust |
+
+Each needs two parts of the UI together (the question or the footer's key hints, and the
+chosen option), with nothing but a footer below them, so a prompt that a reply or a
+transcript only quotes above the agent's input box is not one. **The texts are the
+agents' own and can change with any version**: a prompt worded anew is not seen (the
+pane stays `working` or `idle`) until pwsh-tmux follows. Menus you open yourself
+(`/model` and the like) are not waiting, and neither is a question in the plain text of a
+reply. An agent not found (a new one that has written no record yet, such as a claude at
+its trust dialog started without `--resume` or `--session-id`) is not looked at.
 
 `#{ai_agents}` is how many live panes have an agent (found, or with `@ai_state` set), and
 `#{ai_working}`, `#{ai_waiting}`, `#{ai_idle}` how many of them have that `#{ai_state}`;
 ext-catppuccin shows them on the status line.
 
-Otherwise `waiting` comes only from `@ai_state`. When a pane starts waiting (an
-`@ai_state` is seen right after the command that sets it) its window gets a bell, once, through
+When a pane starts waiting, by its screen or by `@ai_state` (seen right after the command
+that sets it), its window gets a bell, once, through
 tmux's alerts: `monitor-bell`, `bell-action`, `visual-bell`, the `alert-bell` hook and
 `#{window_bell_flag}` apply, and `#{window_flags}` shows `!`. catppuccin's window tabs
 (ext-catppuccin) give every part its own colours, so `window-status-bell-style` does not

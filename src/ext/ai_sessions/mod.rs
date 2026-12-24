@@ -32,7 +32,7 @@ mod json;
 mod launch;
 mod procs;
 mod snapshot;
-mod trust;
+pub(crate) mod trust;
 
 use crate::opts::Opts;
 use crate::server::{Ctx, Flow, PaneId, Server, SessId};
@@ -642,10 +642,10 @@ pub(crate) fn pane_agent(srv: &Server, pane: PaneId) -> Option<&'static str> {
     srv.ext.ai.found.get(&pane).filter(|f| srv.panes.get(&f.pane).is_some_and(|p| p.generation == f.generation)).map(|f| f.agent.name())
 }
 
-/// Whether the screen of a pane running Claude Code asks to trust its folder, and when a
-/// screen that had output is to be read (at most every so often), for ext-ai-agents.
+/// When a screen that had output is to be read (at most every so often), for
+/// ext-ai-agents.
 #[cfg_attr(not(feature = "ext-ai-agents"), allow(unused_imports))]
-pub(crate) use self::{answer::next_read, trust::asks as asks_trust};
+pub(crate) use self::answer::next_read;
 
 /// `s` as a JSON string, quotes included.
 #[cfg_attr(not(feature = "ext-ai-agents"), allow(dead_code))]
