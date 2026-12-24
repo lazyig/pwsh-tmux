@@ -178,8 +178,8 @@ catppuccin's own default is `#T`, the pane title, also with the plugin in tmux: 
 renamed by `automatic-rename`, `rename-window` or `new-window -n` looks the same, the tab
 shows the host name or the shell's title when nothing else set one (on Windows the full
 path of powershell.exe), and a program that sends an APC string (a kitty graphics query,
-`Gi=31,...`) puts it in the tab, as that is a title in tmux. For catppuccin's own, or just
-the names:
+`Gi=31,...`) puts it in the tab, as that is a title in tmux (`#{pane_program_title}` is
+empty for such a title). For catppuccin's own, or just the names:
 
 ```
 set -g @catppuccin_window_text " #T"

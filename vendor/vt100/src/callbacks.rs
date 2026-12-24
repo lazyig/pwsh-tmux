@@ -32,6 +32,11 @@ pub trait Callbacks {
     fn set_pane_title(&mut self, screen: &mut crate::Screen, title: &[u8], _raw: &[u8]) {
         self.set_window_title(screen, title);
     }
+    /// The APC title among [`set_pane_title`](Self::set_pane_title)'s, for one that
+    /// tells them apart.
+    fn set_apc_title(&mut self, screen: &mut crate::Screen, title: &[u8], raw: &[u8]) {
+        self.set_pane_title(screen, title, raw);
+    }
     /// RIS (ESC c) reset the screen.
     fn reset(&mut self, _: &mut crate::Screen) {}
     /// ESC k name ST (screen's window name), already checked and cleaned as tmux does.

@@ -97,6 +97,32 @@ fn a_tab_shows_a_given_name_else_a_programs_title_else_the_automatic_name() {
     assert_eq!(plain.fmt("a", "[#{pane_program_title}]"), "[]");
 }
 
+/// A title an APC string set (a kitty graphics query leaves one) is not a program's: the
+/// tab keeps the window's name until a program sets a title.
+#[cfg(unix)]
+#[test]
+fn an_apc_title_is_not_a_programs() {
+    let ctx = Ctx::with_ext("ctp-apc");
+    ctx.ok(&["new-session", "-d", "-s", "a"]);
+    let script = "printf '\\033]2;A task\\007'; while [ ! -e \"$1\" ]; do sleep 0.1; done; printf '\\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\\033\\\\'; while [ ! -e \"$2\" ]; do sleep 0.1; done; printf '\\033]2;Next task\\007'; sleep 600";
+    let steps: Vec<String> = ["apc", "osc"].iter().map(|s| std::env::temp_dir().join(format!("pwsh-tmux-ext-ctp-apc-{s}-{}", std::process::id())).to_string_lossy().into_owned()).collect();
+    for s in &steps {
+        let _ = std::fs::remove_file(s);
+    }
+    ctx.ok(&["new-window", "-d", "-t", "a:5", "--", "sh", "-c", script, "sh", &steps[0], &steps[1]]);
+    let title = || ctx.fmt("a:5", "[#{pane_program_title}]");
+    wait_for("the title", || title() == "[A task]");
+    std::fs::write(&steps[0], "").unwrap();
+    wait_for("the APC title", || ctx.fmt("a:5", "#T").starts_with("Gi=31"));
+    assert_eq!(title(), "[]");
+    assert!(!ctx.fmt("a:5", "#{E:@catppuccin_window_text}").contains("Gi=31"));
+    std::fs::write(&steps[1], "").unwrap();
+    wait_for("the next title", || title() == "[Next task]");
+    for s in &steps {
+        let _ = std::fs::remove_file(s);
+    }
+}
+
 /// A title a program set and left when it ended is not the next program's (Unix: the
 /// shell is seen at its prompt as the pty's foreground process group; on Windows the
 /// PowerShell prompt marks of ext-defaults tell it).

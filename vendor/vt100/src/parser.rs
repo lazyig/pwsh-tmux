@@ -225,7 +225,7 @@ impl<CB: crate::Callbacks> Parser<CB> {
                 b']' => self.osc(&s, bel),
                 b'_' => {
                     if let Some(t) = clean_name(&s) {
-                        self.screen.callbacks.set_pane_title(&mut self.screen.screen, &t, &s);
+                        self.screen.callbacks.set_apc_title(&mut self.screen.screen, &t, &s);
                     }
                 }
                 b'k' => {

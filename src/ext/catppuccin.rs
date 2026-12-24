@@ -104,7 +104,7 @@ fn at_prompt(p: &Pane) -> bool {
 /// `#{pane_program_title}`: the pane's title while a program other than its shell runs
 /// and has set one ([`program_title`]), else empty. A title not set since its shell was
 /// last at its prompt is left from before (the shell's own, or one a program that ended
-/// left): it is not the running program's.
+/// left): it is not the running program's. Nor is one an APC string set.
 pub fn format_var(srv: &Server, name: &str, pane: Option<PaneId>) -> Option<String> {
     if name != "pane_program_title" {
         return None;
@@ -112,7 +112,10 @@ pub fn format_var(srv: &Server, name: &str, pane: Option<PaneId>) -> Option<Stri
     let title = pane.and_then(|id| Some((id, srv.panes.get(&id)?))).and_then(|(id, p)| {
         // (a title set by a command, select-pane -T, since the last read is new)
         let left = srv.ext.catppuccin.seen.get(&id).is_some_and(|s| s.title == p.title && s.at_prompt == Some(s.sets));
-        program_title(&p.title, &srv.host, &p.track.shell, at_prompt(p) || left).map(str::to_string)
+        // (one an APC string set, such as a kitty graphics query, is not a title a program
+        // gave itself)
+        let apc = p.parser.callbacks().apc_title.as_ref() == Some(&p.title);
+        program_title(&p.title, &srv.host, &p.track.shell, at_prompt(p) || left || apc).map(str::to_string)
     });
     Some(title.unwrap_or_default())
 }

@@ -178,6 +178,10 @@ pub struct PaneCb {
     /// ESC k name ST, for allow-rename.
     pub rename: Option<String>,
     pub current_title: String,
+    /// The last title, when an APC string set it (ext-catppuccin does not take that for a
+    /// program's title).
+    #[cfg(feature = "ext-catppuccin")]
+    pub apc_title: Option<String>,
     pub title_stack: VecDeque<String>,
     pub suppress_title: bool,
     pub cwd: Option<String>,
@@ -449,12 +453,23 @@ impl vt100::Callbacks for PaneCb {
     fn set_window_title(&mut self, screen: &mut vt100::Screen, title: &[u8]) {
         self.set_pane_title(screen, title, title);
     }
+    #[cfg(feature = "ext-catppuccin")]
+    fn set_apc_title(&mut self, screen: &mut vt100::Screen, title: &[u8], raw: &[u8]) {
+        self.set_pane_title(screen, title, raw);
+        if !self.suppress_title {
+            self.apc_title = Some(self.current_title.clone());
+        }
+    }
     fn set_pane_title(&mut self, _: &mut vt100::Screen, title: &[u8], raw: &[u8]) {
         if self.suppress_title {
             return;
         }
         let title = String::from_utf8_lossy(title).into_owned();
         self.current_title = title.clone();
+        #[cfg(feature = "ext-catppuccin")]
+        {
+            self.apc_title = None;
+        }
         // input_fire_pane_title_changed: the hook gets the title as sent (input.c:2726-2728)
         self.events.push(events::OutputEvent::Title(String::from_utf8_lossy(raw).into_owned()));
         self.title = Some(title);
