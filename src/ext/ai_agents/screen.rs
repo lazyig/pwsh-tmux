@@ -1,6 +1,8 @@
-//! Whether an agent's screen waits for its user: a permission prompt, a question with
-//! choices, a plan to approve, an MCP server's request or a trust question, at the bottom
-//! of the live screen. No hook is needed. A UI is taken only with two of its parts
+//! What an agent's screen says it does, from the bottom of the live screen: that it waits
+//! for its user (a permission prompt, a question with choices, a plan to approve, an MCP
+//! server's request or a trust question), or that it works (the line or footer it shows
+//! while a turn runs; for Claude Code only without a session record, which says it
+//! better). No hook is needed. A UI is taken only with two of its parts
 //! together (the question or the footer's key hints, and the option that is chosen), so
 //! that output which only mentions one is not.
 //!
@@ -156,6 +158,66 @@ pub fn waiting(agent: &str, rows: &[String]) -> bool {
         "claude" | "claude-rc" => trust::dialog(rows).is_some() || trust::prompt(rows).is_some() || claude(&Tail::of(rows)),
         "codex" => codex(&Tail::of(rows)),
         "agy" => agy(&Tail::of(rows)),
+        _ => false,
+    }
+}
+
+/// How many lines with text from the bottom a working line is looked for in (below it
+/// are queued messages, the input box and its footer).
+const LIVE: usize = 12;
+
+/// Claude Code: `esc to interrupt` in the footer (`\u{23f5}\u{23f5} accept edits on · esc to
+/// interrupt`), or in its spinner's line (`\u{273b} Thinking… (esc to interrupt)`).
+fn claude_works(lines: &[&str]) -> bool {
+    let rule = |l: &str| l.starts_with('\u{2500}');
+    let footer = (lines.len().saturating_sub(3)..lines.len()).any(|i| {
+        let l = lines[i];
+        l.contains("esc to interrupt")
+            && (l.starts_with(['\u{23f5}', '\u{23f8}']) || (l.trim_start_matches(['\u{2500}', ' ']).starts_with("esc to interrupt") && (rule(l) || i > 0 && rule(lines[i - 1]))))
+    });
+    footer
+        || lines.iter().any(|l| {
+            l.starts_with(['\u{b7}', '\u{2722}', '\u{2733}', '\u{2736}', '\u{273b}', '\u{273d}']) && l.contains('\u{2026}') && l.contains("esc to interrupt)")
+        })
+}
+
+/// Codex's status line, at the left edge: `\u{2022} Working (5s • esc to interrupt)` (its
+/// header changes with what it does, and more may follow).
+fn codex_works(rows: &[String]) -> bool {
+    rows.iter().rev().filter(|r| !r.trim().is_empty()).take(LIVE).any(|r| {
+        let Some(line) = r.strip_prefix(['\u{2022}', '\u{25e6}']).filter(|r| r.starts_with(' ')) else { return false };
+        line.split_once(" to interrupt)").and_then(|(head, _)| head.rsplit_once(" (")).is_some_and(|(_, time)| time.starts_with(|c: char| c.is_ascii_digit()) && time.contains("s \u{2022} "))
+    })
+}
+
+/// Antigravity: `Generating… (12s · esc to cancel)`, or the `esc to cancel` footer under
+/// its input box's border or with its spinner above (its dialogs' footers have neither,
+/// and idle it says `? for shortcuts`).
+fn agy_works(lines: &[&str]) -> bool {
+    let last = &lines[lines.len().saturating_sub(2)..];
+    if last.iter().any(|l| l.contains("? for shortcuts")) {
+        return false;
+    }
+    if lines.iter().any(|l| l.ends_with("esc to cancel)") && l.contains("\u{2026} (")) {
+        return true;
+    }
+    let rule = |l: &str| l.starts_with("\u{2500}\u{2500}\u{2500}");
+    let spinner = lines.iter().any(|l| l.strip_prefix(|c| ('\u{2801}'..='\u{28ff}').contains(&c)).is_some_and(|r| r.starts_with(' ')));
+    (lines.len().saturating_sub(2)..lines.len()).any(|i| {
+        let l = lines[i];
+        l.trim_start_matches(['\u{2500}', ' ']).starts_with("esc to cancel") && (spinner || rule(l) || i > 0 && rule(lines[i - 1]))
+    })
+}
+
+/// Whether the screen with these lines (wrapped rows joined) of a pane running `agent`
+/// shows that the agent works.
+pub fn working(agent: &str, rows: &[String]) -> bool {
+    let tail = Tail::of(rows);
+    let lines: Vec<&str> = tail.lines[tail.lines.len().saturating_sub(LIVE)..].iter().map(|l| l.text).collect();
+    match agent {
+        "claude" | "claude-rc" => claude_works(&lines),
+        "codex" => codex_works(rows),
+        "agy" => agy_works(&lines),
         _ => false,
     }
 }
@@ -404,6 +466,44 @@ mod tests {
         }
         assert!(waiting("claude", &crate::ext::ai_sessions::trust::tests::shown("/w", 0, " why")));
         assert!(waits("claude-rc", "$ claude rc\nTrust /w/p? [y/N] \n"));
+    }
+
+    const WORKS: [(&str, &str); 7] = [
+        ("claude", "⏺ Running the tests.\n\n✻ Thinking… (esc to interrupt)\n\n──────────\n❯ \n──────────\n  ? for shortcuts\n"),
+        ("claude", "──────────\n❯ \n──────────\n  ⏵⏵ accept edits on (shift+tab to cycle) · esc to interrupt\n"),
+        ("claude", "──────────\n❯ \n──────────\n  esc to interrupt\n"),
+        ("codex", "• Ran cargo build\n\n• Working (5s • esc to interrupt)\n\n› Explain this codebase\n\n  gpt-5 default · ~/w\n"),
+        ("codex", "◦ Fixing the parser (1m 02s • esc to interrupt) · 1 background terminal running\n\n› \n"),
+        ("agy", "  Reading the files.\n\n⣯ Generating...\n──────────\n > \n──────────\n esc to cancel                  Gemini 3 Pro\n"),
+        ("agy", "  Reading the files.\n\nThinking… (12s · esc to cancel)\n──────────\n > \n──────────\n"),
+    ];
+
+    #[test]
+    fn working_screens_are_known() {
+        for (agent, screen) in WORKS {
+            assert!(working(agent, &rows(screen)), "{agent}: {screen}");
+            assert!(working(agent, &rows(&format!("{screen}\n\n\n"))), "{agent}: {screen}");
+            // the turn ended: its reply and the input box followed
+            let after = format!("{screen}{}{INPUT}", "  done\n".repeat(12));
+            assert!(!working(agent, &rows(&after)), "{agent}: {after}");
+        }
+        for (agent, screen) in [
+            // one part alone, or quoted in a reply
+            ("claude", "  Press esc to interrupt a turn.\n──────────\n❯ \n──────────\n  ? for shortcuts\n"),
+            ("claude", "esc to interrupt\n❯ \n"),
+            ("codex", "  • Working (5s • esc to interrupt)\n› \n"),
+            ("codex", "• Press esc to interrupt)\n› \n"),
+            ("codex", "• Ran sleep (5s)\n› \n  ? for shortcuts\n"),
+            ("agy", "Thinking… (12s · esc to cancel)\n──────────\n > \n──────────\n ? for shortcuts\n"),
+            ("agy", "⣯ Generating...\n > \n"),
+            ("", "• Working (5s • esc to interrupt)\n"),
+        ] {
+            assert!(!working(agent, &rows(screen)), "{agent}: {screen}");
+        }
+        // a dialog's footer is not a working one
+        for (agent, screen) in ALL.iter().filter(|a| a.0 == "agy") {
+            assert!(!working(agent, &rows(screen)), "{agent}: {screen}");
+        }
     }
 
     /// A UI that is only shown: in a reply or a transcript, the agent's input box (or its

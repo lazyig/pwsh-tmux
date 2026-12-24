@@ -31,6 +31,8 @@ mod detect;
 mod json;
 mod launch;
 mod procs;
+#[cfg(feature = "ext-ai-agents")]
+mod record;
 mod snapshot;
 pub(crate) mod trust;
 
@@ -636,6 +638,15 @@ pub fn command(srv: &mut Server, name: &str, o: &Opts, ctx: &mut Ctx) -> Option<
 pub(crate) fn pane_agent(srv: &Server, pane: PaneId) -> Option<&'static str> {
     found(srv, pane).map(|f| f.agent.name())
 }
+
+/// The session records of `pane`'s Claude Code ([`detect::Found::records`]).
+#[cfg(feature = "ext-ai-agents")]
+pub(crate) fn pane_records(srv: &Server, pane: PaneId) -> &[PathBuf] {
+    found(srv, pane).map_or(&[], |f| &f.records)
+}
+
+#[cfg(feature = "ext-ai-agents")]
+pub(crate) use record::{Records, Status};
 
 /// What was last found in `pane`, unless it was respawned since.
 fn found(srv: &Server, pane: PaneId) -> Option<&detect::Found> {

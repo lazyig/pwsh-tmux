@@ -25,7 +25,7 @@
 mod screen;
 mod text;
 
-use super::ai_sessions::{next_read, trust};
+use super::ai_sessions::{next_read, pane_records, trust, Records, Status};
 use crate::opts::Opts;
 use crate::server::{ClientId, Ctx, Flow, PaneId, Queue, Server, WinId};
 use std::collections::{HashMap, HashSet};
@@ -56,8 +56,8 @@ pub const USAGE: [(&str, &str); 8] = [
     ("ai-wait", "[-i idle-seconds] [-p regex] [-T timeout] [-t target-pane]"),
 ];
 
-/// A pane whose agent had output this recently is `working`.
-const WORKING: Duration = Duration::from_secs(3);
+/// How often Claude Code's session records are looked at for a change.
+const RECORDS_EVERY: Duration = Duration::from_secs(1);
 
 /// The queue item `ai-run -w` adds after its output: closes the pane (unless -k).
 static CLOSE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::server::internal_mark("ext-ai-close"));
@@ -74,8 +74,12 @@ pub struct State {
     cursors: HashMap<(Option<PaneId>, PaneId), ReadPos>,
     /// Panes that waited for their user at the last look (pane, generation).
     waiting: HashSet<(PaneId, u32)>,
-    /// The screens of the panes running an agent, looked at for its questions.
+    /// The screens of the panes running an agent, looked at for what it does.
     screens: HashMap<PaneId, Screen>,
+    /// The session records of the panes running Claude Code, and when they are next
+    /// looked at.
+    records: HashMap<PaneId, Records>,
+    records_due: Option<Instant>,
 }
 
 /// What an agent's pane was last seen to show.
@@ -83,6 +87,8 @@ struct Screen {
     generation: u32,
     /// It waits for the user ([`screen::waiting`]).
     asks: bool,
+    /// It shows that it works ([`screen::working`]).
+    works: bool,
     /// When the screen is to be read (None: no output since it was).
     due: Option<Instant>,
     read: Option<Instant>,
@@ -220,25 +226,38 @@ pub fn client_waits(cmds: &[Vec<String>]) -> bool {
     })
 }
 
-/// `#{ai_state}` of a pane: `waiting` when its agent's screen asks its user something
-/// ([`screen::waiting`]), also over an `@ai_state` of `working` or `idle` (a hook comes
-/// late or not at all); else `@ai_state` when set (the agent's own hooks say it), else
-/// `done` for a dead pane, `working` when an agent was found in it that had output in the
-/// last few seconds, else `idle`.
+/// `#{ai_state}` of a pane: `waiting` when its agent's session record or screen says it
+/// waits for its user ([`waits`]); else `working` when they say it works ([`works`]),
+/// also over an `@ai_state` of `working` or `idle` (a hook comes late or not at all);
+/// else `@ai_state` when set (the agent's own hooks say it), else `done` for a dead pane,
+/// else `idle`.
 fn state(srv: &Server, pane: PaneId) -> Option<String> {
     let p = srv.panes.get(&pane)?;
+    let hook = hook_state(p);
     Some(if waits(srv, p) {
         "waiting"
-    } else if let Some(v) = hook_state(p) {
-        v
-    } else if p.dead.is_some() {
-        "done"
-    } else if super::ai_sessions::pane_agent(srv, pane).is_some() && recent(p.last_output) {
+    } else if p.dead.is_none() && matches!(hook, None | Some("working" | "idle")) && works(srv, p) {
         "working"
     } else {
-        "idle"
+        hook.unwrap_or(if p.dead.is_some() { "done" } else { "idle" })
     }
     .into())
+}
+
+/// What the session records of `pane`'s Claude Code say (None: it has none that does).
+fn recorded(srv: &Server, pane: PaneId) -> Option<Status> {
+    srv.ext.agents.records.get(&pane)?.status()
+}
+
+/// What `p`'s screen showed, unless it was respawned since.
+fn seen<'a>(srv: &'a Server, p: &crate::server::Pane) -> Option<&'a Screen> {
+    srv.ext.agents.screens.get(&p.id).filter(|s| s.generation == p.generation)
+}
+
+/// Whether the agent in `p` works: Claude Code's session record says, and without one
+/// (other agents) its screen does.
+fn works(srv: &Server, p: &crate::server::Pane) -> bool {
+    super::ai_sessions::pane_agent(srv, p.id).is_some() && recorded(srv, p.id).map_or_else(|| seen(srv, p).is_some_and(|s| s.works), |s| s == Status::Busy)
 }
 
 /// The `@ai_state` of `p`, unless unset or empty.
@@ -246,10 +265,10 @@ fn hook_state(p: &crate::server::Pane) -> Option<&str> {
     p.options.get("@ai_state").filter(|v| !v.is_empty())
 }
 
-/// Whether `p` waits for its user: its `@ai_state` says so, or its screen does and
-/// `@ai_state` does not say anything but `working` or `idle`.
+/// Whether `p` waits for its user: its `@ai_state` says so, or its screen or session
+/// record does and `@ai_state` does not say anything but `working` or `idle`.
 fn waits(srv: &Server, p: &crate::server::Pane) -> bool {
-    let asks = || p.dead.is_none() && srv.ext.agents.screens.get(&p.id).is_some_and(|s| s.asks && s.generation == p.generation);
+    let asks = || p.dead.is_none() && (seen(srv, p).is_some_and(|s| s.asks) || recorded(srv, p.id) == Some(Status::Waiting));
     match hook_state(p) {
         Some("waiting") => true,
         None | Some("working" | "idle") => asks(),
@@ -263,13 +282,13 @@ fn read_screens(srv: &mut Server, now: Instant) {
     let mut screens = std::mem::take(&mut srv.ext.agents.screens);
     screens.retain(|pane, _| agent(srv, *pane).is_some());
     for p in srv.panes.values().filter(|p| agent(srv, p.id).is_some()) {
-        let unread = || Screen { generation: p.generation, asks: false, due: Some(now), read: None };
+        let unread = || Screen { generation: p.generation, asks: false, works: false, due: Some(now), read: None };
         let s = screens.entry(p.id).or_insert_with(unread);
         if s.generation != p.generation {
             *s = unread();
         }
     }
-    let mut changed = Vec::new();
+    let mut changed = false;
     for (&pane, s) in screens.iter_mut().filter(|(_, s)| s.due.is_some_and(|t| t <= now)) {
         let (Some(p), Some(name)) = (srv.panes.get(&pane), agent(srv, pane)) else { continue };
         // a frame being drawn: later
@@ -277,23 +296,45 @@ fn read_screens(srv: &mut Server, now: Instant) {
             s.due = Some(next_read(Some(now), now));
             continue;
         }
-        let asks = screen::waiting(name, &trust::screen_lines(p.screen()));
+        let lines = trust::screen_lines(p.screen());
+        let (asks, works) = (screen::waiting(name, &lines), screen::working(name, &lines));
         (s.due, s.read) = (None, Some(now));
-        if std::mem::replace(&mut s.asks, asks) != asks {
-            changed.extend(srv.window_of(pane));
-        }
+        changed |= std::mem::replace(&mut s.asks, asks) != asks;
+        changed |= std::mem::replace(&mut s.works, works) != works;
     }
     srv.ext.agents.screens = screens;
-    for wid in changed {
-        srv.mark_window_dirty(wid);
+    // (the status line of any session counts the agents)
+    if changed {
+        srv.mark_all_dirty();
     }
 }
 
-/// Whether output at `at` is less than WORKING old, by the clock the formats are expanded
-/// at: held while a frame is composed (format::with_clock_held), so a status line kept
-/// from the frame before and one composed again agree.
-fn recent(at: Instant) -> bool {
-    crate::format::instant_now().saturating_duration_since(at) < WORKING
+/// Keeps the [`Records`] of each pane running Claude Code, and looks at them for a change
+/// every [`RECORDS_EVERY`].
+fn read_records(srv: &mut Server, now: Instant) {
+    let mut records = std::mem::take(&mut srv.ext.agents.records);
+    records.retain(|&pane, _| !pane_records(srv, pane).is_empty() && srv.panes.get(&pane).is_some_and(|p| p.dead.is_none()));
+    for p in srv.panes.values().filter(|p| p.dead.is_none()) {
+        let paths = pane_records(srv, p.id);
+        if !paths.is_empty() {
+            records.entry(p.id).or_default().set(paths);
+        }
+    }
+    let mut changed = false;
+    if !records.is_empty() && srv.ext.agents.records_due.is_none_or(|t| t <= now) {
+        for r in records.values_mut() {
+            let was = r.status();
+            r.read();
+            changed |= r.status() != was;
+        }
+        srv.ext.agents.records_due = Some(now + RECORDS_EVERY);
+    } else if records.is_empty() {
+        srv.ext.agents.records_due = None;
+    }
+    srv.ext.agents.records = records;
+    if changed {
+        srv.mark_all_dirty();
+    }
 }
 
 /// `#{ai_agent}` (as `#{pane_ai_agent}`) and `#{ai_state}` of a pane, and the agents of
@@ -433,7 +474,7 @@ fn wait_deadline(srv: &Server, w: &Wait, now: Instant) -> Option<Instant> {
 }
 
 /// When [`tick`] next has work to do: the first wait to end by the clock, a screen to
-/// read ([`read_screens`]), or now when a
+/// read ([`read_screens`]), a look at the session records ([`read_records`]), or now when a
 /// pane's `@ai_state` has become or stopped being `waiting` since the last look (its
 /// bell rings in [`tick`], whatever set the option, even a command run after this turn's
 /// tick).
@@ -442,7 +483,7 @@ pub fn deadline(srv: &Server) -> Option<Instant> {
     if waiting_changed(srv) {
         return Some(now);
     }
-    let reads = srv.ext.agents.screens.values().filter_map(|s| s.due);
+    let reads = srv.ext.agents.screens.values().filter_map(|s| s.due).chain(srv.ext.agents.records_due);
     srv.ext.agents.waits.iter().filter_map(|w| wait_deadline(srv, w, now)).chain(reads).min()
 }
 
@@ -573,6 +614,7 @@ pub fn tick(srv: &mut Server) {
         srv.ext.agents.cursors.remove(&k);
     }
     read_screens(srv, now);
+    read_records(srv, now);
     if waiting_changed(srv) {
         ring_waiting(srv);
     }
@@ -1025,11 +1067,13 @@ ai-kill -t pane
 ai-help
     This text.
 
-#{ai_state}: waiting when the screen of the agent in the pane shows a permission
-prompt, a question with choices or the like (also over an @ai_state of working or
-idle); else the pane's @ai_state if set (an agent's hooks set it: working, waiting,
-idle, ...), else done (the pane is dead), working (an agent found in the pane had output in the last 3 seconds) or
-idle. When a pane starts waiting its window rings the bell once. #{ai_agent}: claude, claude-rc, codex, agy or empty. #{ai_agents},
+#{ai_state}, the first of these: waiting when the screen of the agent in the pane
+shows a permission prompt, a question with choices or the like, or Claude Code's
+session record says it waits; working when the record says busy (Claude Code) or the
+screen shows the agent's working line (codex, agy, a Claude Code with no record)
+(both also over an @ai_state of working or idle; no hook is needed); the pane's
+@ai_state if set (an agent's hooks set it: working, waiting, idle, ...); done (the
+pane is dead) or idle. When a pane starts waiting its window rings the bell once. #{ai_agent}: claude, claude-rc, codex, agy or empty. #{ai_agents},
 #{ai_working}, #{ai_waiting}, #{ai_idle}: how many agents there are, and in each state.
 
 The owner rule only stops an agent from typing into the user's panes by mistake; it is
@@ -1049,21 +1093,6 @@ mod tests {
         let mut names: Vec<&str> = COMMANDS.iter().map(|c| c.0).collect();
         names.sort_unstable();
         assert_eq!(names, COMMANDS.iter().map(|c| c.0).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn working_is_judged_at_the_held_clock() {
-        crate::format::with_clock_held(|| {
-            let held = crate::format::instant_now();
-            let last = held.checked_sub(WORKING - Duration::from_millis(100)).unwrap();
-            assert!(recent(last));
-            // however long the frame takes to compose
-            std::thread::sleep(Duration::from_millis(200));
-            assert!(recent(last));
-            // output that came after the clock was held
-            assert!(recent(Instant::now()));
-            assert!(!recent(held.checked_sub(WORKING).unwrap()));
-        });
     }
 
     #[test]

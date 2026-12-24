@@ -195,8 +195,8 @@ one waits (`@catppuccin_ai_color`), and lavender otherwise. `status-right` (whil
 tmux's default, as above) begins with it while the server has agents:
 `#{?ai_agents,#{E:@catppuccin_status_ai},}`. The counts are the formats `#{ai_agents}`,
 `#{ai_working}`, `#{ai_waiting}` and `#{ai_idle}` (see ext-ai-agents). They are looked at
-when the status line is drawn: when a hook sets `@ai_state` at once, else at the next
-`status-interval`. A configuration that loads catppuccin itself can add the module after
+when the status line is drawn: at once when a hook sets `@ai_state` or when a screen or a
+session record changes what an agent does. A configuration that loads catppuccin itself can add the module after
 it with `source-file pwsh-tmux-builtin:/catppuccin/status/ai.conf`.
 
 The theme is **not** applied when
@@ -601,42 +601,46 @@ by mistake, it is **not a security boundary**.
 ### `#{ai_state}` and the bell
 
 `#{ai_agent}` is the agent found in the pane (`claude`, `claude-rc`, `codex`, `agy`, as
-`#{pane_ai_agent}`; found by ext-ai-sessions every 5 seconds). `#{ai_state}` is
+`#{pane_ai_agent}`; found by ext-ai-sessions every 5 seconds). `#{ai_state}` needs no
+hooks. It is the first of:
 
-1. `waiting` when the screen of the agent found in a live pane shows that it waits for
-   you (below), also over an `@ai_state` of `working` or `idle`: a hook comes late or not
-   at all, and the screen is what you see;
-2. else the pane option `@ai_state` when it is set and not empty: the agent's own hooks
-   say what it does (hooks, below);
-3. else `done` when the pane is dead;
-4. else `working` when an agent was found in the pane and it had output in the last 3
-   seconds (an agent's spinner);
-5. else `idle`.
+1. `waiting` when the agent in a live pane waits for you (its screen or its session
+   record says so), also over an `@ai_state` of `working` or `idle`;
+2. `working` when its record or screen says it works, also over an `@ai_state` of
+   `working` or `idle`: a hook comes late or not at all;
+3. the pane option `@ai_state` when it is set and not empty (hooks, below), so `done` or
+   a word of your own stands over 2, and `waiting` over everything;
+4. `done` when the pane is dead;
+5. `idle`. Output alone does not mean working.
 
-For 1, no hook is needed. The visible screen (not the history, and not what copy mode
-shows) of a pane with an agent is read after it had output, at most every 300 ms, and
-these are recognised at the bottom of it:
+| Agent | `working` | `waiting` |
+| --- | --- | --- |
+| `claude`, `claude-rc` | the session record's `status` is `busy`; only without a record, `esc to interrupt` in the footer or the spinner's line | the record's `status` is `waiting` (not for a dialog you opened), or a dialog on the screen: permission prompts (Bash, edit, create, fetch, MCP tools and the rest), AskUserQuestion and its page that submits the answers, plan approval, an MCP server's request for input, the folder trust dialog, `claude remote-control`'s `Trust <directory>? [y/N]` |
+| `codex` | its status line at the left edge, `• Working (5s • esc to interrupt)` | approval of a command, edits, permissions, network access or a tool, its questions, folder trust |
+| `agy` | `… (12s · esc to cancel)`, or an `esc to cancel` footer under the input box's border or with the spinner above | permission prompts, questions, project trust |
 
-| Agent | UIs |
-| --- | --- |
-| `claude`, `claude-rc` (2.1.357) | permission prompts (Bash, edit, create, fetch, MCP tools and the rest), AskUserQuestion and its page that submits the answers, plan approval, an MCP server's request for input, the folder trust dialog and `claude remote-control`'s `Trust <directory>? [y/N]` |
-| `codex` (0.169.0) | approval of a command, edits, permissions, network access or a tool, its questions, folder trust |
-| `agy` (1.5.20) | permission prompts, questions, project trust |
+**Records.** Claude Code writes `<config dir>/sessions/<pid>.json`; its `status` is
+`busy`, `waiting`, `idle` or `shell` (idle with a background command; shown as `idle`).
+When the pane's Claude Code has no record of its own (`claude remote-control`), those of
+the nearest processes below it count (at most 4 levels, 64 processes, 16 records): one
+that waits, else one that is busy, else idle. A record is looked at every second and read
+when it changed; a new one is found within 5 seconds.
 
-Each needs two parts of the UI together (the question or the footer's key hints, and the
-chosen option), with nothing but a footer below them, so a prompt that a reply or a
-transcript only quotes above the agent's input box is not one. **The texts are the
-agents' own and can change with any version**: a prompt worded anew is not seen (the
-pane stays `working` or `idle`) until pwsh-tmux follows. Menus you open yourself
-(`/model` and the like) are not waiting, and neither is a question in the plain text of a
-reply. An agent not found (a new one that has written no record yet, such as a claude at
-its trust dialog started without `--resume` or `--session-id`) is not looked at.
+**Screens.** The visible screen (not the history, and not what copy mode shows) of a pane
+with an agent is read after it had output, at most every 300 ms, and only its bottom. A
+prompt needs two parts of the UI together (the question or the footer's key hints, and the
+chosen option), with nothing but a footer below them, so one that a reply or a transcript
+only quotes is not taken. Menus you open yourself (`/model` and the like) are not waiting,
+and neither is a question in the plain text of a reply. **The texts are the agents' own
+(Claude Code 2.1.357, codex 0.169.0, agy 1.5.20) and can change with any version**: what
+is worded anew is not seen until pwsh-tmux follows. An agent not found (a claude at its
+trust dialog started without `--resume` or `--session-id`) is not looked at.
 
 `#{ai_agents}` is how many live panes have an agent (found, or with `@ai_state` set), and
 `#{ai_working}`, `#{ai_waiting}`, `#{ai_idle}` how many of them have that `#{ai_state}`;
 ext-catppuccin shows them on the status line.
 
-When a pane starts waiting, by its screen or by `@ai_state` (seen right after the command
+When a pane starts waiting, by its screen, record or `@ai_state` (seen right after the command
 that sets it), its window gets a bell, once, through
 tmux's alerts: `monitor-bell`, `bell-action`, `visual-bell`, the `alert-bell` hook and
 `#{window_bell_flag}` apply, and `#{window_flags}` shows `!`. catppuccin's window tabs
@@ -648,10 +652,8 @@ else. For example, in a status line:
 
 ### Hooks (optional)
 
-Screen detection (above) is the default and needs no setup. Agents' hooks, commands they
-run on events of their own, can set `@ai_state` as well. They add exact `working` and
-`idle` timing (without them `working` means output in the last 3 seconds) and `waiting`
-for an agent or a UI the screen rules do not know.
+None are needed. Agents' hooks, commands they run on events of their own, can set
+`@ai_state` as well, for an agent or a UI the rules above do not know.
 
 Claude Code (`~/.claude/settings.json`, or a project's `.claude/settings.json`):
 

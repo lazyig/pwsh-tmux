@@ -456,29 +456,134 @@ fn ai_state_is_derived_or_set() {
 /// `<dir>/claude`: a fake Claude Code that writes its session record as Claude Code does
 /// and then runs `body`.
 #[cfg(target_os = "linux")]
-fn fake_claude(ag: &Ag, body: &str) -> String {
-    use std::os::unix::fs::PermissionsExt;
-    let record = "mkdir -p \"$HOME/.claude/sessions\"\nprintf '{\"pid\":%d,\"sessionId\":\"%s\",\"cwd\":\"%s\",\"kind\":\"interactive\",\"status\":\"busy\"}' $$ abcd-1234 \"$PWD\" > \"$HOME/.claude/sessions/$$.json\"\n";
-    let path = ag.dir.join("claude");
-    std::fs::write(&path, format!("#!/bin/sh\n{record}{body}")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path.to_string_lossy().into_owned()
+fn fake_claude(ag: &Ag, body: &str) {
+    script(ag, "claude", &format!("{}{body}", record("busy")));
 }
 
-/// A fake Claude Code that keeps printing (as Claude Code's spinner does while it works).
+/// `<dir>/<name>`: a fake agent (a script, found by its name) running `body`.
+#[cfg(target_os = "linux")]
+fn script(ag: &Ag, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = ag.dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Shell that writes the session record of the shell running it, with `status`.
+#[cfg(target_os = "linux")]
+fn record(status: &str) -> String {
+    format!("mkdir -p \"$HOME/.claude/sessions\"; printf '{{\"pid\":%d,\"sessionId\":\"abcd-1234\",\"cwd\":\"%s\",\"kind\":\"interactive\",\"status\":\"{status}\"}}' $$ \"$PWD\" > \"$HOME/.claude/sessions/$$.json\"\n")
+}
+
+/// Shell that writes the record with each status in turn, each but the first once the
+/// file named after its place is there; nothing is printed.
+#[cfg(target_os = "linux")]
+fn records(statuses: &[&str]) -> String {
+    let mut s = String::new();
+    for (i, status) in statuses.iter().enumerate() {
+        if i > 0 {
+            s.push_str(&format!("while [ ! -e s{i} ]; do sleep 0.1; done\n"));
+        }
+        s.push_str(&record(status));
+    }
+    s.push_str("exec sleep 600\n");
+    s
+}
+
+/// Waits for `#{ai_agent} #{ai_state}` of `pane` to be `want` (the panes are looked at
+/// every few seconds).
+#[cfg(target_os = "linux")]
+fn becomes(ag: &Ag, pane: &str, want: &str) {
+    let start = Instant::now();
+    while ag.fmt(pane, "#{ai_agent} #{ai_state}") != want {
+        assert!(start.elapsed() < Duration::from_secs(40), "want {want}: {}", ag.fmt(pane, "#{ai_agent} #{ai_state}"));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// An agent in window 2, run with `args` in `ag.dir`: its pane.
+#[cfg(target_os = "linux")]
+fn window(ag: &Ag, args: &str) -> String {
+    ag.ctx.ok(&["new-window", "-d", "-t", "w:2", "-c", &ag.dir.to_string_lossy(), args]);
+    ag.fmt("w:2", "#{pane_id}")
+}
+
+/// Claude Code's session record says whether it works, with no hook and no output; the
+/// status line, which counts the agents that work, follows.
 #[cfg(target_os = "linux")]
 #[test]
-fn an_agent_with_output_is_working() {
-    let ag = Ag::new("agents-working");
-    let p = ag.spawn(&[&fake_claude(&ag, "while :; do echo thinking; sleep 0.3; done\n")]);
-    let start = Instant::now();
-    while ag.fmt(&p, "#{ai_agent} #{ai_state}") != "claude working" {
-        assert!(start.elapsed() < Duration::from_secs(40), "{}", ag.fmt(&p, "#{ai_agent} #{ai_state}"));
-        std::thread::sleep(Duration::from_millis(200));
-    }
+fn claude_session_record_says_whether_it_works() {
+    let ag = Ag::new("agents-record");
+    script(&ag, "claude", &records(&["busy", "idle", "waiting", "shell", "busy"]));
+    ag.ctx.ok(&["set", "-g", "status-right", "[#{ai_working}/#{ai_idle}]"]);
+    ag.ctx.ok(&["set", "-g", "status-interval", "0"]);
+    let t = Term::attach(&ag.ctx, &["attach", "-t", "w"], 120, 30);
+    let status = |s: &str| wait_for(s, || t.contents().contains(s));
+    let p = window(&ag, "./claude");
+    becomes(&ag, &p, "claude working");
+    status("[1/0]");
     assert!(ag.ok(&["ai-ls"]).lines().any(|l| l.starts_with(&format!("{p}\t")) && l.contains("\tclaude\tworking\t")));
-    ag.ctx.ok(&["set", "-p", "-t", &p, "@ai_state", "waiting"]);
-    assert_eq!(ag.fmt(&p, "#{ai_state}"), "waiting");
+    // also over a hook's idle, which may be late
+    ag.ctx.ok(&["set", "-p", "-t", &p, "@ai_state", "idle"]);
+    assert_eq!(ag.fmt(&p, "#{ai_state}"), "working");
+    ag.ctx.ok(&["set", "-pu", "-t", &p, "@ai_state"]);
+    ag.step("s1");
+    becomes(&ag, &p, "claude idle");
+    status("[0/1]");
+    // without a working sign a hook's word stands
+    ag.ctx.ok(&["set", "-p", "-t", &p, "@ai_state", "working"]);
+    assert_eq!(ag.fmt(&p, "#{ai_state}"), "working");
+    ag.ctx.ok(&["set", "-pu", "-t", &p, "@ai_state"]);
+    ag.step("s2");
+    becomes(&ag, &p, "claude waiting");
+    wait_for("the bell", || ag.fmt("w:2", "#{window_bell_flag}") == "1");
+    ag.step("s3");
+    becomes(&ag, &p, "claude idle");
+    ag.step("s4");
+    becomes(&ag, &p, "claude working");
+    status("[1/0]");
+}
+
+/// Claude Code Remote Control has no record of its own: those of the sessions it runs
+/// below itself say what it does.
+#[cfg(target_os = "linux")]
+#[test]
+fn claude_rc_works_when_a_session_below_it_does() {
+    let ag = Ag::new("agents-record-rc");
+    script(&ag, "one", &records(&["busy", "idle"]));
+    script(&ag, "two", &format!("{}while [ ! -e t1 ]; do sleep 0.1; done\n{}exec sleep 600\n", record("idle"), record("busy")));
+    script(&ag, "claude", "echo 'Remote Control ready'\n./one &\n./two &\nwait\n");
+    let p = window(&ag, "./claude remote-control");
+    becomes(&ag, &p, "claude-rc working");
+    assert_eq!(ag.fmt("w", "#{ai_working}"), "1");
+    ag.step("s1");
+    becomes(&ag, &p, "claude-rc idle");
+    assert_eq!(ag.fmt("w", "#{ai_working} #{ai_idle}"), "0 1");
+    ag.step("t1");
+    becomes(&ag, &p, "claude-rc working");
+}
+
+/// Without a session record the screen's working line says it: codex's status line,
+/// Claude Code's footer and Antigravity's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_working_line_on_the_screen_says_an_agent_works() {
+    let ag = Ag::new("agents-screen");
+    for (name, args, want, shows) in [
+        ("codex", "./codex", "codex", "\\342\\200\\242 Working (5s \\342\\200\\242 esc to interrupt)\\n\\n\\342\\200\\272 \\n"),
+        ("claude", "./claude --resume abcd-9999", "claude", "\\342\\235\\257 \\n  \\342\\217\\265\\342\\217\\265 accept edits on \\302\\267 esc to interrupt\\n"),
+        ("agy", "./agy", "agy", "\\342\\243\\257 Generating...\\n > \\n esc to cancel\\n"),
+    ] {
+        script(&ag, name, &format!("printf '\\033[2J\\033[H{shows}'\nwhile [ ! -e {name}-done ]; do sleep 0.1; done\nprintf '\\033[2J\\033[H done\\n > \\n  ? for shortcuts\\n'\nexec sleep 600\n"));
+        let p = window(&ag, args);
+        becomes(&ag, &p, &format!("{want} working"));
+        // for as long as the line is there, also when nothing more is printed
+        std::thread::sleep(Duration::from_millis(3500));
+        assert_eq!(ag.fmt(&p, "#{ai_state}"), "working", "{name}");
+        ag.step(&format!("{name}-done"));
+        becomes(&ag, &p, &format!("{want} idle"));
+        ag.ctx.ok(&["kill-pane", "-t", &p]);
+    }
 }
 
 /// A fake Claude Code at a permission prompt: its screen says it waits, with no hook and

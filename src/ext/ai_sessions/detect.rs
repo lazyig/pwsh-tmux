@@ -59,6 +59,47 @@ pub struct Found {
     pub cwd: String,
     /// The options it was started with that are kept ([`launch::options`]).
     pub args: Vec<String>,
+    /// The session records of a Claude Code pane, whose `status` says whether it works
+    /// (ext-ai-agents): its process's own, else those of the nearest processes below it
+    /// that have one (the sessions of a Remote Control server).
+    #[cfg_attr(not(feature = "ext-ai-agents"), allow(dead_code))]
+    pub records: Vec<PathBuf>,
+}
+
+/// How far below a Claude Code process its sessions' records are looked for, in how many
+/// processes, and how many are taken.
+const RECORD_DEPTH: usize = 4;
+const RECORD_LOOKS: usize = 64;
+const RECORDS: usize = 16;
+
+/// `root` if `has` says it has a record, else the nearest processes below it that have
+/// one (not looking below those), within the limits above.
+fn record_pids(children: &HashMap<u32, Vec<u32>>, root: u32, has: impl Fn(u32) -> bool) -> Vec<u32> {
+    let mut queue = vec![(root, 0)];
+    let mut seen = HashSet::from([root]);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < queue.len().min(RECORD_LOOKS) && out.len() < RECORDS {
+        let (pid, depth) = queue[i];
+        i += 1;
+        if has(pid) {
+            out.push(pid);
+        } else if depth < RECORD_DEPTH {
+            for &child in children.get(&pid).map(Vec::as_slice).unwrap_or_default() {
+                if seen.insert(child) {
+                    queue.push((child, depth + 1));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The record `dir`/sessions/`pid`.json, when it is that of the live process `pid`.
+fn record_of(dir: &Path, pid: u32) -> Option<(PathBuf, Json)> {
+    let path = dir.join("sessions").join(format!("{pid}.json"));
+    let v = super::snapshot::read_capped(&path, 1 << 20).ok().flatten().and_then(|t| json::parse(&t))?;
+    live_record(&v, pid).then_some((path, v))
 }
 
 /// Where the agents keep their state.
@@ -219,7 +260,14 @@ impl Detector {
                 Agent::Claude | Agent::ClaudeRc => {}
             }
             let args = table.get(&pid).and_then(|p| Some(launch_options(agent, &p.name, &procs::args(pid)?))).unwrap_or_default();
-            found.push(Found { pane: pane.id, generation: pane.generation, agent, session_id, cwd, args });
+            let records = match (&self.dirs.claude, agent) {
+                (Some(dir), Agent::Claude | Agent::ClaudeRc) => {
+                    let live = |p: u32| table.contains_key(&p) && record_of(dir, p).is_some();
+                    record_pids(&kids, pid, live).into_iter().map(|p| dir.join("sessions").join(format!("{p}.json"))).collect()
+                }
+                _ => Vec::new(),
+            };
+            found.push(Found { pane: pane.id, generation: pane.generation, agent, session_id, cwd, args, records });
         }
         if !codex.is_empty() {
             for (k, id) in self.codex_sessions(&codex, secs(SystemTime::now())) {
@@ -337,18 +385,10 @@ impl Detector {
     }
 }
 
-/// A Claude Code session record (`sessions/<pid>.json`) of the live process `pid`: its
-/// session id (None if it has none or one that cannot be used) and directory. None when
-/// the record is not an interactive session, or (on Linux) is not that process's.
-fn claude_record(v: &Json, pid: u32) -> Option<(Option<String>, Option<String>)> {
-    if v.get("pid").and_then(Json::as_u64) != Some(pid as u64) {
-        return None;
-    }
-    if v.get("kind").and_then(Json::as_str).is_some_and(|k| k != "interactive") {
-        return None;
-    }
-    if !same_process(v, pid) {
-        return None;
+/// Whether the session record `v` is that of the live process `pid`.
+fn live_record(v: &Json, pid: u32) -> bool {
+    if v.get("pid").and_then(Json::as_u64) != Some(pid as u64) || !same_process(v, pid) {
+        return false;
     }
     // on every system: a record written before its process started is a dead process's
     // whose pid was reused (records of ended sessions stay behind)
@@ -356,8 +396,18 @@ fn claude_record(v: &Json, pid: u32) -> Option<(Option<String>, Option<String>)>
         // (milliseconds; a number of seconds is taken as is)
         let started = if started > 100_000_000_000 { started / 1000 } else { started };
         if started + CLAUDE_SLACK < start {
-            return None;
+            return false;
         }
+    }
+    true
+}
+
+/// A Claude Code session record (`sessions/<pid>.json`) of the live process `pid`: its
+/// session id (None if it has none or one that cannot be used) and directory. None when
+/// the record is not an interactive session, or is not that process's.
+fn claude_record(v: &Json, pid: u32) -> Option<(Option<String>, Option<String>)> {
+    if v.get("kind").and_then(Json::as_str).is_some_and(|k| k != "interactive") || !live_record(v, pid) {
+        return None;
     }
     let id = v.get("sessionId").and_then(Json::as_str).filter(|id| valid_id(id)).map(str::to_string);
     let cwd = v.get("cwd").and_then(Json::as_str).filter(|c| !c.is_empty()).map(str::to_string);
@@ -635,6 +685,28 @@ mod tests {
             assert!(claude_record(&rec(&format!(r#","pidDomain":"{ours}""#)), me).is_some());
             assert_eq!(claude_record(&rec(r#","pidDomain":"linux::pid:[1]""#), me), None);
         }
+    }
+
+    #[test]
+    fn records_below_the_agent() {
+        // 1: a Remote Control server; 2 and 5 its sessions, 3 below 2, 4 and 6 to 8 helpers
+        let kids: HashMap<u32, Vec<u32>> = [(1, vec![2, 4]), (2, vec![3]), (4, vec![5]), (5, vec![]), (6, vec![7]), (7, vec![8])].into();
+        let find = |root, with: &[u32]| record_pids(&kids, root, |p| with.contains(&p));
+        // the process's own, and nothing below it
+        assert_eq!(find(1, &[1, 2, 3]), vec![1]);
+        // else the nearest ones below, not those below them
+        assert_eq!(find(1, &[2, 3, 5]), vec![2, 5]);
+        assert_eq!(find(1, &[3]), vec![3]);
+        assert!(find(1, &[]).is_empty());
+        // only so deep, and a cycle of reused pids ends
+        let chain: HashMap<u32, Vec<u32>> = (1..10).map(|p| (p, vec![p + 1])).collect();
+        assert_eq!(record_pids(&chain, 1, |p| p == 1 + RECORD_DEPTH as u32), vec![1 + RECORD_DEPTH as u32]);
+        assert!(record_pids(&chain, 1, |p| p == 2 + RECORD_DEPTH as u32).is_empty());
+        let cycle: HashMap<u32, Vec<u32>> = [(1, vec![2]), (2, vec![1])].into();
+        assert!(record_pids(&cycle, 1, |_| false).is_empty());
+        // and only so many
+        let many: HashMap<u32, Vec<u32>> = [(1, (2..200).collect())].into();
+        assert_eq!(record_pids(&many, 1, |p| p > 1).len(), RECORDS);
     }
 
     #[test]
