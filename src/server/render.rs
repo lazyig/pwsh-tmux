@@ -3467,10 +3467,16 @@ mod kept_tests {
         while format::now().timestamp() == second {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        // drawn again only when the second changed between the two redraws, which a busy
+        // machine can make happen at either of them
+        let before = format::now().timestamp();
         let (_, n) = redraw(&mut srv);
-        let second = format::now().timestamp();
         let (_, m) = redraw(&mut srv);
-        assert_eq!(m, n + (format::now().timestamp() != second) as usize);
+        if format::now().timestamp() == before {
+            assert_eq!(m, n);
+        } else {
+            assert!(m <= n + 1, "{m} {n}");
+        }
         kill(&mut srv);
     }
 
