@@ -8,13 +8,13 @@
 //!
 //! | hook | called from | for |
 //! |---|---|---|
-//! | [`before_startup_config`] | `server::run`, before `load_config` | ext-defaults, the key of `ai-next` |
+//! | [`before_startup_config`] | `server::run`, before `load_config` | ext-defaults (options, `prefix .`), the key of `ai-next` |
 //! | [`config_end_items`] | `Server::load_config`, before cfg_done | items after the config |
 //! | [`queue_item`] | `Server::run_queue_inner` | runs those items (theme, restore, `ai-run -w`'s close) |
 //! | [`prompt_marks`] | `procinfo::interactive` (Windows) | ext-defaults: OSC 133 A in PowerShell's prompt |
 //! | [`server_listening`] | `server::run`, once the socket is the server's | the restore waits for it |
 //! | [`builtin_file`] | `source-file` in `server/cmds.rs` | embedded read-only files |
-//! | [`COMMANDS`], [`ARG_COUNTS`], [`USAGE`], [`command`] | the command table and dispatcher in `server/cmds.rs` | `ai-*` commands |
+//! | [`COMMANDS`], [`ARG_COUNTS`], [`USAGE`], [`command`] | the command table and dispatcher in `server/cmds.rs` | `move-window-or-new-session`, `ai-*` commands |
 //! | [`format_var`] | `VarCtx::get` in `server/vars.rs` | extra format variables |
 //! | [`tick`], [`deadline`] | `Server::timers`, `Server::next_timeout` | periodic work, when it is due |
 //! | [`park_queue`] | `Server::run_queue_inner`, an `ext-wait` error | a command that waits (`ai-wait`, `ai-run -w`) |
@@ -45,6 +45,8 @@ mod ai_sessions;
 mod catppuccin;
 #[cfg(feature = "ext-defaults")]
 mod defaults;
+#[cfg(feature = "ext-defaults")]
+mod move_window;
 
 /// The cargo features compiled in, as `-V` lists them.
 const FEATURES: &[&str] = &[
@@ -94,6 +96,7 @@ pub fn before_startup_config(_srv: &mut Server) {
     #[cfg(feature = "ext-defaults")]
     if enabled() {
         defaults::apply(_srv);
+        move_window::before_config(_srv);
     }
     #[cfg(feature = "ext-ai-sessions")]
     if enabled() {
@@ -214,12 +217,8 @@ fn normalise(rest: &str) -> String {
 
 // ---- commands ------------------------------------------------------------------------
 
-/// Commands the extensions add, in the core's table format (name, alias, flags without
-/// value, flags with value). Their names start with `ai-`, which tmux never uses; the
-/// default build has none, so its list-commands is tmux's. They are appended to the
-/// core table at compile time (see `server/cmds.rs`), so lookup, flag parsing and
-/// list-commands treat them as any command; [`command`] runs them.
-pub const COMMANDS: &[(&str, &str, &str, &str)] = {
+/// The `ai-*` commands' part of [`COMMANDS`].
+const AI_COMMANDS: &[(&str, &str, &str, &str)] = {
     #[cfg(feature = "ext-ai-agents")]
     {
         const ALL: [(&str, &str, &str, &str); ai_sessions::COMMANDS.len() + ai_agents::COMMANDS.len()] = concat(&ai_sessions::COMMANDS, &ai_agents::COMMANDS);
@@ -235,8 +234,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = {
     }
 };
 
-/// Argument counts of [`COMMANDS`] (min, max; -1 is no limit), as the core's ARG_COUNTS.
-pub const ARG_COUNTS: &[(&str, i32, i32)] = {
+const AI_ARG_COUNTS: &[(&str, i32, i32)] = {
     #[cfg(feature = "ext-ai-agents")]
     {
         const ALL: [(&str, i32, i32); ai_sessions::ARG_COUNTS.len() + ai_agents::ARG_COUNTS.len()] = concat(&ai_sessions::ARG_COUNTS, &ai_agents::ARG_COUNTS);
@@ -252,8 +250,7 @@ pub const ARG_COUNTS: &[(&str, i32, i32)] = {
     }
 };
 
-/// Usage strings of [`COMMANDS`] for list-commands, as the core's USAGE.
-pub const USAGE: &[(&str, &str)] = {
+const AI_USAGE: &[(&str, &str)] = {
     #[cfg(feature = "ext-ai-agents")]
     {
         const ALL: [(&str, &str); ai_sessions::USAGE.len() + ai_agents::USAGE.len()] = concat(&ai_sessions::USAGE, &ai_agents::USAGE);
@@ -269,6 +266,49 @@ pub const USAGE: &[(&str, &str)] = {
     }
 };
 
+/// Commands the extensions add, in the core's table format (name, alias, flags without
+/// value, flags with value). tmux has none of their names; the default build has none,
+/// so its list-commands is tmux's. They are appended to the core table at compile time
+/// (see `server/cmds.rs`), so lookup, flag parsing and list-commands treat them as any
+/// command; [`command`] runs them.
+pub const COMMANDS: &[(&str, &str, &str, &str)] = {
+    #[cfg(feature = "ext-defaults")]
+    {
+        const ALL: [(&str, &str, &str, &str); move_window::COMMANDS.len() + AI_COMMANDS.len()] = concat(&move_window::COMMANDS, AI_COMMANDS);
+        &ALL
+    }
+    #[cfg(not(feature = "ext-defaults"))]
+    {
+        AI_COMMANDS
+    }
+};
+
+/// Argument counts of [`COMMANDS`] (min, max; -1 is no limit), as the core's ARG_COUNTS.
+pub const ARG_COUNTS: &[(&str, i32, i32)] = {
+    #[cfg(feature = "ext-defaults")]
+    {
+        const ALL: [(&str, i32, i32); move_window::ARG_COUNTS.len() + AI_ARG_COUNTS.len()] = concat(&move_window::ARG_COUNTS, AI_ARG_COUNTS);
+        &ALL
+    }
+    #[cfg(not(feature = "ext-defaults"))]
+    {
+        AI_ARG_COUNTS
+    }
+};
+
+/// Usage strings of [`COMMANDS`] for list-commands, as the core's USAGE.
+pub const USAGE: &[(&str, &str)] = {
+    #[cfg(feature = "ext-defaults")]
+    {
+        const ALL: [(&str, &str); move_window::USAGE.len() + AI_USAGE.len()] = concat(&move_window::USAGE, AI_USAGE);
+        &ALL
+    }
+    #[cfg(not(feature = "ext-defaults"))]
+    {
+        AI_USAGE
+    }
+};
+
 /// Runs one of [`COMMANDS`] (`name` is its full name, its flags parsed). None for a
 /// name that is not an extension command. They fail while [`enabled`] is false.
 pub fn command(_srv: &mut Server, _name: &str, _o: &Opts, _ctx: &mut Ctx) -> Option<Result<Flow, String>> {
@@ -277,6 +317,10 @@ pub fn command(_srv: &mut Server, _name: &str, _o: &Opts, _ctx: &mut Ctx) -> Opt
     }
     if !enabled() {
         return Some(Err(format!("{_name}: extensions are turned off ({NO_EXT_ENV})")));
+    }
+    #[cfg(feature = "ext-defaults")]
+    if let Some(r) = move_window::command(_srv, _name, _o, _ctx) {
+        return Some(r);
     }
     #[cfg(feature = "ext-ai-sessions")]
     if let Some(r) = ai_sessions::command(_srv, _name, _o, _ctx) {

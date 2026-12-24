@@ -24,6 +24,11 @@ mod termcap;
 mod terminfo;
 mod input;
 mod modes;
+// what ext-defaults' move-window-or-new-session uses
+#[cfg(feature = "ext-defaults")]
+pub(crate) use cmds::{check_name, clean_name};
+#[cfg(feature = "ext-defaults")]
+pub(crate) use modes::{Menu, MenuItem};
 mod mouse;
 pub mod procinfo;
 mod display;

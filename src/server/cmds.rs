@@ -858,7 +858,7 @@ impl Server {
 
     /// cmd_find_get_session: a `$id`, an exact name, a client's session, else (unless
     /// exact) a unique prefix and then a unique fnmatch pattern.
-    fn get_session(&self, name: &str, exact: bool) -> Option<SessId> {
+    pub(crate) fn get_session(&self, name: &str, exact: bool) -> Option<SessId> {
         if let Some(id) = name.strip_prefix('$') {
             return id.parse().ok().filter(|id| self.sessions.contains_key(id));
         }
@@ -1611,22 +1611,10 @@ impl Server {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_session(&mut self, ctx: &Ctx, name: Option<String>, cols: u16, rows: u16, cwd: Option<String>, win_name: Option<String>, cmd: &[String], env: &[(String, String)]) -> Result<SessId, String> {
-        let name = match name {
-            Some(n) if self.sessions.values().any(|s| s.name == n) => return err(format!("duplicate session: {n}")),
-            Some(n) => n,
-            // session_create: an unnamed session is named by its id (the next free one)
-            None => loop {
-                let n = self.next_session_id.to_string();
-                if !self.sessions.values().any(|s| s.name == n) { break n; }
-                self.next_session_id += 1;
-            },
-        };
+    /// session_create: a session without windows.
+    fn insert_session(&mut self, ctx: &Ctx, name: String, cols: u16, rows: u16, cwd: String, env: &[(String, String)]) -> SessId {
         let sid = self.new_session_id();
         let now = now_secs();
-        // -c relative to server_client_get_cwd (spawn_pane), else that directory
-        let cwd = self.spawn_cwd(ctx, None, cwd);
         let mut senv = BTreeMap::new();
         if let Some(ident) = ctx.client.and_then(|c| self.clients.get(&c)).and_then(|c| c.ident.as_ref()) {
             senv.extend(environ_update(&self.opt_array(None, "update-environment"), &ident.env));
@@ -1645,7 +1633,7 @@ impl Server {
                 // cmd_new_session_exec: a session is at least 1x1 (WINDOW_MINIMUM)
                 cols: cols.max(1),
                 rows: rows.max(1),
-                cwd: cwd.clone(),
+                cwd,
                 options: Options::default(),
                 env: senv,
                 created: now,
@@ -1656,6 +1644,42 @@ impl Server {
                 group: None,
             },
         );
+        sid
+    }
+
+    /// ext-defaults (move-window-or-new-session): a session made around a window that
+    /// exists, linked at `idx` or the first free index from base-index.
+    #[cfg(feature = "ext-defaults")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_window_session(&mut self, ctx: &Ctx, name: String, cols: u16, rows: u16, cwd: Option<String>, wid: WinId, idx: Option<u32>) -> Result<SessId, String> {
+        if self.sessions.values().any(|s| s.name == name) {
+            return err(format!("duplicate session: {name}"));
+        }
+        let cwd = self.spawn_cwd(ctx, None, cwd);
+        let sid = self.insert_session(ctx, name, cols, rows, cwd, &[]);
+        let idx = idx.unwrap_or_else(|| self.next_index(sid, None));
+        self.sessions.get_mut(&sid).unwrap().active = idx;
+        self.link(sid, idx, wid, true);
+        self.detect_changes(None);
+        self.fire_session("session-created", sid);
+        Ok(sid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session(&mut self, ctx: &Ctx, name: Option<String>, cols: u16, rows: u16, cwd: Option<String>, win_name: Option<String>, cmd: &[String], env: &[(String, String)]) -> Result<SessId, String> {
+        let name = match name {
+            Some(n) if self.sessions.values().any(|s| s.name == n) => return err(format!("duplicate session: {n}")),
+            Some(n) => n,
+            // session_create: an unnamed session is named by its id (the next free one)
+            None => loop {
+                let n = self.next_session_id.to_string();
+                if !self.sessions.values().any(|s| s.name == n) { break n; }
+                self.next_session_id += 1;
+            },
+        };
+        // -c relative to server_client_get_cwd (spawn_pane), else that directory
+        let cwd = self.spawn_cwd(ctx, None, cwd);
+        let sid = self.insert_session(ctx, name, cols, rows, cwd.clone(), env);
         let status = self.status_lines(Some(sid));
         let (sx, sy) = (cols.max(1), rows.max(1).saturating_sub(status).max(1));
         let pane = match self.spawn_pane(Some(sid), sx, sy, cmd, Some(&cwd), &[]) {
@@ -6599,7 +6623,7 @@ fn buffer_name(name: &str) -> Result<String, String> {
 /// tmux's clean_name for a name or title given by a command (window, session and
 /// buffer names, pane titles): vis-escaped with VIS_OCTAL|VIS_CSTYLE|VIS_TAB|VIS_NL,
 /// complete UTF-8 characters kept.
-fn clean_name(name: &str) -> String {
+pub(crate) fn clean_name(name: &str) -> String {
     clean_name_for(name, cfg!(windows))
 }
 
