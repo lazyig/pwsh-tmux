@@ -57,6 +57,15 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.5.13 is for the `tmux-ext-*` builds. A pane's agent shows as `waiting` when its
+screen asks for something: Claude Code's, Codex's and Antigravity's permission prompts,
+questions with choices, plans to approve and trust questions are read from the live screen
+after it changes, without hooks, and win over a hook's `working` or `idle` (hooks are
+optional now). `prefix .` runs `move-window-or-new-session`: a target that `move-window`
+takes is moved there as before, and a session name that finds nothing (`name`, `name:` or
+`name:index`) makes that session around the window and switches to it, after offering
+sessions with similar names in a menu. Default builds are unchanged but for small cleanups.
+
 Version 0.5.12 closes more of the differences from tmux 3.8a: lines are rewrapped on
 resize as tmux's grid_reflow does (the cursor follows, and padding after wide characters
 and tabs is kept as tmux keeps it); `pane-colours` and OSC 4/104 give each pane its own
