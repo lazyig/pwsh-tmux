@@ -580,7 +580,9 @@ fn main() {
     let dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
     let note = |line: String| {
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("calls")).unwrap();
-        writeln!(f, "{}", line).unwrap();
+        // one write: agents started together append at once, and writeln! writes the
+        // line and its newline apart
+        f.write_all(format!("{line}\n").as_bytes()).unwrap();
     };
     let claude = dir.join("home").join(".claude");
     let cwd = json(&std::env::current_dir().unwrap().to_string_lossy());
