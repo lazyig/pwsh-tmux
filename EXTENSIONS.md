@@ -570,7 +570,7 @@ by mistake, it is **not a security boundary**.
    you (below), also over an `@ai_state` of `working` or `idle`: a hook comes late or not
    at all, and the screen is what you see;
 2. else the pane option `@ai_state` when it is set and not empty: the agent's own hooks
-   say what it does (below);
+   say what it does (hooks, below);
 3. else `done` when the pane is dead;
 4. else `working` when an agent was found in the pane and it had output in the last 3
    seconds (an agent's spinner);
@@ -609,80 +609,34 @@ bell icon after the window's name. It rings again only after the state was somet
 else. For example, in a status line:
 `#{?#{==:#{ai_state},waiting},⏳,}`.
 
-### Telling pwsh-tmux what the agent does (hooks)
+### Hooks (optional)
 
-The agents run hooks: commands on events of their own. A hook that sets `@ai_state`
-gives `#{ai_state}` and the bell. The client sends the pane it runs in, so
-`pwsh-tmux set -p @ai_state ...` run by a hook sets the agent's own pane; the examples
-give `-t "$PWSH_TMUX_PANE"` anyway and do nothing outside pwsh-tmux (without that check a
-hook of an agent started in another terminal would set the option on the current pane of
-a running pwsh-tmux server).
+Screen detection (above) is the default and needs no setup. Agents' hooks, commands they
+run on events of their own, can set `@ai_state` as well. They add exact `working` and
+`idle` timing (without them `working` means output in the last 3 seconds) and `waiting`
+for an agent or a UI the screen rules do not know.
 
-**Claude Code** (`~/.claude/settings.json`, or a project's `.claude/settings.json`). Hooks
-get Claude Code's environment, so `PWSH_TMUX_PANE` is there. Run with `sh -c` on Linux
-and macOS, and with Git Bash on Windows when it is installed:
+Claude Code (`~/.claude/settings.json`, or a project's `.claude/settings.json`):
 
 ```json
 {
   "hooks": {
     "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state working", "timeout": 5}]}],
     "PostToolUse": [{"hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state working", "timeout": 5}]}],
-    "PreToolUse": [{"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state waiting", "timeout": 5}]}],
-    "Notification": [{"matcher": "permission_prompt|idle_prompt|elicitation_dialog", "hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state waiting", "timeout": 5}]}],
+    "Notification": [{"matcher": "permission_prompt|elicitation_dialog", "hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state waiting", "timeout": 5}]}],
     "Stop": [{"hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state idle", "timeout": 5}]}],
     "SessionEnd": [{"hooks": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state ''", "timeout": 5}]}]
   }
 }
 ```
 
-On Windows without Git Bash, give each handler `"shell": "powershell"`, write the
-variables as `$env:...` (in PowerShell a bare `$PWSH_TMUX` is an unset variable) and
-quote the option name: a bare `@ai_state` is PowerShell's splatting (of an unset variable
-`$ai_state`: the argument would vanish). The empty value for `SessionEnd` is `''`:
+On Windows without Git Bash, give each handler `"shell": "powershell"` and write
+`if ($env:PWSH_TMUX) { pwsh-tmux set -p -t $env:PWSH_TMUX_PANE '@ai_state' waiting }`
+(the quotes keep PowerShell from taking `@ai_state` as splatting).
 
-```json
-{"type": "command", "shell": "powershell", "command": "if ($env:PWSH_TMUX) { pwsh-tmux set -p -t $env:PWSH_TMUX_PANE '@ai_state' waiting }", "timeout": 5}
-```
-
-What to expect, from Claude Code's hook documentation: `Notification` comes late and not
-always. A permission prompt notifies after about 6 seconds, `idle_prompt` about 60
-seconds after a reply, and in a terminal only when you seem to be away from it, so
-`waiting` can lag or be missed. `Stop` does not run when you interrupt Claude (Esc), so
-`working` stays until the next prompt or `Stop`. Nothing reports that a permission prompt
-was answered: `PostToolUse` (after each tool call) sets `working` again once the approved
-tool has run; without it `waiting` stays until `Stop`. `SessionEnd` clears the option, so
-`#{ai_state}` falls back to what it can see (`idle`, `working`). `PreToolUse` for
-`AskUserQuestion` (Claude's own question with choices) sets `waiting` at once; the
-`PostToolUse` after your answer sets `working`.
-
-A reply that ends with a question in plain text ("Shall I go on?") is a turn that ended
-like any other: Claude Code has no event for it, only `Stop` (whose input has the reply's
-text, `last_assistant_message`, but no sign that it asks something), so it is `idle`, and
-`idle_prompt` makes it `waiting` about 60 seconds later, if you have not typed since. Every
-idle agent waits for you in a way, so `ai-next` goes to idle agents when none waits. For a
-bell at the end of every turn as well, set `waiting` in the `Stop` hook instead of `idle`.
-
-**Codex** has lifecycle hooks with the same layout, in `~/.codex/hooks.json` (or
-`[[hooks.<Event>]]` tables in `config.toml`): `UserPromptSubmit`, `PermissionRequest` (runs
-when Codex is about to ask for approval), `Stop` and `SessionEnd` map to `working`,
-`waiting`, `idle` and `""` as above. Codex runs hooks only after you have reviewed and
-trusted them (`/hooks`), again after each change. Its documentation does not say which
-shell runs them or whether they get Codex's environment (`PWSH_TMUX_PANE`); this has not
-been tested here. (Codex's older `notify` program setting runs only when a turn ends.)
-
-**Antigravity** reads hooks from `~/.gemini/config/hooks.json` (or a workspace's
-`.agents/hooks.json`): a named group of events, where `PreInvocation` and `Stop` take a
-list of handlers directly, so `working` and `idle` can be set:
-
-```json
-{"pwsh-tmux": {
-  "PreInvocation": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state working", "timeout": 10}],
-  "Stop": [{"type": "command", "command": "[ -z \"$PWSH_TMUX\" ] || pwsh-tmux set -p -t \"$PWSH_TMUX_PANE\" @ai_state idle", "timeout": 10}]
-}}
-```
-
-It has no event for waiting on you, and its documentation does not say which shell runs
-hooks or what environment they get; not tested here.
+Codex has the same kind of hooks in `~/.codex/hooks.json` (`UserPromptSubmit`,
+`PermissionRequest`, `Stop`, `SessionEnd`; trust them with `/hooks`), and Antigravity has
+`PreInvocation` and `Stop` in `~/.gemini/config/hooks.json`. Neither has been tested here.
 
 ### Instructions for the agents
 
