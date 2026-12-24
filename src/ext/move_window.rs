@@ -31,6 +31,9 @@ struct Src {
     sid: SessId,
     idx: u32,
     wid: WinId,
+    /// The session's group: switching the client away can destroy the session itself
+    /// (destroy-unattached), and the window then leaves the group's other sessions.
+    group: Option<u32>,
 }
 
 impl Src {
@@ -47,7 +50,9 @@ pub fn command(srv: &mut Server, name: &str, o: &Opts, ctx: &mut Ctx) -> Option<
 fn run(srv: &mut Server, o: &Opts, ctx: &mut Ctx) -> Result<Flow, String> {
     let t = o.get('t');
     let src = srv.resolve_window(ctx, o.get('s'))?;
-    let src = Src { sid: src.sid.ok_or("no current target")?, idx: src.idx.ok_or("no current target")?, wid: src.wid.ok_or("no current target")? };
+    let sid = src.sid.ok_or("no current target")?;
+    let group = srv.sessions.get(&sid).and_then(|s| s.group);
+    let src = Src { sid, idx: src.idx.ok_or("no current target")?, wid: src.wid.ok_or("no current target")?, group };
     let create = o.has('c');
     let follow = create || o.has('f');
     let error = match srv.find_index(ctx, t) {
@@ -142,10 +147,18 @@ fn move_and_follow(srv: &mut Server, o: &Opts, ctx: &mut Ctx, src: &Src, dsid: S
 }
 
 /// server_unlink_window: the window leaves the session it was moved from.
+/// When the client's switch destroyed that session (destroy-unattached, as code-server's
+/// grouped tab sessions set), the window leaves another session of its group instead,
+/// as the group would otherwise keep it.
 fn leave(srv: &mut Server, src: &Src) {
-    if srv.sessions.get(&src.sid).is_some_and(|s| s.links.get(&src.idx) == Some(&src.wid)) {
-        srv.unlink(src.sid, src.idx);
-        srv.mark_group_dirty(src.sid);
+    let holds = |s: &crate::server::Session| s.links.get(&src.idx) == Some(&src.wid);
+    let sid = match srv.sessions.get(&src.sid) {
+        Some(s) => holds(s).then_some(src.sid),
+        None => src.group.and_then(|g| srv.sessions.values().filter(|s| s.group == Some(g) && holds(s)).min_by_key(|s| s.created).map(|s| s.id)),
+    };
+    if let Some(sid) = sid {
+        srv.unlink(sid, src.idx);
+        srv.mark_group_dirty(sid);
     }
 }
 

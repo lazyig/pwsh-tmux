@@ -126,6 +126,42 @@ mod on {
     }
 
     #[test]
+    fn a_window_leaves_the_group_of_a_session_that_goes_with_the_switch() {
+        // code-server's tabs: a grouped session per client, destroyed once unattached
+        for (target, made) in [("bg", true), ("there:", false)] {
+            let ctx = Ctx::with_ext("movenew-group");
+            let mut argv = vec!["new-session", "-d", "-s", "base", "-n", "one", "-x", "80", "-y", "24"];
+            argv.extend(sleep_argv("300"));
+            ctx.ok(&argv);
+            let mut argv = vec!["new-window", "-d", "-t", "base:", "-n", "rc"];
+            argv.extend(sleep_argv("300"));
+            ctx.ok(&argv);
+            let mut argv = vec!["new-session", "-d", "-s", "there", "-n", "x"];
+            argv.extend(sleep_argv("300"));
+            ctx.ok(&argv);
+            ctx.ok(&["new-session", "-d", "-s", "tab", "-t", "=base"]);
+            ctx.ok(&["select-window", "-t", "=tab:rc"]);
+            ctx.ok(&["set-option", "-g", "display-time", "20000"]);
+            let term = Term::attach(&ctx, &["attach-session", "-t", "=tab"], 80, 24);
+            wait_for("the client", || ctx.ok(&["list-clients", "-F", "#{client_session}"]) == "tab\n");
+            ctx.ok(&["set-option", "-t", "=tab:", "destroy-unattached", "on"]);
+            type_target(&term, target);
+            let to = target.trim_end_matches(':');
+            if made {
+                // a new session: the client goes with the window, and its tab session goes
+                client_on(&ctx, to, "rc");
+                wait_for("the tab session gone", || !sessions(&ctx).contains(&"tab".to_string()));
+            } else {
+                // move-window itself: the client stays
+                wait_for("the window moved", || windows(&ctx, to).contains(":rc\n"));
+                assert_eq!(windows(&ctx, "tab"), "1:one\n");
+            }
+            assert_eq!(windows(&ctx, "base"), "1:one\n", "made {made}");
+            assert!(windows(&ctx, to).contains(":rc\n"));
+        }
+    }
+
+    #[test]
     fn a_new_name_makes_a_session_in_the_panes_directory() {
         let (ctx, term, dir) = start("movenew-new", &[]);
         let pane = ctx.fmt("w:two", "#{pane_id}");
