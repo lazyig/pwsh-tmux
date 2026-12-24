@@ -27,7 +27,7 @@ mod text;
 
 use super::ai_sessions::{next_read, pane_records, trust, Records, Status};
 use crate::opts::Opts;
-use crate::server::{ClientId, Ctx, Flow, PaneId, Queue, Server, WinId};
+use crate::server::{ClientId, Ctx, Flow, PaneId, Queue, Server, SessId, WinId};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -308,7 +308,7 @@ fn read_screens(srv: &mut Server, now: Instant) {
         changed |= std::mem::replace(&mut s.works, works) != works;
     }
     srv.ext.agents.screens = screens;
-    // (the status line of any session counts the agents)
+    // (the status line of any session shows them: window tabs, the ai module)
     if changed {
         srv.mark_all_dirty();
     }
@@ -346,10 +346,12 @@ fn read_records(srv: &mut Server, now: Instant) {
     }
 }
 
-/// `#{ai_agent}` (as `#{pane_ai_agent}`) and `#{ai_state}` of a pane, and the agents of
-/// the server counted by their state: `#{ai_agents}`, `#{ai_working}`, `#{ai_waiting}`,
-/// `#{ai_idle}` (see [`agent_panes`]).
-pub fn format_var(srv: &Server, name: &str, pane: Option<PaneId>) -> Option<String> {
+/// `#{ai_agent}` (as `#{pane_ai_agent}`) and `#{ai_state}` of a pane,
+/// `#{window_ai_state}` of a window ([`window_state`]), where agents wait
+/// (`#{ai_waiting_where}`, [`places`]), and the agents of the server counted by their
+/// state: `#{ai_agents}`, `#{ai_working}`, `#{ai_waiting}`, `#{ai_idle}` (see
+/// [`agent_panes`]).
+pub fn format_var(srv: &Server, name: &str, wid: Option<WinId>, pane: Option<PaneId>) -> Option<String> {
     let count = |want: Option<&str>| agent_panes(srv).iter().filter(|(_, s)| want.is_none_or(|w| s == w)).count().to_string();
     match name {
         "ai_agent" => Some(pane.and_then(|p| super::ai_sessions::pane_agent(srv, p)).unwrap_or_default().to_string()),
@@ -358,13 +360,67 @@ pub fn format_var(srv: &Server, name: &str, pane: Option<PaneId>) -> Option<Stri
         "ai_working" => Some(count(Some("working"))),
         "ai_waiting" => Some(count(Some("waiting"))),
         "ai_idle" => Some(count(Some("idle"))),
+        "window_ai_state" => {
+            let panes = wid.and_then(|w| srv.windows.get(&w)).map(|w| w.panes()).unwrap_or_default();
+            let states: Vec<String> = panes.into_iter().filter(|p| is_agent(srv, *p)).filter_map(|p| state(srv, p)).collect();
+            Some(window_state(states.iter().map(String::as_str)).to_string())
+        }
+        "ai_waiting_where" => Some(waiting_where(srv)),
         _ => None,
     }
 }
 
-/// The live panes of agents, each with its `#{ai_state}`, in session, window and pane
-/// order (a window linked into several sessions once): those an agent was found in, and
-/// those whose `@ai_state` the agent's hooks set.
+/// Whether `pane` is a live pane of an agent: one was found in it, or the agent's hooks
+/// set its `@ai_state`.
+fn is_agent(srv: &Server, pane: PaneId) -> bool {
+    srv.panes.get(&pane).is_some_and(|p| p.dead.is_none() && (super::ai_sessions::pane_agent(srv, pane).is_some() || hook_state(p).is_some()))
+}
+
+/// `#{window_ai_state}`, of the states of a window's agents: the most urgent, `waiting`
+/// over `working` over `idle`; `done` and any other word a hook set count as `idle`
+/// (nothing there asks for the user). Empty without agents.
+fn window_state<'a>(states: impl IntoIterator<Item = &'a str>) -> &'static str {
+    let mut all = "";
+    for s in states {
+        match s {
+            "waiting" => return "waiting",
+            "working" => all = "working",
+            _ if all.is_empty() => all = "idle",
+            _ => {}
+        }
+    }
+    all
+}
+
+/// `#{ai_waiting_where}`: the windows with an agent that waits (see [`places`]).
+fn waiting_where(srv: &Server) -> String {
+    let waiting: HashSet<WinId> = agent_panes(srv).into_iter().filter(|(_, s)| s == "waiting").filter_map(|(p, _)| srv.window_of(p)).collect();
+    let links = srv.sessions.values().flat_map(|s| s.links.iter().map(move |(i, w)| (s.id, s.name.as_str(), *i, *w)));
+    places(links, &waiting)
+}
+
+/// `session:window-index` of each window of `waiting`, space separated, by session name
+/// and index. A window in several sessions (a group's, or a linked one) is named once,
+/// under the oldest of them (a group's first, not the sessions attached to it later) at
+/// its first index there.
+fn places<'a>(links: impl IntoIterator<Item = (SessId, &'a str, u32, WinId)>, waiting: &HashSet<WinId>) -> String {
+    let mut first: HashMap<WinId, (SessId, u32, &str)> = HashMap::new();
+    for (sid, name, idx, wid) in links {
+        if !waiting.contains(&wid) {
+            continue;
+        }
+        let at = first.entry(wid).or_insert((sid, idx, name));
+        if (sid, idx) < (at.0, at.1) {
+            *at = (sid, idx, name);
+        }
+    }
+    let mut at: Vec<(&str, u32)> = first.into_values().map(|(_, idx, name)| (name, idx)).collect();
+    at.sort_unstable();
+    at.iter().map(|(name, idx)| format!("{name}:{idx}")).collect::<Vec<_>>().join(" ")
+}
+
+/// The live panes of agents ([`is_agent`]), each with its `#{ai_state}`, in session,
+/// window and pane order (a window linked into several sessions once).
 fn agent_panes(srv: &Server) -> Vec<(PaneId, String)> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -372,9 +428,7 @@ fn agent_panes(srv: &Server) -> Vec<(PaneId, String)> {
         for wid in s.links.values() {
             let Some(w) = srv.windows.get(wid) else { continue };
             for pane in w.panes() {
-                let Some(p) = srv.panes.get(&pane) else { continue };
-                let agent = super::ai_sessions::pane_agent(srv, pane).is_some() || hook_state(p).is_some();
-                if p.dead.is_none() && agent && seen.insert(pane) {
+                if is_agent(srv, pane) && seen.insert(pane) {
                     out.push((pane, state(srv, pane).unwrap_or_default()));
                 }
             }
@@ -1084,6 +1138,9 @@ screen shows the agent's working line (codex, agy, a Claude Code with no record)
 @ai_state if set (an agent's hooks set it: working, waiting, idle, ...); done (the
 pane is dead) or idle. When a pane starts waiting its window rings the bell once. #{ai_agent}: claude, claude-rc, codex, agy or empty. #{ai_agents},
 #{ai_working}, #{ai_waiting}, #{ai_idle}: how many agents there are, and in each state.
+#{window_ai_state}: the most urgent state of a window's agents, waiting, working or idle
+(empty without one). #{ai_waiting_where}: the windows where agents wait, as
+session:window.
 
 The owner rule only stops an agent from typing into the user's panes by mistake; it is
 not a security boundary (the agent runs as the same user).
@@ -1135,6 +1192,28 @@ mod tests {
         assert_eq!(next_agent(&panes(&[(1, "waiting")]), Some(1)), Some(1));
         assert_eq!(next_agent(&panes(&[(3, "working"), (4, "done")]), None), None);
         assert_eq!(next_agent(&[], None), None);
+    }
+
+    #[test]
+    fn a_window_shows_the_most_urgent_state_of_its_agents() {
+        assert_eq!(window_state([]), "");
+        assert_eq!(window_state(["idle"]), "idle");
+        assert_eq!(window_state(["done"]), "idle");
+        assert_eq!(window_state(["other", "working", "idle"]), "working");
+        assert_eq!(window_state(["working", "waiting", "idle"]), "waiting");
+        assert_eq!(window_state(["waiting", "working"]), "waiting");
+    }
+
+    #[test]
+    fn waiting_windows_are_named_once_by_session_and_index() {
+        // session 1 "main" and its group's later sessions 3 "a-tab" and 4; session 2
+        // "bg", with window 10 linked into it too
+        let links = [(3, "a-tab", 1, 10), (3, "a-tab", 2, 11), (1, "main", 1, 10), (1, "main", 2, 11), (1, "main", 10, 12), (4, "z", 2, 11), (2, "bg", 0, 10), (2, "bg", 1, 20), (2, "bg", 5, 20)];
+        let w = |ids: &[WinId]| places(links, &ids.iter().copied().collect());
+        assert_eq!(w(&[]), "");
+        assert_eq!(w(&[11]), "main:2");
+        assert_eq!(w(&[10]), "main:1");
+        assert_eq!(w(&[12, 20, 11, 10]), "bg:1 main:1 main:2 main:10");
     }
 
     #[test]

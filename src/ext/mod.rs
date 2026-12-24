@@ -366,7 +366,7 @@ pub fn format_var(_srv: &Server, _name: &str, _client: Option<ClientId>, _sid: O
     if enabled() {
         let v = ai_sessions::format_var(_srv, _name, _pane);
         #[cfg(feature = "ext-ai-agents")]
-        let v = v.or_else(|| ai_agents::format_var(_srv, _name, _pane));
+        let v = v.or_else(|| ai_agents::format_var(_srv, _name, _wid, _pane));
         return v;
     }
     None

@@ -6,16 +6,20 @@ mod common;
 use common::*;
 
 /// The status-right the theme sets: with ext-ai-agents its AI agents' module comes first
-/// while the server has agents.
+/// while an agent waits.
 const STATUS_RIGHT: &str = if cfg!(feature = "ext-ai-agents") {
-    "#{?ai_agents,#{E:@catppuccin_status_ai},}#{E:@catppuccin_status_application}#{E:@catppuccin_status_session}"
+    "#{?ai_waiting,#{E:@catppuccin_status_ai},}#{E:@catppuccin_status_application}#{E:@catppuccin_status_session}"
 } else {
     "#{E:@catppuccin_status_application}#{E:@catppuccin_status_session}"
 };
 
 /// The window tabs' text: a window's given name, else a program's title, else its
 /// automatic name.
-const WINDOW_TEXT: &str = " #{?automatic-rename,#{?pane_program_title,#{pane_program_title},#W},#W}";
+const WINDOW_TEXT: &str = if cfg!(feature = "ext-ai-agents") {
+    " #{E:@pwsh_tmux_ai_window_mark}#{?automatic-rename,#{?pane_program_title,#{pane_program_title},#W},#W}"
+} else {
+    " #{?automatic-rename,#{?pane_program_title,#{pane_program_title},#W},#W}"
+};
 
 /// catppuccin mocha's base and latte's.
 const MOCHA_BASE: &str = "#1e1e2e";
@@ -207,30 +211,103 @@ fn theme_renders_on_the_status_line() {
     });
 }
 
-/// The AI agents' module: shown while the server has agents, with how many are in each
-/// state, peach while one waits.
+/// Where `what` is on the row: its column, and the foreground of its first cell.
+#[cfg(feature = "ext-ai-agents")]
+fn cell(t: &Term, row: u16, what: &str) -> Option<(u16, String)> {
+    let p = t.screen.lock().unwrap();
+    let s = p.screen();
+    let cols = s.size().1.get();
+    let text = |c: u16| s.cell(row, c).map_or(" ", |c| if c.contents().is_empty() { " " } else { c.contents() });
+    let at = (0..cols).find(|&c| {
+        let tail: String = (c..cols).map(text).collect();
+        tail.starts_with(what)
+    })?;
+    Some((at, format!("{:?}", s.cell(row, at)?.fgcolor())))
+}
+
+/// The AI agents' module: shown while an agent waits for the user, with where (each
+/// window once, a group's under its first session), peach.
 #[cfg(feature = "ext-ai-agents")]
 #[test]
-fn the_ai_module_counts_the_agents() {
+fn the_ai_module_says_where_agents_wait() {
     let ctx = Ctx::with_ext("ctp-ai");
     let t = Term::attach(&ctx, &["new-session", "-s", "a"], 120, 20);
     t.wait_screen("themed status line", |_| t.row(19).trim_end().ends_with(" a"));
-    assert!(!t.row(19).contains("idle") && !t.row(19).contains("waiting"), "{}", t.row(19));
     ctx.ok(&["new-window", "-d", "-t", "a:5"]);
+    ctx.ok(&["new-session", "-d", "-s", "bg"]);
+    ctx.ok(&["new-window", "-d", "-t", "bg:3"]);
+    // a session grouped with a, named before it
+    ctx.ok(&["new-session", "-d", "-t", "a", "-s", "0tab"]);
+    // no agent waits: no module
+    ctx.ok(&["set", "-p", "-t", "a:5", "@ai_state", "working"]);
+    ctx.ok(&["set", "-p", "-t", "bg:3", "@ai_state", "idle"]);
+    assert_eq!(ctx.fmt("a", "[#{ai_waiting_where}]"), "[]");
+    let icon = '\u{f06a9}';
+    assert!(!t.row(19).contains(icon), "{}", t.row(19));
+    ctx.ok(&["set", "-p", "-t", "bg:3", "@ai_state", "waiting"]);
+    t.wait_screen("one waits", |_| t.row(19).contains(" bg:3") && t.row(19).contains(icon));
     ctx.ok(&["set", "-p", "-t", "a:5", "@ai_state", "waiting"]);
-    t.wait_screen("an agent that waits", |_| t.row(19).contains(" 1 waiting"));
-    assert_eq!(ctx.fmt("a", "#{ai_agents} #{ai_working} #{ai_waiting} #{ai_idle}"), "1 0 1 0");
-    // peach (mocha's #fab387) while it waits
+    t.wait_screen("two wait", |_| t.row(19).contains(" a:5 bg:3"));
+    assert_eq!(ctx.fmt("0tab", "#{ai_waiting_where}"), "a:5 bg:3");
+    assert!(!t.row(19).contains("waiting") && !t.row(19).contains("0tab:"), "{}", t.row(19));
+    // peach (mocha's #fab387)
     assert!(ctx.fmt("a", "#{E:@catppuccin_status_ai}").contains("#fab387"), "{}", ctx.fmt("a", "#{E:@catppuccin_status_ai}"));
-    ctx.ok(&["set", "-p", "-t", "a", "@ai_state", "working"]);
     ctx.ok(&["set", "-p", "-t", "a:5", "@ai_state", "idle"]);
-    t.wait_screen("one working, one idle", |_| t.row(19).contains(" 1 working 1 idle"));
-    assert!(!ctx.fmt("a", "#{E:@catppuccin_status_ai}").contains("#fab387"));
-    // no agents: no module
-    ctx.ok(&["set", "-pu", "-t", "a", "@ai_state"]);
-    ctx.ok(&["set", "-pu", "-t", "a:5", "@ai_state"]);
-    t.wait_screen("no module", |_| !t.row(19).contains("idle"));
-    assert!(!t.row(19).contains('\u{f06a9}'), "{}", t.row(19));
+    ctx.ok(&["set", "-pu", "-t", "bg:3", "@ai_state"]);
+    t.wait_screen("no module", |_| !t.row(19).contains(icon) && !t.row(19).contains("a:5"));
+}
+
+/// The window tabs mark the windows where an agent waits or works, current or not, and
+/// the rest of the tab keeps its colour.
+#[cfg(feature = "ext-ai-agents")]
+#[test]
+fn window_tabs_mark_where_agents_wait_and_work() {
+    const WAITS: &str = "\u{f02d7} ";
+    const WORKS: &str = "\u{f051f} ";
+    for style in ["rounded", "basic"] {
+        let ctx = Ctx::with_ext(&format!("ctp-mark-{style}"));
+        let f = config(&format!("mark-{style}"), &format!("set -g @catppuccin_window_status_style {style}\n"));
+        let t = Term::attach(&ctx, &["-f", &f, "new-session", "-s", "a", "-n", "one"], 120, 20);
+        t.wait_screen("themed status line", |_| t.row(19).trim_end().ends_with(" a"));
+        // (so that only a change redraws the status line)
+        ctx.ok(&["set", "-g", "status-interval", "0"]);
+        ctx.ok(&["new-window", "-d", "-t", "a:2", "-n", "two"]);
+        ctx.ok(&["split-window", "-d", "-t", "a:2"]);
+        t.wait_screen("both tabs", |_| t.row(19).contains("one") && t.row(19).contains("two"));
+        let plain = |name: &str| cell(&t, 19, name).unwrap().1;
+        let (one, two) = (plain("one"), plain("two"));
+        let panes: Vec<String> = ctx.ok(&["list-panes", "-t", "a:2", "-F", "#{pane_id}"]).lines().map(str::to_string).collect();
+        let state = || ctx.fmt("a:2", "[#{window_ai_state}]");
+        assert_eq!(state(), "[]");
+        ctx.ok(&["set", "-p", "-t", &panes[0], "@ai_state", "idle"]);
+        assert_eq!(state(), "[idle]");
+        ctx.ok(&["set", "-p", "-t", &panes[1], "@ai_state", "working"]);
+        assert_eq!(state(), "[working]");
+        t.wait_screen("the working mark", |_| t.row(19).contains(&format!("{WORKS}two")));
+        let working = cell(&t, 19, WORKS).unwrap().1;
+        assert_eq!(plain("two"), two, "{style}");
+        // the current window, waiting over another pane's working
+        ctx.ok(&["set", "-p", "-t", "a:1", "@ai_state", "waiting"]);
+        t.wait_screen("the waiting mark", |_| t.row(19).contains(&format!("{WAITS}one")));
+        let waiting = cell(&t, 19, WAITS).unwrap().1;
+        assert_eq!(plain("one"), one, "{style}");
+        assert!(waiting != working && waiting != one && working != two, "{waiting} {working} {one}");
+        ctx.ok(&["set", "-p", "-t", &panes[0], "@ai_state", "waiting"]);
+        assert_eq!(state(), "[waiting]");
+        t.wait_screen("the other window waits", |_| t.row(19).contains(&format!("{WAITS}two")));
+        assert_eq!(ctx.ok(&["list-windows", "-t", "a", "-F", "#{window_ai_state}"]), "waiting\nwaiting\n");
+        // idle and done: no mark
+        for p in &panes {
+            ctx.ok(&["set", "-p", "-t", p, "@ai_state", "done"]);
+        }
+        assert_eq!(state(), "[idle]");
+        ctx.ok(&["set", "-pu", "-t", "a:1", "@ai_state"]);
+        t.wait_screen("no marks", |_| !t.row(19).contains('\u{f02d7}') && !t.row(19).contains('\u{f051f}'));
+        // a window text of one's own takes the mark with the option
+        ctx.ok(&["set", "-p", "-t", "a:1", "@ai_state", "waiting"]);
+        assert!(ctx.fmt("a:1", "#{E:@pwsh_tmux_ai_window_mark}").contains(WAITS));
+        let _ = std::fs::remove_file(f);
+    }
 }
 
 #[test]

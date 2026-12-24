@@ -544,6 +544,30 @@ fn claude_session_record_says_whether_it_works() {
     status("[1/0]");
 }
 
+/// The window tab and the ai module follow the session record, with no hook and no
+/// output, and drop their marks when the agent has gone from the pane.
+#[cfg(all(target_os = "linux", feature = "ext-catppuccin"))]
+#[test]
+fn the_status_line_marks_where_an_agent_works_and_waits() {
+    let ag = Ag::new("agents-record-mark");
+    // (the pane stays after its Claude Code has ended)
+    script(&ag, "claude", &records(&["busy", "waiting"]).replace("exec sleep 600\n", "while [ ! -e s2 ]; do sleep 0.1; done\n"));
+    ag.ctx.ok(&["set", "-g", "status-interval", "0"]);
+    let t = Term::attach(&ag.ctx, &["attach", "-t", "w"], 120, 30);
+    let row = || t.row(29);
+    let p = window(&ag, "./claude; exec sleep 600");
+    ag.ctx.ok(&["rename-window", "-t", "w:2", "two"]);
+    wait_for("the working mark", || row().contains("\u{f051f} two"));
+    assert_eq!(ag.fmt("w:2", "#{window_ai_state} [#{ai_waiting_where}]"), "working []");
+    assert!(!row().contains("w:2"), "{}", row());
+    ag.step("s1");
+    wait_for("the waiting mark", || row().contains("\u{f02d7} two") && row().contains(" w:2"));
+    assert_eq!(ag.fmt("w:2", "#{window_ai_state} #{ai_waiting_where}"), "waiting w:2");
+    ag.step("s2");
+    wait_for("no mark", || !row().contains('\u{f02d7}') && !row().contains(" w:2"));
+    assert_eq!(ag.fmt(&p, "[#{window_ai_state}#{ai_waiting_where}]"), "[]");
+}
+
 /// Claude Code Remote Control has no record of its own: those of the sessions it runs
 /// below itself say what it does.
 #[cfg(target_os = "linux")]
@@ -742,7 +766,7 @@ fn ai_next_goes_to_an_agent_that_waits_then_to_an_idle_one() {
 fn ai_help_documents_the_commands() {
     let ag = Ag::new("agents-help");
     let help = ag.ok(&["ai-help"]);
-    for c in ["ai-run", "ai-wait", "ai-read", "ai-ls", "ai-next", "ai-send", "ai-kill", "#{ai_state}", "#{ai_waiting}", "not a security boundary"] {
+    for c in ["ai-run", "ai-wait", "ai-read", "ai-ls", "ai-next", "ai-send", "ai-kill", "#{ai_state}", "#{ai_waiting}", "#{window_ai_state}", "#{ai_waiting_where}", "not a security boundary"] {
         assert!(help.contains(c), "{c} in {help}");
     }
 }
@@ -754,6 +778,7 @@ fn no_ext_refuses_the_commands() {
     assert!(o.stderr.contains("extensions are turned off"), "{}", o.stderr);
     assert!(ag.fails(&["ai-wait", "-t", &ag.me]).stderr.contains("extensions are turned off"));
     assert_eq!(ag.fmt(&ag.me, "[#{ai_state}][#{ai_agent}]"), "[][]");
+    assert_eq!(ag.fmt(&ag.me, "[#{window_ai_state}][#{ai_waiting_where}]"), "[][]");
     ag.ctx.ok(&["set", "-p", "-t", &ag.me, "@ai_state", "waiting"]);
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(ag.ctx.ok(&["list-panes", "-a"]).lines().count(), 1);

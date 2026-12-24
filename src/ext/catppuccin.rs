@@ -54,6 +54,11 @@ pub const FILES: &[(&str, &str)] = &[
 /// ([`program_title`], such as Claude Code's task), else its automatic name.
 /// catppuccin's own is #T, the pane title, which does not change when the window is
 /// renamed and is the host name, or the shell's own title, while nothing else set one.
+/// With ext-ai-agents the mark of an agent in the window comes before it
+/// (`@pwsh_tmux_ai_window_mark`, set by the `ai` module's file).
+#[cfg(feature = "ext-ai-agents")]
+const WINDOW_TEXT: &str = " #{E:@pwsh_tmux_ai_window_mark}#{?automatic-rename,#{?pane_program_title,#{pane_program_title},#W},#W}";
+#[cfg(not(feature = "ext-ai-agents"))]
 const WINDOW_TEXT: &str = " #{?automatic-rename,#{?pane_program_title,#{pane_program_title},#W},#W}";
 
 /// Theme options set before catppuccin's option file, each only if the configuration
@@ -174,11 +179,11 @@ fn program_title<'a>(title: &'a str, host: &str, shell: &str, hide: bool) -> Opt
 
 /// Status line options set after the theme, each only while it still has tmux's
 /// default value (a configuration that set it keeps its own). With ext-ai-agents the
-/// right side starts with the AI agents' module while the server has agents.
+/// right side starts with the AI agents' module while an agent waits for the user.
 const STATUS_DEFAULTS: &[(&str, &str)] = &[
     ("status-left", ""),
     #[cfg(feature = "ext-ai-agents")]
-    ("status-right", "#{?ai_agents,#{E:@catppuccin_status_ai},}#{E:@catppuccin_status_application}#{E:@catppuccin_status_session}"),
+    ("status-right", "#{?ai_waiting,#{E:@catppuccin_status_ai},}#{E:@catppuccin_status_application}#{E:@catppuccin_status_session}"),
     #[cfg(not(feature = "ext-ai-agents"))]
     ("status-right", "#{E:@catppuccin_status_application}#{E:@catppuccin_status_session}"),
     ("status-left-length", "100"),

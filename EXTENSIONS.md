@@ -188,16 +188,23 @@ set -g @catppuccin_window_current_text " #T"
 
 (or `" #W"` for both).
 
-With ext-ai-agents the theme also has a status module of pwsh-tmux's own, `ai`, built from
-catppuccin's module template (`pwsh-tmux-builtin:/catppuccin/status/ai.conf`): an icon and
-how many AI agents work, wait for you and are idle (` 2 working 1 waiting`), in peach while
-one waits (`@catppuccin_ai_color`), and lavender otherwise. `status-right` (while it is
-tmux's default, as above) begins with it while the server has agents:
-`#{?ai_agents,#{E:@catppuccin_status_ai},}`. The counts are the formats `#{ai_agents}`,
-`#{ai_working}`, `#{ai_waiting}` and `#{ai_idle}` (see ext-ai-agents). They are looked at
-when the status line is drawn: at once when a hook sets `@ai_state` or when a screen or a
-session record changes what an agent does. A configuration that loads catppuccin itself can add the module after
-it with `source-file pwsh-tmux-builtin:/catppuccin/status/ai.conf`.
+With ext-ai-agents a window tab also marks a window with an agent
+([`#{window_ai_state}`](#ai_state-and-the-bell)), before its name: `󰋗` in peach while one
+waits for you, `󰔟` in blue while one works, nothing while they are idle. The mark is the
+format `@pwsh_tmux_ai_window_mark`; a window text of your own shows it with
+`#{E:@pwsh_tmux_ai_window_mark}`, for example
+`set -g @catppuccin_window_text " #{E:@pwsh_tmux_ai_window_mark}#W"`, and
+`set -g @pwsh_tmux_ai_window_mark ""` leaves it out.
+
+The theme also has a status module of pwsh-tmux's own, `ai`, built from catppuccin's
+module template (`pwsh-tmux-builtin:/catppuccin/status/ai.conf`): an icon and the windows
+where agents wait for you, as `session:window` (`󰚩 bg:1 shared:2`,
+`#{ai_waiting_where}`), in peach. `status-right` (while it is tmux's default, as above)
+begins with it while an agent waits: `#{?ai_waiting,#{E:@catppuccin_status_ai},}`. Marks
+and module change at once when a hook sets `@ai_state` or when a screen or a session
+record changes what an agent does. A configuration that loads catppuccin itself can add
+the module, and define the mark, after it with
+`source-file pwsh-tmux-builtin:/catppuccin/status/ai.conf`.
 
 The theme is **not** applied when
 
@@ -637,8 +644,17 @@ is worded anew is not seen until pwsh-tmux follows. An agent not found (a claude
 trust dialog started without `--resume` or `--session-id`) is not looked at.
 
 `#{ai_agents}` is how many live panes have an agent (found, or with `@ai_state` set), and
-`#{ai_working}`, `#{ai_waiting}`, `#{ai_idle}` how many of them have that `#{ai_state}`;
-ext-catppuccin shows them on the status line.
+`#{ai_working}`, `#{ai_waiting}`, `#{ai_idle}` how many of them have that `#{ai_state}`.
+
+`#{window_ai_state}` is the most urgent state of the agents in a window, for window
+formats (`window-status-format`, `choose-tree`, `list-windows -F`): `waiting` when one
+waits, else `working` when one works, else `idle` (also for `done` and other words a hook
+set, which ask nothing of you); empty without an agent.
+
+`#{ai_waiting_where}` is the windows where an agent waits, as `session:window-index`,
+space separated, by session name and index. A window of several sessions (grouped or
+linked) is named once, under the oldest of them: a group's first session, not the ones
+attached to it later. ext-catppuccin shows both on the status line.
 
 When a pane starts waiting, by its screen, record or `@ai_state` (seen right after the command
 that sets it), its window gets a bell, once, through
