@@ -805,7 +805,7 @@ pub fn prompt_done(tree: &mut Tree, p: PromptFor, s: String, srv: &Server, b: &m
                 return ModeAction::None;
             }
             let value = option_value(srv, scope, &name, Some(&old), hook).unwrap_or_default();
-            let new = Item::Option { scope, name: name.clone(), key: Some(s.clone()), hook };
+            let new = Item::Option { scope, name: name.clone(), key: Some(s), hook };
             let oldi = Item::Option { scope, name, key: Some(old), hook };
             match (set_command(srv, &new, scope, &value), change_command(srv, &oldi, Change::Unset)) {
                 (Some(a), Some(c)) => Some(format!("{a} ; {c}")),

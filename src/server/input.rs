@@ -1765,7 +1765,7 @@ impl Server {
             Ok(cmds) => {
                 let pane = pr.pane.or(ctx.pane).map(|p| p.to_string()).unwrap_or_default();
                 let client = ctx.client.map(|c| c.to_string()).unwrap_or_default();
-                let mut group = vec![vec![KEY_GROUP.clone(), "1".into(), client, pane, ctx.key.clone().unwrap_or_default()]];
+                let mut group = vec![vec![KEY_GROUP.clone(), "1".into(), client, pane, ctx.key.unwrap_or_default()]];
                 group.extend(cmds);
                 group.push(vec![KEY_GROUP.clone(), "0".into()]);
                 self.prompt_inserts.entry(pr.id).or_default().extend(group);

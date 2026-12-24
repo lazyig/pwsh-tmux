@@ -1638,7 +1638,7 @@ impl Server {
             sid,
             Session {
                 id: sid,
-                name: name.clone(),
+                name,
                 links: BTreeMap::new(),
                 active: 0,
                 last: Vec::new(),

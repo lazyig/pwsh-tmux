@@ -1145,7 +1145,7 @@ impl Server {
         let parsed = MonitorWhat::parse(&spec);
         let name = match (&parsed, o.has('u')) {
             (Some(p), _) => p.0.clone(),
-            (None, true) => spec.clone(),
+            (None, true) => spec,
             (None, false) => return Err(format!("invalid subscription: {spec}")),
         };
         if !name.starts_with('@') {

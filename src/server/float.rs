@@ -791,7 +791,7 @@ impl Server {
             set.push(("pane-border-style", style.to_string()));
         }
         if o.has('B') {
-            set.push(("pane-border-lines", lines.clone()));
+            set.push(("pane-border-lines", lines));
         }
         if o.has('k') || o.has('m') {
             set.push(("remain-on-exit", "key".into()));

@@ -1155,9 +1155,8 @@ pub fn main(mut args: Vec<String>, g: Global) -> i32 {
     let write_lock = Arc::new(Mutex::new(()));
     let post = {
         let stream = stream.clone();
-        let lock = write_lock.clone();
         move |kind: u8, payload: &[u8]| -> bool {
-            let _g = lock.lock().unwrap();
+            let _g = write_lock.lock().unwrap();
             write_frame(&mut &*stream, kind, payload).is_ok()
         }
     };
