@@ -812,6 +812,28 @@ fn attach_flags_environment_and_destroy() {
 }
 
 #[test]
+fn switch_client_takes_a_bare_name_as_a_session() {
+    let ctx = Ctx::new("eq-switch");
+    ctx.ok(&["new-session", "-d", "-s", "tab", "-n", "one"]);
+    ctx.ok(&["new-session", "-d", "-s", "s0", "-n", "tab"]);
+    ctx.ok(&["new-window", "-d", "-t", "s0:", "-n", "w1"]);
+    let t = Term::attach(&ctx, &["attach-session", "-t", "s0"], 80, 24);
+    t.wait_screen("attach", |s| s.contains("[s0]"));
+    let client = ctx.ok(&["list-clients", "-F", "#{client_name}"]).trim().to_string();
+    let at = || ctx.ok(&["list-clients", "-F", "#{session_name}:#{window_name}"]).trim().to_string();
+    // cmd_switch_client_exec: not the window `tab` of the current session
+    for target in ["tab", "=tab"] {
+        ctx.ok(&["switch-client", "-c", &client, "-t", target]);
+        assert_eq!(at(), "tab:one", "{target}");
+        ctx.ok(&["switch-client", "-c", &client, "-t", "s0"]);
+        assert_eq!(at(), "s0:tab", "{target}");
+    }
+    // a target with a window part selects the window
+    ctx.ok(&["switch-client", "-c", &client, "-t", "s0:w1"]);
+    assert_eq!(at(), "s0:w1");
+}
+
+#[test]
 fn prompt_types_keep_separate_histories() {
     let ctx = Ctx::new("prompt-types");
     let t = start(&ctx, "h");

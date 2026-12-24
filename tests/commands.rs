@@ -1774,6 +1774,36 @@ fn cmd_find_errors_and_canfail_targets() {
 }
 
 #[test]
+fn a_bare_name_target_has_the_kind_of_the_command() {
+    let ctx = Ctx::new("eq-kinds");
+    ctx.ok(&["new-session", "-d", "-s", "tab", "-n", "one", "sleep 100"]);
+    ctx.ok(&["new-window", "-d", "-t", "tab:", "-n", "two", "sleep 100"]);
+    // the current session, with a window named like the other session and a window 1
+    ctx.ok(&["new-session", "-d", "-s", "s0", "-n", "tab", "sleep 100"]);
+    ctx.ok(&["new-window", "-d", "-t", "s0:", "-n", "w1", "sleep 100"]);
+    let active = |s: &str| ctx.ok(&["display-message", "-p", "-t", &format!("{s}:"), "#{window_name}"]);
+    // next-, previous- and last-window take a session, also one named like a window
+    for (cmd, to) in [("next-window", "two\n"), ("previous-window", "one\n"), ("last-window", "two\n")] {
+        ctx.ok(&[cmd, "-t", "tab"]);
+        assert_eq!((active("tab"), active("s0")), (to.to_string(), "tab\n".to_string()), "{cmd}");
+    }
+    ctx.ok(&["previous-window", "-t", "=tab"]);
+    assert_eq!(active("tab"), "one\n");
+    // list-panes -s takes a window: 1 is window 1 of the current session
+    let listed = ctx.ok(&["list-panes", "-s", "-t", "1", "-F", "#{session_name}:#{window_name}"]);
+    assert_eq!(listed, "s0:tab\ns0:w1\n");
+    // set-window-option and show-window-options take a window: 1 is window 1, not pane 1
+    // of the current window
+    ctx.ok(&["split-window", "-d", "-t", "s0:tab", "sleep 100"]);
+    ctx.ok(&["set-window-option", "-t", "1", "@at", "w1"]);
+    assert_eq!(ctx.ok(&["show-window-options", "-v", "-t", "1", "@at"]), "w1\n");
+    assert_eq!(ctx.ok(&["show-options", "-wqv", "-t", "s0:w1", "@at"]), "w1\n");
+    // set-option -w takes a pane
+    ctx.ok(&["set-option", "-w", "-t", "1", "@at", "pane"]);
+    assert_eq!(ctx.ok(&["show-options", "-wqv", "-t", "s0:tab", "@at"]), "pane\n");
+}
+
+#[test]
 fn format_type_follows_the_target() {
     let ctx = Ctx::new("p1fix-ftype");
     ctx.ok(&["new-session", "-d", "-s", "s0", "sleep 100"]);

@@ -2275,7 +2275,7 @@ impl Server {
                     return err("no sessions");
                 }
                 let sid = self.resolve_session(ctx, t)?;
-                if let Some(w) = t.filter(|t| t.contains(':') || t.starts_with('@') || t.starts_with('%')) {
+                if let Some(w) = t.filter(|t| t.contains([':', '.']) || t.starts_with('@') || t.starts_with('%')) {
                     let wt = self.resolve_pane(ctx, Some(w))?;
                     if let (Some(idx), Some(wid), Some(p)) = (wt.idx, wt.wid, wt.pane) {
                         self.select_window(sid, idx);
@@ -2328,13 +2328,17 @@ impl Server {
                 } else if o.has('p') {
                     sorted[(pos + sorted.len() - 1) % sorted.len()]
                 } else {
-                    let tt = self.resolve_pane(ctx, t).or_else(|_| self.resolve_session(ctx, t).map(|s| Target { sid: Some(s), ..Target::default() }))?;
+                    // cmd_switch_client_exec: only a -t with a window or pane part (or the
+                    // mouse) is a pane target; a bare name is a session, even when a window
+                    // of the current session has that name
+                    let pane = t.is_some_and(|t| t.contains([':', '.', '%']) || t == "=");
+                    let tt = self.cmd_find(ctx, t, if pane { Find::Pane } else { Find::Session }, 0)?;
                     let sid = tt.sid.ok_or("no session")?;
-                    if t.is_some_and(|t| t.contains(':') || t.contains('.') || t.starts_with('%') || t.starts_with('@') || t == "=" || t == "{mouse}") {
-                        if let (Some(idx), Some(wid), Some(p)) = (tt.idx, tt.wid, tt.pane) {
+                    if let (true, Some(idx), Some(wid), Some(p)) = (t.is_some(), tt.idx, tt.wid, tt.pane) {
+                        if self.sessions[&sid].active != idx {
                             self.select_window(sid, idx);
-                            self.select_pane(wid, p);
                         }
+                        self.select_pane(wid, p);
                     }
                     sid
                 };
@@ -2810,8 +2814,9 @@ impl Server {
                 Ok(Flow::Next)
             }
             "select-window" | "next-window" | "previous-window" | "last-window" => {
-                let wt = self.resolve_window(ctx, t)?;
-                let sid = wt.sid.unwrap();
+                // the targets of next-, previous- and last-window are sessions
+                let wt = if cmd == "select-window" { self.resolve_window(ctx, t)? } else { self.cmd_find(ctx, t, Find::Session, 0)? };
+                let sid = wt.sid.ok_or("no current target")?;
                 let s = &self.sessions[&sid];
                 let keys: Vec<u32> = s.links.keys().copied().collect();
                 let pos = keys.iter().position(|k| *k == s.active).unwrap_or(0);
@@ -3693,7 +3698,7 @@ impl Server {
             "list-panes" => {
                 let crit = sort::Criteria::from_args(o.get('O'), o.has('r'))?;
                 let mut targets: Vec<(SessId, u32, WinId)> = Vec::new();
-                let sids = if o.has('a') { self.sorted_sessions(sort::Criteria { order: None, reversed: false }) } else if o.has('s') { vec![self.resolve_session(ctx, t)?] } else { Vec::new() };
+                let sids = if o.has('a') { self.sorted_sessions(sort::Criteria { order: None, reversed: false }) } else if o.has('s') { vec![self.resolve_window(ctx, t)?.sid.ok_or("no current target")?] } else { Vec::new() };
                 for sid in &sids {
                     for (i, w) in &self.sessions[sid].links {
                         targets.push((*sid, *i, *w));
@@ -5691,16 +5696,23 @@ impl Server {
     /// The level an option lives at, like options_scope_from_name: a target that
     /// does not resolve reports "no such <level>: <target>" (cmd_find runs with
     /// CMD_FIND_CANFAIL, so its own error is not shown).
-    fn option_target(&self, scope: Scope, global: bool, ctx: &Ctx, t: Option<&str>) -> Result<Target, String> {
+    fn option_target(&self, scope: Scope, global: bool, window_cmd: bool, ctx: &Ctx, t: Option<&str>) -> Result<Target, String> {
         let cause = |what: &str| t.map_or_else(|| format!("no current {what}"), |t| format!("no such {what}: {t}"));
-        // the target is CMD_FIND_PANE for every scope (so a bare name is a window in the
-        // current session before it is a session); options_scope_from_name takes its parts
+        // the target of set-window-option and show-window-options is CMD_FIND_WINDOW, of
+        // set-option and show-options CMD_FIND_PANE for every scope (so a bare name is a
+        // window in the current session before it is a session);
+        // options_scope_from_name takes its parts
+        let find = || self.option_find(window_cmd, ctx, t);
         Ok(match scope {
-            Scope::Session if !global => Target { sid: Some(self.resolve_pane(ctx, t).ok().and_then(|t| t.sid).ok_or_else(|| cause("session"))?), ..Target::default() },
-            Scope::Window if !global => self.resolve_pane(ctx, t).ok().filter(|t| t.wid.is_some()).ok_or_else(|| cause("window"))?,
-            Scope::Pane => self.resolve_pane(ctx, t).map_err(|_| cause("pane"))?,
+            Scope::Session if !global => Target { sid: Some(find().ok().and_then(|t| t.sid).ok_or_else(|| cause("session"))?), ..Target::default() },
+            Scope::Window if !global => find().ok().filter(|t| t.wid.is_some()).ok_or_else(|| cause("window"))?,
+            Scope::Pane => find().map_err(|_| cause("pane"))?,
             _ => Target::default(),
         })
+    }
+
+    fn option_find(&self, window_cmd: bool, ctx: &Ctx, t: Option<&str>) -> Result<Target, String> {
+        self.cmd_find(ctx, t, if window_cmd { Find::Window } else { Find::Pane }, 0)
     }
 
     /// Resolve the option argument (format-expanded, like tmux) to (name, argument);
@@ -5853,7 +5865,7 @@ impl Server {
         let scope = Self::option_scope(window_cmd, o, Some(&name));
         // -g has no meaning for server options and is ignored with -p
         let global = scope == Scope::Server || (o.has('g') && scope != Scope::Pane);
-        let tt = match self.option_target(scope, global, ctx, o.get('t')) {
+        let tt = match self.option_target(scope, global, window_cmd, ctx, o.get('t')) {
             Ok(t) => t,
             Err(_) if o.has('q') => return Ok(()),
             Err(e) => return err(e),
@@ -6013,7 +6025,7 @@ impl Server {
         let scope = Self::option_scope(window_cmd, o, name.filter(|_| !hook));
         let global = scope == Scope::Server || (o.has('g') && scope != Scope::Pane);
         // -F: each option as format variables (option_name, option_value, ...) on the target pane
-        let ft = self.resolve_pane(ctx, o.get('t')).unwrap_or_else(|_| self.current(ctx));
+        let ft = self.option_find(window_cmd, ctx, o.get('t')).unwrap_or_else(|_| self.current(ctx));
         let print = |out: &mut String, key: &str, value: Option<&str>, parent: bool| {
             let star = if parent { "*" } else { "" };
             if let Some(f) = o.get('F') {
@@ -6084,7 +6096,7 @@ impl Server {
             ctx.out.push_str(&out);
             return Ok(());
         }
-        let tt = match self.option_target(scope, global, ctx, o.get('t')) {
+        let tt = match self.option_target(scope, global, window_cmd, ctx, o.get('t')) {
             Ok(t) => t,
             Err(_) if o.has('q') => return Ok(()),
             Err(e) => return err(e),
