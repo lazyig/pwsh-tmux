@@ -57,6 +57,17 @@ existing Cargo cache. There is no macOS archive: build it with `cargo build --re
 another name such as `pwsh-tmux`; its socket directory, config file and pane
 environment variables do not overlap with tmux's. See [`VALIDATION.md`](VALIDATION.md) for release checks.
 
+Version 0.5.14 resolves `-t` as the target kind each command takes in tmux:
+`switch-client -t name` goes to the session even when the current session has a window of
+that name, `next-window`, `previous-window` and `last-window` take a session, `setw -t 1`
+is window 1, and a pane target `=name` is no target, as in tmux. In the `tmux-ext-*`
+builds, an agent shows as `working` without hooks: from Claude Code's session records
+(for `claude rc`, those of the sessions it runs) and from the working line of Codex and
+Antigravity; recent output alone no longer counts as working. `prefix .` takes the window
+out of a grouped session's group also when the client's switch destroys that session
+(`destroy-unattached`), and a title set by an APC string (a kitty graphics query) is no
+longer shown in catppuccin's window tabs.
+
 Version 0.5.13 is for the `tmux-ext-*` builds. A pane's agent shows as `waiting` when its
 screen asks for something: Claude Code's, Codex's and Antigravity's permission prompts,
 questions with choices, plans to approve and trust questions are read from the live screen
